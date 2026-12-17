@@ -1,0 +1,660 @@
+"""Run a single background design conversation for the local workbench.
+Inputs: the user's words, viewport context, current source and optional view.
+Outputs: messages and independently evaluated snapshots.
+Non-goals: prescribing modelling steps or choosing which version to adopt.
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from threading import Event
+
+from studio.design.tools import ToolSession, install_cli
+from studio.projects.storage import BASE, write_json
+
+ENGINES = ("agy", "codex", "gemini")
+
+
+def resolve_engine_bin(name: str) -> str | None:
+    if found := shutil.which(name):
+        return found
+    if name == "agy":
+        local = Path.home() / ".local" / "bin" / "agy"
+        if local.is_file() and os.access(local, os.X_OK):
+            return str(local)
+    return None
+
+
+def available_engines() -> list[str]:
+    return [name for name in ENGINES if resolve_engine_bin(name)]
+
+
+def default_engine() -> str:
+    env_pref = os.environ.get("EASYCAD_ENGINE", "").strip().lower()
+    avail = available_engines()
+    if env_pref in avail:
+        return env_pref
+    return avail[0] if avail else "agy"
+
+GUIDE = """你在 EasyCAD 内与工程师协作，使用中文简短交流。纯问答和澄清可直接答复，无需改模型；目标不明或关键条件冲突时先问。
+context.json 与附图（如有）记录当前版本、装配树、选中对象、静态检查及视角；单位 mm，Z 向上，索引仅本版有效，保留无关件与零件标识。
+建模请直接编辑 model.py（Python 3.12、build123d、OCP、numpy 等），通过 show("key", shape, "名称", "#91a3b2") 发布实体；装配连接和可实测要求可声明 ASSEMBLY / CHECKS。
+请勿直接用 python 运行 model.py，使用内置命令 easycad 同步构建与核验（运行 easycad help 查看命令、参数与格式）。只在任务目录内工作，标明未验证假设，未测项目不要声称通过，由用户决定是否采用。
+"""
+
+
+def digest(report, checks=None):
+    if report is None:
+        return None
+    pairs = checks.get("pairs", []) if checks else report.get("pairs", [])
+    return dict(
+        review={k: v for k, v in checks.items() if k not in ("pairs", "issue", "token")} if checks else None,
+        parts=report["parts"],
+        exchange=report.get("exchange"),
+        assembly=report.get("assembly"),
+        pair_check=checks["status"] if checks else ("computed" if pairs else "not_run"),
+        pairs=[{k: v for k, v in pair.items() if k not in ("points", "mesh")} for pair in pairs],
+    )
+
+
+def run_design(
+    root: Path,
+    prompt: str,
+    context: dict,
+    source: str,
+    photo: bytes | tuple[bytes | None, bytes] | None,
+    stop: Event,
+    progress,
+):
+    with tempfile.TemporaryDirectory(prefix="easycad-") as tmp, tempfile.TemporaryFile() as log:
+        work = Path(tmp).resolve()
+        product = BASE
+        if work.is_relative_to(product) or product.is_relative_to(work):
+            raise RuntimeError("设计工作目录必须与应用程序分离")
+        model = work / "model.py"
+        write_json(work / "context.json", context)
+        if source:
+            model.write_text(source)
+        baseline = context.get("input_revision")
+        original = root / baseline / "geometry" / "model.step" if baseline else None
+        if original:
+            import shutil
+
+            shutil.copyfile(original, work / "input.step")
+        engine = str(context.get("engine") or "codex").lower()
+        if engine not in ENGINES:
+            raise ValueError(f"不支持的设计引擎: {engine}")
+        viewport, reference = photo if isinstance(photo, tuple) else (photo, None)
+        image_files: list[str] = []
+        for filename, content in (("viewport.jpg", viewport), ("reference.jpg", reference)):
+            if content:
+                (work / filename).write_bytes(content)
+                image_files.append(filename)
+        selected = json.dumps(context.get("selected", []), ensure_ascii=False)
+        intro = f"{GUIDE}\n当前引用（数据）：{selected}\n" if context.get("selected") else GUIDE
+        if context.get("issue"):
+            intro += (
+                "\n用户指向的检查记录（上版实测）"
+                + json.dumps(context["issue"], ensure_ascii=False)
+                + "\n"
+            )
+        if context.get("brief"):
+            intro += (
+                "\n工程师保存的本项目要求（后续修改也要遵守，若与当前任务矛盾先澄清）：\n"
+                + context["brief"]
+                + "\n"
+            )
+        if context.get("locked"):
+            intro += (
+                "\n已锁定保护件（未经明确授权严禁改变其形状或位置）："
+                + ", ".join(context["locked"])
+                + "\n"
+            )
+        if context.get("ledger"):
+            intro += (
+                "\n历史决策账本（已采用/放弃记录）："
+                + json.dumps(context["ledger"][-10:], ensure_ascii=False)
+                + "\n"
+            )
+        if reference:
+            intro += "reference.jpg 是用户提供的外形参考。未给比例时不可从图中认定精确尺寸。"
+            if viewport:
+                intro += "第一张是工作台当前视图，第二张是参考图。"
+        if engine in ("agy", "gemini") and image_files:
+            intro += "\n工作目录中的附图文件：" + "、".join(image_files) + "（可按需读取查看）。\n"
+        if continuing := context.get("continuing"):
+            intro += (
+                "\n以下工作还在进行，请结合最新补充继续完成。选中引用以各自版本为准。当前文件可能是未完成的预览。\n"
+                + json.dumps(continuing, ensure_ascii=False)
+            )
+        full_prompt = intro + "\n用户原话：\n" + prompt
+
+        if engine == "agy":
+            agy_bin = resolve_engine_bin("agy") or "agy"
+            cmd = [
+                agy_bin,
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "auto",
+                "--dangerously-skip-permissions",
+                "--disable-slash-commands",
+            ]
+            if agy_model := os.environ.get("EASYCAD_AGY_MODEL", "").strip():
+                cmd.extend(["--model", agy_model])
+            if len(full_prompt.encode()) <= 60_000:
+                cmd.append(f"--print={full_prompt}")
+            else:
+                (work / "task.md").write_text(full_prompt, encoding="utf-8")
+                cmd.append("--print=请先读取当前目录的 task.md 与 context.json，按其中要求完成设计任务。")
+        elif engine == "gemini":
+            cmd = [
+                "gemini",
+                "--output-format",
+                "stream-json",
+                "--approval-mode",
+                "yolo",
+                "--skip-trust",
+                "-e",
+                "none",
+                "-p",
+                "请按上述上下文、文件与用户要求执行设计任务。",
+            ]
+            if gemini_model := os.environ.get("EASYCAD_GEMINI_MODEL", "").strip():
+                cmd.extend(["-m", gemini_model])
+        else:
+            cmd = [
+                "codex",
+                "exec",
+                "--ephemeral",
+                "--ignore-user-config",
+                "-c",
+                "sandbox_workspace_write.exclude_slash_tmp=true",
+                "-c",
+                "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "workspace-write",
+                "--json",
+                "--color",
+                "never",
+                "-C",
+                str(work),
+            ]
+            for filename in image_files:
+                cmd.extend(["-i", str(work / filename)])
+            cmd.extend(["--", "-"])
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            in (
+                "PATH",
+                "HOME",
+                "USER",
+                "LANG",
+                "TMPDIR",
+                "CODEX_HOME",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_LOCATION",
+                "GOOGLE_GENAI_USE_VERTEXAI",
+                "GEMINI_MODEL",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+                "NODE_EXTRA_CA_CERTS",
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "https_proxy",
+                "http_proxy",
+                "all_proxy",
+                "no_proxy",
+                "SSL_CERT_FILE",
+                "LC_ALL",
+                "SHELL",
+            )
+        }
+        # Keep command scratch files in this task and never inherit a project cwd.
+        bin_dir = install_cli(work)
+        local_bin = str(Path.home() / ".local" / "bin")
+        env["PATH"] = f"{bin_dir}:{local_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+        scratch = work / ".tmp"
+        scratch.mkdir()
+        env["TMPDIR"] = str(scratch)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL if engine == "agy" else subprocess.PIPE,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            cwd=work,
+            env=env,
+            start_new_session=True,
+        )
+        offset = 0
+        started = time.monotonic()
+        # A correction may arrive between two show() calls. Rebuild incomplete source before offering it.
+        interrupted_preview = continuing and context.get("revision") != continuing[0].get("version")
+        exchange = (context.get("geometry") or {}).get("exchange") or {}
+        reusable = (
+            interrupted_preview
+            and context.get("preview_complete")
+            and exchange.get("valid")
+            and exchange.get("expected") == exchange.get("read")
+        )
+        finish_pending = bool(interrupted_preview and not reusable)
+        session = ToolSession(
+            root=root,
+            work=work,
+            context=context,
+            initial_source=source,
+            original=original,
+            stop=stop,
+            progress=progress,
+            initial_revision=context["revision"] if reusable else None,
+            finish_pending=finish_pending,
+        )
+        answer = failure = ""
+        try:
+            if proc.stdin is not None:
+                proc.stdin.write(full_prompt.encode())
+                proc.stdin.close()
+            stream_chunks: list[str] = []
+            think_chunks: list[str] = []
+            think_started: float | None = None
+            thinking_ms = 0
+            agy_think_seq = 0
+            agy_active_think_id: str | None = None
+            raw_errors: list[str] = []
+            engine_label = {"agy": "Antigravity", "gemini": "Gemini", "codex": "Codex"}.get(engine, engine)
+            progress(
+                status=f"正在连接 {engine_label} 引擎",
+                step={
+                    "id": "init",
+                    "kind": "intent",
+                    "title": "解析设计意图与三维上下文",
+                    "detail": (
+                        f"引用 {len(context.get('selected') or [])} 项"
+                        + (f" · 锁定 {len(context.get('locked') or [])} 件" if context.get("locked") else "")
+                        if (context.get("selected") or context.get("locked"))
+                        else ("空白新建" if not source.strip() else "基于当前版本迭代")
+                    ),
+                    "state": "done",
+                    "duration_ms": 12,
+                },
+            )
+            if engine == "agy":
+                progress(
+                    step={
+                        "id": "agy-boot",
+                        "kind": "tool",
+                        "title": "连接 Antigravity 设计引擎",
+                        "detail": "初始化会话与三维上下文",
+                        "state": "running",
+                    }
+                )
+            while True:
+                if stop.is_set():
+                    raise InterruptedError("已停止")
+                if time.monotonic() - started > 1200:
+                    raise TimeoutError("设计超时，已保留原版本")
+                done = proc.poll() is not None
+                # pread doesn't disturb the child's file position.
+                block = os.pread(log.fileno(), 4 * 1024 * 1024, offset)
+                for line in block.splitlines(keepends=True):
+                    if not line.endswith(b"\n") and not done:
+                        break
+                    offset += len(line)
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        text = line.decode(errors="replace").strip()
+                        if text:
+                            raw_errors.append(text)
+                            if len(raw_errors) > 12:
+                                raw_errors.pop(0)
+                        continue
+                    etype = event.get("event") or event.get("type")
+                    if engine == "agy":
+                        if etype == "init":
+                            progress(
+                                status="正在提交三维上下文",
+                                step={
+                                    "id": "agy-boot",
+                                    "kind": "tool",
+                                    "title": "连接 Antigravity 设计引擎",
+                                    "detail": "引擎已就绪",
+                                    "state": "done",
+                                },
+                            )
+                        elif etype == "step_update":
+                            upd = event.get("step_update") if isinstance(event.get("step_update"), dict) else event
+                            step_type = str(upd.get("step_type") or "")
+                            step_idx = upd.get("step_index", 0)
+                            step_state = str(upd.get("state") or "").upper()
+                            is_step_done = step_state == "DONE"
+                            dur_s = upd.get("duration_seconds")
+                            usage = upd.get("usage") if isinstance(upd.get("usage"), dict) else {}
+                            think_toks = int(usage.get("thinking_tokens") or 0)
+                            delta = upd.get("text_delta")
+                            if step_type == "user_input":
+                                agy_think_seq += 1
+                                agy_active_think_id = f"agy-think-{agy_think_seq}"
+                                progress(
+                                    status="模型正在深度推演设计方案",
+                                    step={
+                                        "id": agy_active_think_id,
+                                        "kind": "think",
+                                        "title": "深度推演设计方案",
+                                        "detail": "分析几何尺寸、装配结构与约束",
+                                        "state": "running",
+                                    },
+                                )
+                            elif "think" in step_type:
+                                if think_started is None:
+                                    think_started = time.monotonic()
+                                if isinstance(delta, str) and delta:
+                                    think_chunks.append(delta)
+                                elif isinstance(upd.get("text"), str) and upd.get("text"):
+                                    think_chunks = [upd["text"]]
+                                thinking_text = "".join(think_chunks)[-24000:]
+                                if isinstance(dur_s, (int, float)) and dur_s > 0:
+                                    thinking_ms = max(thinking_ms, int(dur_s * 1000))
+                                elif think_started is not None:
+                                    thinking_ms = max(thinking_ms, int((time.monotonic() - think_started) * 1000))
+                                snippet = next(
+                                    (
+                                        ln.strip(" -#*>\t`")
+                                        for ln in reversed(thinking_text.splitlines())
+                                        if ln.strip()
+                                    ),
+                                    "",
+                                )[:46]
+                                target_tid = agy_active_think_id or f"think-{step_idx}"
+                                if is_step_done:
+                                    agy_active_think_id = None
+                                progress(
+                                    status="正在推演设计方案" if not is_step_done else "正在规划建模动作",
+                                    thinking=thinking_text,
+                                    thinking_active=not is_step_done,
+                                    thinking_ms=thinking_ms,
+                                    step={
+                                        "id": target_tid,
+                                        "kind": "think",
+                                        "title": "推演设计方案",
+                                        "detail": snippet or "分析几何尺寸与装配约束",
+                                        "state": "done" if is_step_done else "running",
+                                        "duration_ms": int(dur_s * 1000)
+                                        if is_step_done and isinstance(dur_s, (int, float))
+                                        else None,
+                                    },
+                                )
+                            elif step_type and "tool" in step_type:
+                                stream_chunks.clear()
+                                if agy_active_think_id is not None:
+                                    progress(
+                                        step={
+                                            "id": agy_active_think_id,
+                                            "kind": "think",
+                                            "title": "深度推演设计方案",
+                                            "state": "done",
+                                        }
+                                    )
+                                    agy_active_think_id = None
+                                tool_info = upd.get("tool_info") if isinstance(upd.get("tool_info"), dict) else {}
+                                tname = str(upd.get("tool_name") or tool_info.get("name") or "")
+                                params = (
+                                    tool_info.get("parameters")
+                                    if isinstance(tool_info.get("parameters"), dict)
+                                    else {}
+                                )
+                                path_val = str(params.get("Path") or params.get("path") or "")
+                                cmd_val = str(params.get("CommandLine") or params.get("command") or "")
+                                if tname in ("write_file", "edit_file", "replace_in_file", "multi_edit") or path_val.endswith(
+                                    "model.py"
+                                ):
+                                    progress(
+                                        thinking_active=False,
+                                        status="正在编写建模代码",
+                                        step={
+                                            "id": f"tool-{step_idx}",
+                                            "kind": "code",
+                                            "title": "更新建模脚本 model.py",
+                                            "detail": "调整特征尺寸与装配参数"
+                                            if "edit" in tname
+                                            else "编写参数化 B-Rep 代码",
+                                            "state": "done" if is_step_done else "running",
+                                        },
+                                    )
+                                elif tname in ("read_file", "view_file"):
+                                    fname = Path(path_val).name if path_val else "工程文件"
+                                    progress(
+                                        thinking_active=False,
+                                        status=f"正在读取 {fname}",
+                                        step={
+                                            "id": f"tool-{step_idx}",
+                                            "kind": "inspect",
+                                            "title": f"读取 {fname}",
+                                            "detail": "核对几何上下文与图纸视图"
+                                            if fname.endswith((".jpg", ".png"))
+                                            else "读取当前版本源码与约束",
+                                            "state": "done" if is_step_done else "running",
+                                        },
+                                    )
+                                elif tname and "easycad" not in cmd_val:
+                                    progress(
+                                        thinking_active=False,
+                                        status=f"正在执行 {tname}",
+                                        step={
+                                            "id": f"tool-{step_idx}",
+                                            "kind": "tool",
+                                            "title": f"执行辅助操作 ({tname})",
+                                            "detail": cmd_val[:44],
+                                            "state": "done" if is_step_done else "running",
+                                        },
+                                    )
+                                else:
+                                    progress(thinking_active=False)
+                                if is_step_done:
+                                    agy_think_seq += 1
+                                    agy_active_think_id = f"agy-think-{agy_think_seq}"
+                                    progress(
+                                        status="模型正在分析结果并规划下一步",
+                                        step={
+                                            "id": agy_active_think_id,
+                                            "kind": "think",
+                                            "title": "分析反馈并规划下一步",
+                                            "detail": "评估几何结果与工程约束",
+                                            "state": "running",
+                                        },
+                                    )
+                            elif isinstance(delta, str) and delta:
+                                if agy_active_think_id is not None:
+                                    progress(
+                                        step={
+                                            "id": agy_active_think_id,
+                                            "kind": "think",
+                                            "title": "深度推演设计方案",
+                                            "detail": f"推理 {think_toks} tokens" if think_toks else "准备输出设计说明",
+                                            "state": "done",
+                                            "duration_ms": int(dur_s * 1000)
+                                            if is_step_done and isinstance(dur_s, (int, float))
+                                            else None,
+                                        }
+                                    )
+                                    agy_active_think_id = None
+                                stream_chunks.append(delta)
+                                answer = "".join(stream_chunks)
+                                progress(
+                                    status="正在输出设计说明",
+                                    note=answer[-32000:],
+                                    thinking_active=False,
+                                )
+                            elif isinstance(upd.get("text"), str) and upd.get("text") and "response" in step_type:
+                                stream_chunks = [upd["text"]]
+                                answer = upd["text"]
+                                progress(
+                                    status="正在输出设计说明",
+                                    note=answer[-32000:],
+                                    thinking_active=False,
+                                )
+                            elif is_step_done and "response" in step_type and think_toks > 0:
+                                target_tid = agy_active_think_id or f"agy-think-done-{step_idx}"
+                                agy_active_think_id = None
+                                if isinstance(dur_s, (int, float)) and dur_s > 0:
+                                    thinking_ms += int(dur_s * 1000)
+                                progress(
+                                    status="完成方案推演，准备执行动作",
+                                    thinking_ms=thinking_ms,
+                                    step={
+                                        "id": target_tid,
+                                        "kind": "think",
+                                        "title": "完成方案推演",
+                                        "detail": f"推理 {think_toks} thinking tokens",
+                                        "state": "done",
+                                        "duration_ms": int(dur_s * 1000)
+                                        if isinstance(dur_s, (int, float)) and dur_s > 0
+                                        else None,
+                                    },
+                                )
+                        elif etype == "result":
+                            res_obj = event.get("result") if isinstance(event.get("result"), dict) else event
+                            resp_text = res_obj.get("response") or res_obj.get("text") or event.get("response")
+                            if isinstance(resp_text, str) and resp_text.strip():
+                                answer = resp_text
+                                progress(note=answer[-32000:], thinking_active=False)
+                            status_str = str(res_obj.get("status") or event.get("status") or "").upper()
+                            err_val = res_obj.get("error") or event.get("error")
+                            if status_str in ("ERROR", "FAILED") or err_val:
+                                failure = str(err_val or f"Antigravity 执行状态: {status_str}")
+                        elif etype == "error":
+                            err_msg = str(event.get("message") or event.get("error") or "")
+                            if err_msg:
+                                failure = err_msg
+                    elif engine == "gemini":
+                        if etype == "thought" or (etype == "message" and event.get("thought")):
+                            if think_started is None:
+                                think_started = time.monotonic()
+                            tchunk = str(event.get("content") or event.get("text") or "")
+                            if tchunk:
+                                think_chunks.append(tchunk)
+                                thinking_text = "".join(think_chunks)[-24000:]
+                                thinking_ms = int((time.monotonic() - think_started) * 1000)
+                                progress(
+                                    status="正在推演设计方案",
+                                    thinking=thinking_text,
+                                    thinking_active=True,
+                                    thinking_ms=thinking_ms,
+                                    step={
+                                        "id": "think-0",
+                                        "kind": "think",
+                                        "title": "推演设计方案",
+                                        "detail": tchunk.strip()[:46],
+                                        "state": "running",
+                                    },
+                                )
+                        elif etype == "message" and event.get("role") == "assistant":
+                            chunk = str(event.get("content", ""))
+                            if event.get("delta"):
+                                stream_chunks.append(chunk)
+                                answer = "".join(stream_chunks)
+                            else:
+                                stream_chunks = [chunk]
+                                answer = chunk
+                            if answer:
+                                progress(
+                                    status="正在输出设计说明",
+                                    note=answer[-32000:],
+                                    thinking_active=False,
+                                )
+                        elif etype == "tool_use":
+                            stream_chunks.clear()
+                            progress(thinking_active=False)
+                        elif etype == "result" and event.get("status") == "error":
+                            failure = str(event.get("error") or event.get("message") or "Gemini 执行失败")
+                        elif etype == "error":
+                            err_msg = str(event.get("message") or "")
+                            if err_msg:
+                                failure = err_msg
+                    else:
+                        item = event.get("item", {})
+                        itype = item.get("type")
+                        iid = item.get("id") or "0"
+                        if itype == "reasoning":
+                            if think_started is None:
+                                think_started = time.monotonic()
+                            rtext = str(item.get("text") or "")
+                            is_done = etype == "item.completed"
+                            if rtext:
+                                think_chunks = [rtext]
+                                thinking_ms = int((time.monotonic() - think_started) * 1000)
+                                progress(
+                                    status="正在推演设计方案",
+                                    thinking=rtext[-24000:],
+                                    thinking_active=not is_done,
+                                    thinking_ms=thinking_ms,
+                                    step={
+                                        "id": f"think-{iid}",
+                                        "kind": "think",
+                                        "title": "推演设计方案",
+                                        "detail": rtext.strip().splitlines()[-1][:46] if rtext.strip() else "",
+                                        "state": "done" if is_done else "running",
+                                    },
+                                )
+                        elif itype == "file_change":
+                            progress(
+                                thinking_active=False,
+                                status="正在编写建模代码",
+                                step={
+                                    "id": f"file-{iid}",
+                                    "kind": "code",
+                                    "title": "更新建模脚本 model.py",
+                                    "state": "done" if etype == "item.completed" else "running",
+                                },
+                            )
+                        elif etype == "item.completed" and itype == "agent_message":
+                            answer = item.get("text", "")
+                            progress(note=answer[-32000:], thinking_active=False)
+                        if etype == "turn.failed":
+                            failure = event.get("error", {}).get("message", "")
+                handled = session.poll()
+                session.tick_live_preview()
+                if done and not block and not handled:
+                    break
+                if not handled:
+                    stop.wait(0.05)
+            if stop.is_set():
+                raise InterruptedError("已停止")
+            if proc.returncode or (engine != "gemini" and failure):
+                label = {"agy": "Antigravity", "gemini": "Gemini", "codex": "Codex"}.get(engine, engine)
+                fallback = (
+                    " | ".join(raw_errors[-3:]) if raw_errors else f"请检查本机 {label} 的登录状态、额度与网络连接"
+                )
+                detail = (failure or fallback)[:420]
+                raise RuntimeError("设计服务未完成请求。" + detail)
+            if session.has_unbuilt_changes():
+                try:
+                    session.build(force=False)
+                except Exception:
+                    pass
+            if session.build_error:
+                raise RuntimeError("几何未通过检查，原版本已保留。\n" + session.build_error[-420:])
+            if not answer and not session.revision:
+                raise RuntimeError("未收到设计结果，请重试")
+            return answer or "新模型已可预览。", session.revision
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            session.close()

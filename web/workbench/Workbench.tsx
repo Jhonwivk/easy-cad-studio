@@ -1,0 +1,832 @@
+/** Workbench coordinates the full-bleed 3D stage, floating resizable docks, references and measurement. */
+import { useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { Tooltip } from 'radix-ui'
+import { Toaster, toast } from 'sonner'
+import {
+  Box,
+  Boxes,
+  ChevronsLeft,
+  Eye,
+  Focus,
+  LoaderCircle,
+  Lock,
+  MousePointer2,
+  PanelLeftOpen,
+  RotateCcw,
+  Scan,
+  View,
+  X,
+} from 'lucide-react'
+import { SegmentedPill, ViewCubeOverlay } from '../shared/controls'
+import { CommandPalette, DockResizer, useDockWidth } from '../shared/PrecisionUI'
+import { indexTree, geometryPicks, explosionScope, type TreeItem } from '../assembly/tree'
+import { useSelection } from './useSelection'
+import { useViewport } from './useViewport'
+import { Header } from './Header'
+import { filters, HitIcon, sectionMiddle } from '../shared/inspect'
+import { MeasurePanel } from '../measurement/measure'
+import {
+  identity,
+  describe,
+  reference,
+  type Hit,
+  type Mode,
+  type Section,
+  type Style,
+  type Orientation,
+} from '../shared/types'
+import './style.css'
+
+import { AssemblyPanel, type Inspection } from '../assembly/assembly'
+import { ActionTimelineHUD } from '../design/ActionTimelineHUD'
+import { DesignPanel } from '../design/DesignPanel'
+import { useSession, type Model } from '../design/session'
+import { ModelTree } from '../assembly/ModelTree'
+import { ChecksPanel } from '../checks/ChecksPanel'
+import type { Pair, SelectedIssue } from '../checks/results'
+import { Tool } from '../shared/Tool'
+
+type Fit = Orientation | 'fit' | 'normal' | 'focus'
+const modeName = (mode: Mode) => filters.find((f) => f.value === mode)?.label
+const empty: Model = { id: '', name: '正在打开', parts: [], roots: [], complete: false }
+
+export function Workbench() {
+  const [model, setModel] = useState<Model>(empty)
+  const [theme, setThemeState] = useState<'light' | 'studio'>(() => {
+    try {
+      const saved = localStorage.getItem('easycad.theme')
+      if (saved === 'light' || saved === 'studio') return saved
+    } catch {
+      /* ignore */
+    }
+    return 'studio'
+  })
+  const setTheme = (next: 'light' | 'studio') => {
+    setThemeState(next)
+    try {
+      localStorage.setItem('easycad.theme', next)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+  }, [theme])
+
+  const [leftW, setLeftW, resetLeftW] = useDockWidth('easycad.leftW', 256, 208, 420)
+  const [rightW, setRightW, resetRightW] = useDockWidth('easycad.rightW', 356, 300, 500)
+  const [palette, setPalette] = useState(false)
+
+  const [tree, setTree] = useState(innerWidth >= 960)
+  const [list, setList] = useState<'assembly' | 'selection'>('assembly')
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [menu, setMenu] = useState('')
+  const [hidden, setHidden] = useState<string[]>([])
+  const [prior, setPrior] = useState<string[] | null>(null)
+  const [style, setStyle] = useState<Style>('edges')
+  const [grid, setGrid] = useState(true)
+  const [ghost, setGhost] = useState(false)
+  const [expansion, setExpansion] = useState({ key: '', amount: 0 })
+  const [cut, setCut] = useState<Section | null>(null)
+  const [perspective, setPerspective] = useState(false)
+  const [loading, setLoading] = useState(true)
+
+  const notifyError = (msg: string) => {
+    if (msg) toast.error(msg)
+  }
+  const notifyInfo = (msg: string) => {
+    if (msg) toast(msg)
+  }
+
+  const session = useSession(notifyError)
+  const { state, act, busy, pending, head } = session
+  const [panel, setPanel] = useState(innerWidth >= 960)
+  const [followLive, setFollowLive] = useState(true)
+
+  useEffect(() => {
+    if (state?.job?.id) setFollowLive(true)
+  }, [state?.job?.id])
+
+  useEffect(() => {
+    const width = matchMedia('(max-width: 960px)')
+    const adapt = () => setTree(!width.matches)
+    width.addEventListener('change', adapt)
+    return () => width.removeEventListener('change', adapt)
+  }, [])
+
+  const [frame, setFrame] = useState(false)
+  const { parts, id } = model
+  const { roots, byKey, partLabel } = useMemo(() => indexTree(model), [model])
+  const assembly = roots.some((root) => root.children.length)
+  const [checksOpen, setChecksOpen] = useState(false)
+  const [issueRef, setIssue] = useState<SelectedIssue>()
+  const [inspection, inspect] = useState<Inspection | null>(null)
+  const locked = state?.project.locked || []
+
+  const selection = useSelection({
+    byKey,
+    parts,
+    hidden,
+    setHidden,
+    setMenu,
+    setNote: notifyInfo,
+    setTree,
+    setChecksOpen,
+    clearLink: () => {
+      setIssue(undefined)
+      inspect(null)
+    },
+  })
+  const {
+    selected,
+    setSelected,
+    refs,
+    picks,
+    filter,
+    setFilter,
+    multi,
+    setMulti,
+    measuring,
+    command,
+    preset,
+    select,
+    changeTool,
+    clear,
+    drop,
+    begin,
+  } = selection
+
+  const scope = useMemo(
+    () => (inspection ? null : explosionScope(byKey, selected, hidden)),
+    [inspection, byKey, selected, hidden],
+  )
+  const explode = scope && scope.key === expansion.key ? expansion.amount : 0
+  const setExplode = (amount: number) => setExpansion({ key: scope?.key || '', amount })
+  useEffect(() => {
+    if (scope?.key !== expansion.key && expansion.amount) setExpansion({ key: '', amount: 0 })
+    if (!scope) setMenu((open) => (open === 'explode' ? '' : open))
+  }, [scope?.key, expansion])
+
+  const keys = new Set(picks.map((h) => h.key))
+  const geometry = useMemo(() => geometryPicks(byKey, picks), [byKey, picks])
+  const title = (key: string) => byKey.get(key)?.label || ''
+  const describeHit = (hit: Hit) => (byKey.get(hit.key)?.children.length ? '装配' : describe(hit))
+  const canAlign = picks.length === 1 && !!(picks[0].surface?.normal || picks[0].surface?.axis)
+  const choose = (name: string) => setMenu(menu === name ? '' : name)
+
+  async function open(file: File) {
+    if (busy) return
+    setMenu('')
+    setLoading(true)
+    await act('view/open?name=' + encodeURIComponent(file.name), {}, file)
+    setLoading(false)
+  }
+
+  const [priorDraft, showPriorDraft] = useState('')
+  const reviewing = !!state?.before && priorDraft === state.model.id
+  const hasLivePreview = Boolean(state?.job?.preview_id && state?.stable)
+  const target = reviewing
+    ? state?.before
+    : state?.job && !followLive && state?.stable
+      ? state.stable
+      : state?.model
+  const { host, view, loadedProject } = useViewport({
+    model,
+    target,
+    state,
+    select,
+    explode,
+    setError: notifyError,
+    setPerspective,
+    setLoading,
+    setModel,
+    reset: (next, same) => {
+      inspect(null)
+      selection.reset(same)
+      setMenu('')
+      setHidden([])
+      setPrior(null)
+      setCut(null)
+      setExpansion({ key: '', amount: 0 })
+      setExpanded(new Set(next.roots.map((n) => n.key)))
+      setIssue(undefined)
+      setList('assembly')
+      if (!same) setChecksOpen(false)
+    },
+    preserveUpdate: (next) => {
+      const validKeys = new Set(next.parts.map((p) => p.key))
+      setHidden((old) => old.filter((k) => validKeys.has(k)))
+      setPrior((old) => (old ? old.filter((k) => validKeys.has(k)) : null))
+      setSelected((old) =>
+        old.filter(
+          (h) =>
+            validKeys.has(h.key) &&
+            (next.id === model.id || (h.face == null && h.edge == null && h.vertex == null && h.solid == null)),
+        ),
+      )
+      if (inspection && (!validKeys.has(inspection.link.a) || (inspection.link.b && !validKeys.has(inspection.link.b)))) {
+        inspect(null)
+      }
+      setExpanded((old) => new Set([...old, ...next.roots.map((n) => n.key)]))
+    },
+  })
+
+  const canSend =
+    !!state &&
+    !reviewing &&
+    !loading &&
+    (id === state.model.id || id === state.stable?.id) &&
+    loadedProject.current === state.active
+  const ready = !!state && !reviewing && !loading && (id || null) === head && model.complete
+  const showChecks = !!(id && target?.complete && !measuring)
+  const checks = target?.id === id ? target.checks : null
+  const issue =
+    issueRef &&
+    issueRef.token === checks?.token &&
+    !inspection &&
+    !measuring &&
+    selected.some((h) => h.key === issueRef.a) &&
+    selected.some((h) => h.key === issueRef.b)
+      ? issueRef
+      : undefined
+
+  function toggleLock(partKey: string) {
+    if (pending || reviewing) return
+    const next = locked.includes(partKey) ? locked.filter((k) => k !== partKey) : [...locked, partKey]
+    void act('design/lock', { keys: next }).then((ok) => {
+      if (ok) toast(locked.includes(partKey) ? `已解除锁定：${partLabel(partKey)}` : `已锁定保护：${partLabel(partKey)}`)
+    })
+  }
+
+  function referenceCheck(members: string[], pair?: Pair) {
+    inspect(null)
+    setMenu('')
+    setCut(null)
+    setExpansion({ key: '', amount: 0 })
+    setPrior(null)
+    setHidden((old) => old.filter((k) => !members.includes(k)))
+    setSelected(members.map((key) => ({ key })))
+    setIssue(pair && checks?.token ? { ...pair, token: checks.token } : undefined)
+    setPanel(true)
+    if (innerWidth < 920) setTree(false)
+    requestAnimationFrame(() => {
+      view.current?.fit('focus')
+      document.querySelector<HTMLTextAreaElement>('.entry textarea')?.focus()
+    })
+  }
+
+  async function send(text: string, includeView: boolean, attachment: string) {
+    const scene = view.current
+    if (!scene || !canSend || !state || state.job?.changing) return false
+    const pose = scene.nav.pose
+    return act('design/send', {
+      text,
+      task: state.job?.id,
+      reference: attachment ? attachment.split(',')[1] : null,
+      project: state.active,
+      version: id || null,
+      picks: selected.map(reference),
+      issue: issue ? { token: issue.token, a: issue.a, b: issue.b } : null,
+      hidden,
+      view: {
+        projection: pose.perspective ? 'perspective' : 'orthographic',
+        style,
+        eye: pose.eye,
+        target: pose.target,
+        zoom: pose.zoom,
+        scale: pose.scale,
+        relation: inspection?.id || null,
+        drive_value: inspection?.value || 0,
+        section: cut,
+        transparent: ghost,
+        explode,
+        scope: scope?.key || null,
+      },
+      image: includeView && parts.length ? scene.snapshot(theme === 'studio') : null,
+    })
+  }
+
+  useEffect(() => {
+    view.current?.update({
+      mode: filter,
+      hidden,
+      inspection,
+      picks: inspection ? [] : geometry,
+      scope,
+      style,
+      grid,
+      ghost,
+      cut,
+      dark: theme === 'studio',
+      explode,
+    })
+  }, [filter, hidden, geometry, scope, style, grid, ghost, cut, theme, explode, id, inspection])
+
+  useEffect(() => {
+    const scene = view.current
+    if (!scene) return
+    return scene.showOverlap(issue?.mesh)
+  }, [id, issue?.mesh])
+
+  useEffect(() => {
+    if (frame) {
+      view.current?.fit('fit', false)
+      setFrame(false)
+    }
+  }, [frame])
+
+  function go(v: Fit) {
+    view.current?.fit(v)
+    setMenu('')
+  }
+
+  function hide(node: TreeItem) {
+    inspect(null)
+    const branch = new Set(node.leaves)
+    const others = hidden.filter((key) => !branch.has(key))
+    const show = node.leaves.every((key) => hidden.includes(key))
+    setHidden(show ? others : [...others, ...node.leaves])
+    if (!show) {
+      setSelected((old) => old.filter((h) => !byKey.get(h.key)?.leaves.every((k) => branch.has(k))))
+      if (refs.some((h) => branch.has(h.key))) begin(command, preset)
+    }
+  }
+
+  function isolate() {
+    inspect(null)
+    if (prior) {
+      setHidden(prior)
+      setPrior(null)
+    } else if (picks.length) {
+      setPrior(hidden)
+      const members = new Set(geometry.map((g) => g.key))
+      setHidden(parts.filter((p) => !members.has(p.key)).map((p) => p.key))
+    }
+    setFrame(true)
+  }
+
+  useEffect(() => {
+    function key(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setPalette((v) => !v)
+        return
+      }
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement).tagName)) return
+      if (e.key === 'Tab') {
+        e.preventDefault()
+        const anyOpen = tree || panel
+        setTree(!anyOpen)
+        setPanel(!anyOpen)
+        return
+      }
+      if (e.key === 'Escape') {
+        if (palette) setPalette(false)
+        else if (menu) setMenu('')
+        else if (measuring) changeTool(false)
+        else {
+          clear()
+          setMulti(false)
+        }
+        return
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return
+      if (/^[0-4]$/.test(e.key)) setFilter(filters[Number(e.key)].value)
+      if (e.key.toLowerCase() === 'f') go('fit')
+      if (e.key === 'End' || e.key === 'Home') {
+        e.preventDefault()
+        go(e.key === 'End' ? 'iso' : 'tri')
+      }
+      if (e.key.toLowerCase() === 'm') changeTool(!measuring)
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  })
+
+  const showAll = () => {
+    setPrior(null)
+    setHidden([])
+    setFrame(true)
+  }
+
+  const rightOpen = measuring || (!!state && panel)
+  useEffect(() => {
+    const narrow = innerWidth <= 820
+    view.current?.setInsets(tree && !narrow ? leftW + 18 : 0, rightOpen && !narrow ? rightW + 18 : 0)
+  }, [tree, rightOpen, leftW, rightW, view])
+  const dockStyle = {
+    '--left-w': `${leftW}px`,
+    '--right-w': `${rightW}px`,
+    '--left-offset': tree ? `${leftW + 10}px` : '0px',
+    '--right-offset': rightOpen ? `${rightW + 10}px` : '0px',
+  } as CSSProperties
+
+  return (
+    <Tooltip.Provider delayDuration={240}>
+      <main
+        style={dockStyle}
+        className={theme + (measuring ? ' measuring' : panel ? ' designing' : '')}
+        onPointerDown={(e) => {
+          if (!(e.target as Element).closest('[data-menu]')) setMenu('')
+        }}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault()
+          const file = e.dataTransfer.files[0]
+          if (file && !loading && !busy) open(file)
+        }}
+      >
+        {/* Full-bleed 100vw x 100vh 3D Stage */}
+        <section className="model">
+          <div ref={host} className="canvas" />
+          {!tree && (
+            <Tool title="展开零件树" shortcut="Tab" className="treeBtn chrome-bar" onClick={() => setTree(true)}>
+              <PanelLeftOpen />
+            </Tool>
+          )}
+          {(cut || explode > 0 || prior || inspection) && !menu && (
+            <div className="effects">
+              {inspection && (
+                <button onClick={() => inspect(null)}>
+                  退出关系预览
+                  <X />
+                </button>
+              )}
+              {cut && (
+                <button onClick={() => setCut(null)}>
+                  结束剖切
+                  <X />
+                </button>
+              )}
+              {explode > 0 && (
+                <button onClick={() => setExplode(0)}>
+                  收回爆炸
+                  <RotateCcw />
+                </button>
+              )}
+              {prior && (
+                <button onClick={isolate}>
+                  结束隔离
+                  <X />
+                </button>
+              )}
+            </div>
+          )}
+          {reviewing && !measuring && (
+            <div className="effects">
+              <button onClick={() => showPriorDraft('')}>
+                上一稿 · 返回候选
+                <X />
+              </button>
+            </div>
+          )}
+          {!loading && !parts.length && !state?.job && (
+            <div className="empty-model">
+              <Box />
+              <strong>空白工程画布</strong>
+              <button
+                onClick={() => {
+                  setPanel(true)
+                  changeTool(false)
+                  requestAnimationFrame(() =>
+                    document.querySelector<HTMLTextAreaElement>('.entry textarea')?.focus(),
+                  )
+                }}
+              >
+                在设计副驾描述需求，或按 ⌘K 打开示例
+              </button>
+            </div>
+          )}
+          {state?.job && !panel && (
+            <button className="notice" onClick={() => setPanel(true)}>
+              <LoaderCircle className="spin" />
+              {state.job.status}
+            </button>
+          )}
+          {loading && (
+            <div className="notice">
+              <LoaderCircle className="spin" />
+              正在读取 STEP 几何
+            </div>
+          )}
+          {!!picks.length && !measuring && !inspection && (
+            <div className="selectionBar">
+              <HitIcon hit={picks[0]} />
+              <span>
+                {picks.length > 1
+                  ? '已选择 ' + picks.length + ' 项'
+                  : title(picks[0].key) + ' · ' + describeHit(picks[0])}
+              </span>
+              {canAlign && (
+                <Tool title="对正所选面" onClick={() => go('normal')}>
+                  <View />
+                </Tool>
+              )}
+              <Tool title="聚焦所选" onClick={() => go('focus')}>
+                <Focus />
+              </Tool>
+              {parts.length > 1 && (
+                <Tool title={prior ? '结束隔离' : '隔离所选'} onClick={isolate}>
+                  <Scan />
+                </Tool>
+              )}
+              <Tool title="清除选择" shortcut="Esc" onClick={clear}>
+                <X />
+              </Tool>
+            </div>
+          )}
+          <ActionTimelineHUD
+            job={state?.job || null}
+            timeline={state?.timeline}
+            parts={parts}
+            followLive={followLive}
+            canToggleFollow={hasLivePreview}
+            onToggleFollow={() => setFollowLive((v) => !v)}
+            onFocusPart={(key) => {
+              inspect(null)
+              setIssue(undefined)
+              setHidden((old) => old.filter((k) => k !== key))
+              setSelected([{ key }])
+              requestAnimationFrame(() => view.current?.fit('focus'))
+            }}
+          />
+          <ViewCubeOverlay go={go} back={() => view.current?.nav.back()} />
+          <footer className="statusbar">
+            <span className="status-hints">
+              <MousePointer2 />
+              {measuring ? '测量 · 选择' + modeName(filter) : '左键旋转 · 右键平移 · 滚轮缩放'}
+              <span>
+                <kbd>Shift</kbd> 多选
+              </span>
+              <span>
+                <kbd>Tab</kbd> 纯净视口
+              </span>
+              <span>
+                <kbd>⌘K</kbd> 命令
+              </span>
+            </span>
+            <i />
+            <span className="status-telemetry">
+              {locked.length > 0 && (
+                <span className="locked-pill">
+                  <Lock style={{ width: 11, height: 11 }} />
+                  锁定 {locked.length}
+                </span>
+              )}
+              <span>
+                {parts.length - hidden.length} / {parts.length} 件
+              </span>
+              <em />
+              <span>mm</span>
+            </span>
+          </footer>
+        </section>
+
+        {/* Single Unified Precision Top Header */}
+        <Header
+          {...{
+            model,
+            session,
+            menu,
+            choose,
+            setMenu,
+            reviewing,
+            selection,
+            theme,
+            setTheme,
+            ghost,
+            setGhost,
+            grid,
+            setGrid,
+            panel,
+            setPanel,
+            setTree,
+            loading,
+            open,
+            parts,
+            cut,
+            setCut,
+            scope,
+            explode,
+            setExplode,
+            style,
+            setStyle,
+            perspective,
+          }}
+          toggleProjection={() => view.current?.nav.toggle()}
+          fit={() => go('fit')}
+          openPalette={() => setPalette(true)}
+        />
+
+        {/* Floating Resizable Left Assembly & Checks Dock */}
+        {tree && (
+          <aside className="dock">
+            <div className="dock-inner">
+              <div className="treehead">
+                <SegmentedPill
+                  value={list}
+                  onChange={(next) => {
+                    setChecksOpen(false)
+                    setList(next)
+                  }}
+                  ariaLabel="模型面板"
+                  options={[
+                    {
+                      value: 'assembly',
+                      label: assembly ? '装配' : '零件',
+                      icon: assembly ? <Boxes /> : <Box />,
+                    },
+                    { value: 'selection', label: '已选 ' + picks.length, icon: <MousePointer2 /> },
+                  ]}
+                />
+                <Tool title="收起零件树" shortcut="Tab" onClick={() => setTree(false)}>
+                  <ChevronsLeft />
+                </Tool>
+              </div>
+              {showChecks && target && (
+                <ChecksPanel
+                  model={target}
+                  open={checksOpen}
+                  active={issue}
+                  toggle={() => setChecksOpen(!checksOpen)}
+                  run={() => void act('geometry/check')}
+                  choose={referenceCheck}
+                  label={partLabel}
+                />
+              )}
+              {!(showChecks && checksOpen) && (
+                <>
+                  <div className="rows">
+                    {list === 'assembly' ? (
+                      <ModelTree
+                        {...{
+                          roots,
+                          parts,
+                          expanded,
+                          setExpanded,
+                          hidden,
+                          locked,
+                          onToggleLock: !reviewing ? toggleLock : undefined,
+                          keys,
+                          select,
+                          hide,
+                          multi,
+                          setTree,
+                        }}
+                      />
+                    ) : (
+                      <>
+                        {!picks.length && <p>尚未选择对象</p>}
+                        {picks.map((h, i) => (
+                          <button key={identity(h)} className="choice" onClick={() => drop(i)}>
+                            <HitIcon hit={h} />
+                            {title(h.key)} · {describeHit(h)}
+                            <i />
+                            <X />
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                  <AssemblyPanel
+                    key={id}
+                    project={state?.active || ''}
+                    version={id}
+                    assembly={model.assembly}
+                    parts={parts}
+                    members={new Set(geometry.map((h) => h.key))}
+                    active={inspection}
+                    inspect={(v) => {
+                      setIssue(undefined)
+                      inspect(v)
+                      if (v) {
+                        setExpansion({ key: '', amount: 0 })
+                        setMenu('')
+                        setHidden((old) => old.filter((k) => k !== v.link.a && k !== v.link.b))
+                      }
+                    }}
+                    disabled={measuring || pending || !model.complete || reviewing}
+                  />
+                </>
+              )}
+              <div className="treeFoot">
+                <button onClick={showAll} disabled={!hidden.length}>
+                  <Eye />
+                  全部显示
+                </button>
+                {parts.length > 1 && (
+                  <button onClick={isolate} disabled={!prior && !picks.length}>
+                    <Scan />
+                    {prior ? '结束隔离' : '隔离所选'}
+                  </button>
+                )}
+              </div>
+            </div>
+            <DockResizer side="right" width={leftW} onResize={setLeftW} onReset={resetLeftW} />
+          </aside>
+        )}
+
+        {/* Floating Resizable Right Engineering Copilot Dock */}
+        {state && (
+          <div hidden={!panel || measuring} className="assistant-dock">
+            <DockResizer side="left" width={rightW} onResize={setRightW} onReset={resetRightW} />
+            <DesignPanel
+              key={state.active}
+              issue={issue}
+              clearIssue={clear}
+              session={session}
+              relation={
+                inspection
+                  ? inspection.link.label ||
+                    title(inspection.link.a) +
+                      (inspection.link.b ? ' ↔ ' + title(inspection.link.b) : ' · 固定基准')
+                  : ''
+              }
+              clearRelation={() => inspect(null)}
+              picks={selected}
+              label={(h) => (issue ? partLabel(h.key) : partLabel(h.key) + ' · ' + describeHit(h))}
+              drop={drop}
+              ready={ready}
+              displayedId={id}
+              canSend={canSend}
+              reviewing={reviewing}
+              choosePart={(key) => {
+                inspect(null)
+                setIssue(undefined)
+                setSelected([{ key }])
+                setHidden((old) => old.filter((k) => k !== key))
+                requestAnimationFrame(() => view.current?.fit('focus'))
+              }}
+              onPinCandidate={() => setFollowLive(false)}
+              switchView={() => showPriorDraft(reviewing ? '' : state.model.id)}
+              close={() => setPanel(false)}
+              send={send}
+            />
+          </div>
+        )}
+
+        {/* Floating Resizable Right Measurement Panel */}
+        {measuring && (
+          <div className="assistant-dock">
+            <DockResizer side="left" width={rightW} onResize={setRightW} onReset={resetRightW} />
+            <MeasurePanel
+              project={state?.active || ''}
+              version={id}
+              parts={parts}
+              hits={refs}
+              command={command}
+              change={begin}
+              preset={preset}
+              drop={drop}
+              close={() => changeTool(false)}
+              viewer={view.current}
+              exploded={explode > 0}
+            />
+          </div>
+        )}
+
+        <CommandPalette
+          open={palette}
+          onOpenChange={setPalette}
+          parts={parts}
+          focusPart={(key) => {
+            inspect(null)
+            setIssue(undefined)
+            setHidden((old) => old.filter((k) => k !== key))
+            setSelected([{ key }])
+            requestAnimationFrame(() => view.current?.fit('focus'))
+          }}
+          goView={go}
+          onMeasure={() => changeTool(!measuring)}
+          onSection={() => {
+            if (!parts.length) return
+            if (cut) setCut(null)
+            else {
+              setCut({ axis: 'Z', offset: sectionMiddle('Z', parts), flip: false })
+              setMenu('section')
+            }
+          }}
+          onCheck={() => {
+            if (showChecks) {
+              setTree(true)
+              setChecksOpen(true)
+              void act('geometry/check')
+            }
+          }}
+          onToggleTheme={() => setTheme(theme === 'studio' ? 'light' : 'studio')}
+          theme={theme}
+          onToggleGrid={() => setGrid(!grid)}
+          onToggleGhost={() => setGhost(!ghost)}
+          onToggleCopilot={() => {
+            if (measuring) changeTool(false)
+            setPanel(measuring || !panel)
+          }}
+          onOpenStep={() => document.querySelector<HTMLInputElement>('header input[type="file"]')?.click()}
+        />
+
+        <Toaster position="bottom-center" theme={theme === 'studio' ? 'dark' : 'light'} richColors closeButton />
+      </main>
+    </Tooltip.Provider>
+  )
+}

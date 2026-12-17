@@ -1,0 +1,45 @@
+{
+  "label": "前下控制臂",
+  "members": {
+    "arm": {
+      "label": "下控制臂本体",
+      "color": "#91a4b4"
+    },
+    "front": {
+      "label": "前安装衬套",
+      "color": "#303c4a"
+    },
+    "front_liner": {
+      "label": "前安装内管",
+      "color": "#c9d2db"
+    },
+    "rear": {
+      "label": "后安装衬套",
+      "color": "#303c4a"
+    },
+    "rear_liner": {
+      "label": "后安装内管",
+      "color": "#c9d2db"
+    },
+    "damper": {
+      "label": "减振器衬套",
+      "color": "#303c4a"
+    },
+    "damper_liner": {
+      "label": "减振器内管",
+      "color": "#c9d2db"
+    },
+    "socket": {
+      "label": "球销座圈",
+      "color": "#e39039"
+    },
+    "boot": {
+      "label": "球销防尘套",
+      "color": "#263342"
+    },
+    "pin": {
+      "label": "球头销",
+      "color": "#b1bec7"
+    }
+  }
+}

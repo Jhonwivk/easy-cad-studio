@@ -1,0 +1,42 @@
+"""Trusted entry point of the local macOS CAD process. Only execute after applying the profile."""
+
+import ctypes
+import resource
+import sys
+from pathlib import Path
+
+# The interpreter runs with -I. Only add our installation, never the working directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+resource.setrlimit(resource.RLIMIT_CPU, (190, 200))
+resource.setrlimit(resource.RLIMIT_FSIZE, (256 * 1024**2,) * 2)
+
+
+def main():
+    # Import trusted modules before isolation. A review dependency cannot block
+    # a design worker or an imported STEP from opening.
+    if Path("../inspect.json").is_file():
+        from studio.checks.interference import run_inspection as run
+    else:
+        from studio.geometry.build import build
+
+        if any(Path(name).is_file() for name in ("../design.json", "../view.step", "../snapshot.step")):
+            run = build
+        else:
+            from functools import partial
+
+            from studio.checks.interference import inspect_pair
+
+            run = partial(build, inspect_pair)
+
+    lib = ctypes.CDLL("/usr/lib/libsandbox.dylib")
+    error = ctypes.c_char_p()
+    if lib.sandbox_init(sys.argv[1].encode(), 0, ctypes.byref(error)) != 0:
+        raise RuntimeError(error.value)
+    sys.argv = ["model.py"]
+    run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,28 @@
+{
+  "name": "easy-cad-studio",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "dev": "pnpm build && uv run python -m studio"
+  },
+  "dependencies": {
+    "cmdk": "^1.1.1",
+    "lucide-react": "0.475.0",
+    "motion": "^15.0.3",
+    "radix-ui": "^1.9.0",
+    "react": "19.0.0",
+    "react-dom": "19.0.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "sonner": "^2.0.8",
+    "three": "0.174.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/three": "0.174.0",
+    "typescript": "~5.8.2",
+    "vite": "^7.1.0"
+  }
+}

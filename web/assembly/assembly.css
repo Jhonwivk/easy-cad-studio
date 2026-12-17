@@ -1,0 +1,102 @@
+.relations {
+  border-top: 1px solid var(--rule);
+  font-size: 12px;
+  max-height: 46%;
+  overflow: auto;
+  flex-shrink: 0;
+  scrollbar-width: thin;
+}
+.relations-title {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  text-align: left;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 11.5px;
+  padding: 8px 10px;
+  border-radius: 0;
+  color: var(--muted);
+}
+.relations svg {
+  width: 13px;
+  height: 13px;
+}
+.relation-content {
+  padding: 0 8px 8px;
+}
+.relation-content p,
+.relation-content small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin: 4px 2px 6px;
+  line-height: 1.5;
+}
+.relation-content .relation-error {
+  color: var(--amber);
+}
+.relation-row {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  line-height: 1.45;
+  margin-bottom: 2px;
+}
+.relation-row b,
+.relation-row span {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.relation-row b {
+  font-weight: 550;
+  font-size: 12px;
+}
+.relation-row span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.relation-detail {
+  padding: 9px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  border-radius: var(--r-md);
+  background: var(--base);
+  border: 1px solid var(--rule);
+  margin-bottom: 8px;
+  overflow-wrap: anywhere;
+}
+.relation-detail > div {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.relation-detail strong {
+  font-size: 12px;
+}
+.relation-detail b {
+  font-family: var(--font-mono);
+  color: var(--accent);
+}
+.relation-detail button {
+  padding: 4px;
+}
+.endpoint {
+  display: block;
+}
+.endpoint:before {
+  content: '';
+  display: inline-block;
+  margin-right: 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+.endpoint.second:before {
+  background: var(--accent);
+}

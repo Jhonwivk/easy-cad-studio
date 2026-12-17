@@ -1,0 +1,1308 @@
+"""Task-local synchronous verification tools and file-based RPC bridge for the design agent.
+Inputs: workspace requests under work/.easycad/rpc/ and the active task's model.py / revisions.
+Outputs: deterministic OCCT geometry evidence, static checks, kinematics and multi-view renders.
+Non-goals: prescribing modelling steps, loosening workspace-write sandboxing, or adopting revisions.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import stat
+import sys
+import tempfile
+import time
+from pathlib import Path
+from threading import Event, Lock, Thread
+from uuid import uuid4
+
+import numpy as np
+
+from studio.assembly.relations import drive as solve_drive
+from studio.checks.review import prepare_targets
+from studio.geometry.measure import angle_between, axis_distance, enclosed_area, minimum_distance
+from studio.geometry.render import DEFAULT_VIEWS, VIEWS, render_views
+from studio.geometry.runner import SandboxRunner
+from studio.projects.storage import write_json
+from studio.projects.workspace import summarize_revision_diff
+
+TOOL_SPECS: dict[str, dict] = {
+    "build": {
+        "summary": "在隔离沙箱中同步执行 model.py，实时更新工作台三维预览并返回几何摘要。",
+        "usage": "easycad build [--force]",
+        "args": {"--force": "即使 model.py 与上次构建相同也重新计算"},
+        "units": "长度 mm，体积 mm³，直径 mm",
+        "output": "revision, reused, parts, exchange, assembly, requirements_declared",
+        "example": "easycad build",
+    },
+    "check": {
+        "summary": "同步运行静态实体干涉求交与 CHECKS 要求实测；若 model.py 有改动则先自动构建。",
+        "usage": "easycad check [--force]",
+        "args": {"--force": "强制重新执行静态干涉检查"},
+        "units": "重叠体积 mm³（> 1e-6 记为重叠），间隙 mm",
+        "output": "revision, status, total, excluded, tested, unknown, invalid, overlaps, targets, recheck",
+        "example": "easycad check",
+    },
+    "inspect": {
+        "summary": "读取零件拓扑与精确几何参数（面/边/实体索引、法向、轴线、直径、面积、边长、包围盒）。",
+        "usage": "easycad inspect [--part KEY] [--kind summary|faces|edges|solids] [--limit N]",
+        "args": {
+            "--part": "零件 key；省略时返回全部零件的拓扑计数与摘要",
+            "--kind": "summary（默认）| faces | edges | solids",
+            "--limit": "最多返回条数，默认 40",
+        },
+        "units": "坐标与长度 mm，面积 mm²，体积 mm³",
+        "output": "revision, parts 或 part 详细拓扑列表",
+        "example": "easycad inspect --part base --kind faces --limit 20",
+    },
+    "measure": {
+        "summary": "对当前几何（或指定运动副驱动姿态）执行精确 OCCT 测量：最小距离（distance）、轴心距（axis_distance）、夹角（angle）或闭合轮廓面积（enclosed）。",
+        "usage": "easycad measure [--op distance|axis_distance|angle|enclosed] [--joint INDEX --value NUMBER] TARGET [TARGET ...]",
+        "args": {
+            "--op": "distance（默认）| axis_distance（两圆柱/圆边中心距）| angle（面/轴夹角）| enclosed（闭合边面积）",
+            "--joint": "可选；ASSEMBLY.joints 中的 0-based 运动副序号（需与 --value 同用，在驱动后的精确姿态下测量）",
+            "--value": "可选；相对零位的驱动值（转动副为 deg，移动副为 mm）",
+            "TARGET": "引用格式：key | key:face:N | key:edge:N | key:vertex:N | key:solid:N",
+        },
+        "units": "长度/距离 mm，角度 deg，面积 mm²",
+        "output": "revision, op, pose(可选), distance_mm / angle_deg / area_mm2",
+        "example": "easycad measure --op distance --joint 0 --value 45 stop_block rocker_arm",
+    },
+    "drive": {
+        "summary": "按 ASSEMBLY 中声明的运动副试动求解刚体姿态，或加 --sweep 在行程范围内多姿态抽检干涉与精确最小间隙。",
+        "usage": "easycad drive --joint INDEX (--value NUMBER | --sweep [--steps 5] [--clearance a:b,c:d])",
+        "args": {
+            "--joint": "ASSEMBLY.joints 中的 0-based 序号",
+            "--value": "相对零位的驱动值（转动副为度 deg，移动副为 mm）",
+            "--sweep": "沿 limits 行程均匀采样多姿态并检测运动干涉",
+            "--steps": "行程采样点数（2~11，默认 5）",
+            "--clearance": "仅配合 --sweep；逗号分隔的零件对（如 stop_block:rocker_arm,stop_block:handle），返回各姿态精确 OCCT 最小间隙与全行程最小值",
+        },
+        "units": "转动副 deg，移动副 mm，位移 translation_mm (mm)，重叠 overlap_mm3 (mm³)，间隙 distance_mm (mm)",
+        "output": "moved_parts 或 sweep 采样干涉与 clearance_summary 结果",
+        "example": "easycad drive --joint 0 --sweep --steps 11 --clearance stop_block:rocker_arm",
+    },
+    "render": {
+        "summary": "渲染当前几何的多视角正交/等轴测 PNG 图片到工作目录，用于视觉自检形态与干涉。",
+        "usage": "easycad render [--views iso,front,right,top] [--parts k1,k2] [--overlaps] [--out preview.png]",
+        "args": {
+            "--views": f"逗号分隔的 1-4 个视角，可选: {', '.join(VIEWS)}",
+            "--parts": "逗号分隔的零件 key 子集；省略时渲染全部零件",
+            "--overlaps": "若最近一次 check 检出重叠，红色高亮叠加重叠实体",
+            "--out": "输出到工作目录的 PNG 文件名（默认 preview.png）",
+        },
+        "units": "比例尺 mm，像素 px",
+        "output": "revision, path, views, parts, overlaps_highlighted, width, height, bounds_mm",
+        "example": "easycad render --views iso,front,top --overlaps --out check.png",
+    },
+    "help": {
+        "summary": "列出全部可用命令，或查看指定命令的参数、单位与示例。",
+        "usage": "easycad help [COMMAND]",
+        "args": {"COMMAND": "可选命令名"},
+        "units": "无",
+        "output": "命令清单或单命令完整说明",
+        "example": "easycad help measure",
+    },
+}
+
+HELP_TOPICS: dict[str, dict] = {
+    "model": {
+        "summary": "model.py 编写与实体发布约定（show / group / result / build / input.step）。",
+        "details": (
+            '通过 show("key", shape, "名称", "#91a3b2") 发布实体，每次调用与保存 model.py 都会实时增量推送到工作台三维视口预览。'
+            '复杂多件模型可先保存关键基准件供工程师边看边审，再继续细化其余特征。'
+            '需要子装配时加 group="名称" 或 group=["上层","下层"]；参考包络面/片体可传 role="reference"。'
+            "key 须唯一且以英文字母开头。也可赋值 result 或定义 build() 返回实体或字典。已导入 STEP 的项目目录下有 input.step 可直接复用。"
+        ),
+    },
+    "assembly": {
+        "summary": "model.py 顶层 ASSEMBLY 运动副与装配约束声明格式。",
+        "schema": {
+            "grounded": ["固定件key"],
+            "joints": [
+                {
+                    "kind": "rigid|revolute|slider|cylindrical|ball|planar",
+                    "a": "父件key",
+                    "b": "子件key",
+                    "label": "名称",
+                    "origin": [0, 0, 0],
+                    "axis": [0, 0, 1],
+                    "limits": [-45, 45],
+                }
+            ],
+            "constraints": [
+                {
+                    "kind": "coaxial|coincident|parallel|perpendicular|distance",
+                    "a": "实例A",
+                    "b": "实例B",
+                    "label": "名称",
+                    "face_a": 0,
+                    "face_b": 0,
+                    "value": 0,
+                }
+            ],
+        },
+        "notes": "轴和中心用原始装配世界坐标（mm），单自由度限位相对零位（度或 mm），未知时省略；无依据不得虚构约束。",
+    },
+    "checks": {
+        "summary": "model.py 顶层 CHECKS 自动实测要求声明格式。",
+        "schema": [
+            {"keys": ["实例A", "实例B"], "mm": 3.0},
+            {"keys": ["实例"], "axis": "X|Y|Z", "mm": 120.0, "tolerance": 0.1},
+            {"kind": "bore", "keys": ["实例"], "mm": 16.0, "tolerance": 0.05, "near": [0, 0, 0]},
+            {
+                "kind": "axis_distance",
+                "keys": ["实例A", "实例B"],
+                "mm": 70.0,
+                "tolerance": 0.05,
+                "near_a": [-35, 0, 0],
+                "near_b": [35, 0, 0],
+            },
+            {"kind": "frozen", "keys": ["受保护实例"]},
+        ],
+        "notes": "仅记录用户明确给出的最小间隙、XYZ 外形、孔径、轴心距或冻结保护要求，未指定公差时省略 tolerance。",
+    },
+}
+
+_SAFE_PNG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}\.png$")
+_REQ_FILE = re.compile(r"^req-([0-9a-f]{16,32})\.json$")
+_TARGET_REF = re.compile(r"^([A-Za-z][A-Za-z0-9_-]{0,79})(?::(face|edge|vertex|solid):([0-9]{1,6}))?$")
+
+_CLI_TEMPLATE = '''"""Task-local EasyCAD verification CLI. Pure stdlib; communicates via workspace RPC files."""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from uuid import uuid4
+
+SPECS = __SPECS_JSON__
+TOPICS = __TOPICS_JSON__
+
+
+def show_help(name=None):
+    if name:
+        if name in SPECS:
+            print(json.dumps({"ok": True, "command": name, **SPECS[name]}, ensure_ascii=False, indent=2))
+            return 0
+        if name in TOPICS:
+            print(json.dumps({"ok": True, "topic": name, **TOPICS[name]}, ensure_ascii=False, indent=2))
+            return 0
+        print(
+            json.dumps(
+                {"ok": False, "error": f"未知命令或主题: {name}", "commands": list(SPECS), "topics": list(TOPICS)},
+                ensure_ascii=False,
+            )
+        )
+        return 1
+    summary = {k: {"summary": v["summary"], "usage": v["usage"]} for k, v in SPECS.items()}
+    topics = {k: v["summary"] for k, v in TOPICS.items()}
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "commands": summary,
+                "topics": topics,
+                "tip": "运行 easycad help <command|topic> 查看详细参数、单位或格式",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def parse_args(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        return ("help", {"command": argv[1] if len(argv) > 1 and argv[0] == "help" else None})
+    cmd = argv[0]
+    rest = argv[1:]
+    if cmd not in SPECS:
+        raise ValueError(f"未知命令: {cmd}，可运行 easycad help 查看可用命令")
+    if any(a in ("-h", "--help") for a in rest):
+        return ("help", {"command": cmd})
+    params = {}
+    i = 0
+    positionals = []
+    while i < len(rest):
+        tok = rest[i]
+        if tok in ("--force", "--overlaps", "--sweep"):
+            params[tok[2:]] = True
+            i += 1
+        elif tok.startswith("--") and "=" in tok:
+            key, val = tok[2:].split("=", 1)
+            params[key] = val
+            i += 1
+        elif tok.startswith("--"):
+            key = tok[2:]
+            if i + 1 >= len(rest):
+                raise ValueError(f"参数 {tok} 缺少取值")
+            params[key] = rest[i + 1]
+            i += 2
+        else:
+            positionals.append(tok)
+            i += 1
+    if positionals:
+        params["targets"] = positionals
+    return (cmd, params)
+
+
+def rpc_call(rpc_dir, cmd, params):
+    req_id = uuid4().hex
+    req_tmp = rpc_dir / f"req-{req_id}.json.tmp"
+    req_path = rpc_dir / f"req-{req_id}.json"
+    res_path = rpc_dir / f"res-{req_id}.json"
+    payload = json.dumps({"id": req_id, "cmd": cmd, "params": params}, ensure_ascii=False)
+    req_tmp.write_text(payload, encoding="utf-8")
+    os.replace(req_tmp, req_path)
+    deadline = time.monotonic() + 260.0
+    while time.monotonic() < deadline:
+        if res_path.is_file():
+            try:
+                data = json.loads(res_path.read_bytes())
+            except Exception:
+                time.sleep(0.03)
+                continue
+            try:
+                res_path.unlink()
+            except OSError:
+                pass
+            return data
+        time.sleep(0.03)
+    try:
+        req_path.unlink()
+    except OSError:
+        pass
+    return {"ok": False, "error": "等待 EasyCAD 核验服务响应超时"}
+
+
+def main():
+    try:
+        cmd, params = parse_args(sys.argv[1:])
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    if cmd == "help":
+        return show_help(params.get("command"))
+    rpc_dir = Path(__file__).resolve().parent.parent / "rpc"
+    if not rpc_dir.is_dir():
+        print(json.dumps({"ok": False, "error": "RPC 目录不可用"}, ensure_ascii=False))
+        return 1
+    res = rpc_call(rpc_dir, cmd, params)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def install_cli(work: Path) -> Path:
+    """Install the self-contained easycad CLI and RPC folder inside the disposable task workdir."""
+    base = work / ".easycad"
+    bin_dir = base / "bin"
+    rpc_dir = base / "rpc"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    rpc_dir.mkdir(parents=True, exist_ok=True)
+
+    cli_py = bin_dir / "cli.py"
+    code = _CLI_TEMPLATE.replace("__SPECS_JSON__", json.dumps(TOOL_SPECS, ensure_ascii=False)).replace(
+        "__TOPICS_JSON__", json.dumps(HELP_TOPICS, ensure_ascii=False)
+    )
+    cli_py.write_text(code, encoding="utf-8")
+
+    wrapper = bin_dir / "easycad"
+    py = sys.executable.replace("'", "'\"'\"'")
+    wrapper.write_text(
+        f'#!/bin/sh\nexec \'{py}\' -IB "$(dirname "$0")/cli.py" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return bin_dir
+
+
+def _part_summary(part: dict) -> dict:
+    lo = part.get("lo") or [0, 0, 0]
+    hi = part.get("hi") or [0, 0, 0]
+    return {
+        "key": part["key"],
+        "label": part.get("label", part["key"]),
+        "bounds_mm": [lo, hi],
+        "size_mm": [round(hi[i] - lo[i], 5) for i in range(3)],
+        "volume_mm3": round(part["volume"], 5) if "volume" in part else None,
+        "diameters_mm": part.get("diameters", []),
+        "solids": part.get("solids"),
+    }
+
+
+def _parse_ref(token: str) -> tuple[str, str, int]:
+    match = _TARGET_REF.fullmatch(token.strip())
+    if not match:
+        raise ValueError(f"无效几何引用: {token}（应为 key 或 key:face|edge|vertex|solid:N）")
+    key, kind, idx = match.groups()
+    return (key, kind or "part", int(idx) if idx is not None else 0)
+
+
+def _parse_clearance_pairs(spec: str | list | None, valid_keys: set[str]) -> list[tuple[str, str]]:
+    if not spec:
+        return []
+    pairs: list[tuple[str, str]] = []
+    if isinstance(spec, str):
+        tokens = [t.strip() for t in spec.split(",") if t.strip()]
+        if tokens and all(":" not in t for t in tokens):
+            if len(tokens) != 2:
+                raise ValueError("--clearance 格式应为 partA:partB 或 partA:partB,partC:partD")
+            raw_pairs = [(tokens[0], tokens[1])]
+        else:
+            raw_pairs = []
+            for tok in tokens:
+                parts = [p.strip() for p in tok.split(":")]
+                if len(parts) != 2 or not parts[0] or not parts[1]:
+                    raise ValueError(f"无效 --clearance 零件对: {tok}（应为 partA:partB）")
+                raw_pairs.append((parts[0], parts[1]))
+    elif isinstance(spec, list):
+        raw_pairs = []
+        for item in spec:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError("clearance 列表每项必须是 [partA, partB]")
+            raw_pairs.append((str(item[0]).strip(), str(item[1]).strip()))
+    else:
+        raise ValueError("无效 --clearance 参数")
+
+    seen: set[tuple[str, str]] = set()
+    for a, b in raw_pairs:
+        for k in (a, b):
+            if k not in valid_keys:
+                raise ValueError(f"找不到实体零件 {k}；可用零件: {', '.join(sorted(valid_keys))}")
+        if a == b:
+            raise ValueError(f"间隙测量不能选择同一零件: {a}")
+        if (a, b) not in seen:
+            seen.add((a, b))
+            pairs.append((a, b))
+    return pairs
+
+
+def _geometry_dir(root: Path, ident: str) -> Path:
+    folder = root / ident
+    picking = folder / "picking-v2"
+    if picking.is_dir():
+        return picking
+    return folder / "geometry"
+
+
+class ToolSession:
+    """Host-side synchronous handler for task-local verification RPC calls."""
+
+    def __init__(
+        self,
+        *,
+        root: Path,
+        work: Path,
+        context: dict,
+        initial_source: str,
+        original: Path | None,
+        stop: Event,
+        progress,
+        initial_revision: str | None = None,
+        finish_pending: bool = False,
+    ) -> None:
+        self.root = root
+        self.work = work
+        self.rpc_dir = work / ".easycad" / "rpc"
+        self.model_path = work / "model.py"
+        self.context = context
+        self.initial_source = initial_source
+        self.original = original
+        self.stop = stop
+        self.progress = progress
+
+        self.base_revision: str | None = context.get("revision") or None
+        self.revision: str | None = initial_revision
+        self.last_built_source: str = initial_source
+        self.finish_pending: bool = finish_pending
+        self.build_error: str = ""
+
+        self._last_report: dict | None = None
+        self._last_check_rev: str | None = None
+        self._last_check: dict | None = None
+        self._step_seq = 0
+        self._live_lock = Lock()
+        self._live_thread: Thread | None = None
+        self._live_cancel: Event | None = None
+        self._live_code: str = ""
+        self._live_attempted_source: str = initial_source
+        self._live_ready_code: str = ""
+        self._live_ready_rev: str | None = None
+        self._live_ready_report: dict | None = None
+        self._observed_mtime_ns: int | None = (
+            self.model_path.stat().st_mtime_ns if self.model_path.is_file() else None
+        )
+        self._observed_since: float = 0.0
+        self._scratch = tempfile.TemporaryDirectory(prefix="easycad-check-")
+
+    def _next_step_id(self, prefix: str) -> str:
+        self._step_seq += 1
+        return f"{prefix}-{self._step_seq}"
+
+    def _cancel_live_preview(self, *, join_same_code: str | None = None) -> None:
+        thread = None
+        cancel = None
+        with self._live_lock:
+            if self._live_thread is not None and self._live_thread.is_alive():
+                thread = self._live_thread
+                if join_same_code is None or self._live_code != join_same_code:
+                    cancel = self._live_cancel
+        if cancel is not None:
+            cancel.set()
+        if thread is not None:
+            thread.join(timeout=240.0 if cancel is None else 5.0)
+
+    def close(self) -> None:
+        self._cancel_live_preview()
+        self._scratch.cleanup()
+
+    def tick_live_preview(self) -> None:
+        """Debounced watcher on work/model.py: silently streams progressive 3D previews on save."""
+        if self.stop.is_set() or not self.model_path.is_file() or self.model_path.is_symlink():
+            return
+        try:
+            mtime_ns = self.model_path.stat().st_mtime_ns
+        except OSError:
+            return
+        now = time.monotonic()
+        if mtime_ns != self._observed_mtime_ns:
+            self._observed_mtime_ns = mtime_ns
+            self._observed_since = now
+            with self._live_lock:
+                if self._live_thread is not None and self._live_thread.is_alive() and self._live_cancel:
+                    self._live_cancel.set()
+            return
+        if self._observed_since <= 0.0 or (now - self._observed_since) < 0.32:
+            return
+        with self._live_lock:
+            if self._live_thread is not None and self._live_thread.is_alive():
+                return
+        self._observed_since = 0.0
+        try:
+            code = self._read_model_source()
+        except Exception:
+            return
+        if not code.strip() or code == self.last_built_source or code == self._live_attempted_source:
+            return
+        self._live_attempted_source = code
+        try:
+            compile(code, "model.py", "exec")
+        except SyntaxError:
+            return
+
+        cancel = Event()
+        step_id = self._next_step_id("live")
+        ident = uuid4().hex
+
+        def _worker() -> None:
+            def publish(report, ident=ident):
+                if cancel.is_set() or self.stop.is_set():
+                    return
+                plist = report.get("parts") or []
+                labels = [p.get("label") or p["key"] for p in plist]
+                keys = [p["key"] for p in plist]
+                done_flag = bool(report.get("complete"))
+                self.progress(
+                    status=f"实时建模 · 已生成 {len(plist)} 件" if not done_flag else f"实时预览已就绪 ({len(plist)} 件)",
+                    preview={"id": ident, "report": report},
+                    step={
+                        "id": step_id,
+                        "kind": "preview",
+                        "title": "实时生成三维几何",
+                        "detail": (
+                            f"{len(plist)} 件：" + "、".join(labels[-3:])
+                            if labels
+                            else "正在计算 B-Rep 实体"
+                        ),
+                        "parts": keys[-4:],
+                        "state": "done" if done_flag else "running",
+                    },
+                )
+
+            try:
+                self.progress(
+                    step={
+                        "id": step_id,
+                        "kind": "preview",
+                        "title": "实时生成三维几何",
+                        "detail": "检测到脚本保存，正在增量试算",
+                        "state": "running",
+                    }
+                )
+                report = SandboxRunner().run(
+                    code,
+                    self.root / ident,
+                    cancel,
+                    publish,
+                    original=self.original,
+                    structure=self.context.get("tree"),
+                    design=True,
+                )
+                if cancel.is_set() or self.stop.is_set():
+                    return
+                exchange = report.get("exchange") or {}
+                if not exchange.get("valid") or exchange.get("expected") != exchange.get("read"):
+                    return
+                baseline = self.context.get("input_revision")
+                if baseline:
+                    write_json(self.root / ident / "inputs.json", {"input_revision": baseline})
+                with self._live_lock:
+                    self._live_ready_code = code
+                    self._live_ready_rev = ident
+                    self._live_ready_report = report
+                    self.revision = ident
+                    self._last_report = report
+            except Exception:
+                # Silent draft failure: never flash errors or disturb prior valid preview while AI is mid-edit.
+                return
+
+        with self._live_lock:
+            self._live_cancel = cancel
+            self._live_code = code
+            self._live_thread = Thread(target=_worker, daemon=True)
+            self._live_thread.start()
+
+    def _read_model_source(self) -> str:
+        if self.model_path.is_symlink():
+            raise ValueError("设计文件必须为普通文件")
+        if not self.model_path.is_file():
+            return ""
+        if self.model_path.stat().st_size > 2_000_000:
+            raise ValueError("模型源码过大")
+        return self.model_path.read_text(encoding="utf-8")
+
+    def has_unbuilt_changes(self) -> bool:
+        code = self._read_model_source()
+        if not code.strip():
+            return False
+        if self.finish_pending:
+            return True
+        if self._live_ready_rev and code == self._live_ready_code:
+            return False
+        return code != self.last_built_source
+
+    def _load_report(self, ident: str) -> dict:
+        if ident == self.revision and self._last_report is not None:
+            return self._last_report
+        path = self.root / ident / "geometry" / "report.json"
+        if not path.is_file():
+            raise ValueError(f"找不到版本 {ident} 的几何报告")
+        return json.loads(path.read_bytes())
+
+    def _active_revision(self, *, auto_build: bool = True) -> tuple[str, dict]:
+        if auto_build and self.has_unbuilt_changes():
+            self.build(force=False)
+        ident = self.revision or self.base_revision
+        if not ident:
+            raise ValueError("当前尚无已构建几何，请先编写 model.py 并运行 easycad build")
+        return ident, self._load_report(ident)
+
+    def build(self, *, force: bool = False) -> dict:
+        code = self._read_model_source()
+        if not code.strip():
+            raise ValueError("model.py 为空，无法构建几何")
+        if not force:
+            self._cancel_live_preview(join_same_code=code)
+        else:
+            self._cancel_live_preview()
+        if not force and self.revision and not self.finish_pending and code == self.last_built_source:
+            report = self._load_report(self.revision)
+            return self._build_response(self.revision, report, reused=True)
+        with self._live_lock:
+            if not force and not self.finish_pending and self._live_ready_rev and code == self._live_ready_code:
+                ident = self._live_ready_rev
+                report = self._live_ready_report or self._load_report(ident)
+                self._live_ready_code = ""
+                self.finish_pending = False
+                self.last_built_source = code
+                self.revision = ident
+                self.build_error = ""
+                self._last_report = report
+                self._last_check_rev = None
+                self._last_check = None
+                ex = report.get("exchange") or {}
+                self.progress(
+                    status="已完成几何构建",
+                    preview={"id": ident, "report": report},
+                    step={
+                        "id": self._next_step_id("build"),
+                        "kind": "build",
+                        "title": "确认 B-Rep 实体与 STEP 回读",
+                        "detail": f"{len(report.get('parts') or [])} 件 · STEP {ex.get('read', 0)}/{ex.get('expected', 0)} 一致",
+                        "parts": [p["key"] for p in (report.get("parts") or [])[-4:]],
+                        "state": "done",
+                        "duration_ms": 1,
+                    },
+                )
+                return self._build_response(ident, report, reused=False)
+
+        self.finish_pending = False
+        self.last_built_source = code
+        self.revision = None
+        self.build_error = ""
+        self._last_report = None
+        self._last_check_rev = None
+        self._last_check = None
+
+        ident = uuid4().hex
+        step_id = self._next_step_id("build")
+        self.progress(
+            status="正在生成几何",
+            step={
+                "id": step_id,
+                "kind": "build",
+                "title": "构建精确 B-Rep 实体",
+                "detail": "启动沙箱几何内核",
+                "state": "running",
+            },
+        )
+
+        def publish(report, ident=ident):
+            plist = report.get("parts") or []
+            labels = [p.get("label") or p["key"] for p in plist]
+            ex = report.get("exchange") or {}
+            done_flag = bool(report.get("complete"))
+            self.progress(
+                status=f"已生成 {len(plist)} 件" if not done_flag else "已完成几何计算",
+                preview={"id": ident, "report": report},
+                step={
+                    "id": step_id,
+                    "kind": "build",
+                    "title": "构建精确 B-Rep 实体",
+                    "detail": (
+                        f"{len(plist)} 件 · STEP {ex.get('read', len(plist))}/{ex.get('expected', len(plist))}"
+                        if done_flag
+                        else (f"已上屏 {len(plist)} 件：" + "、".join(labels[-3:]) if labels else "正在计算")
+                    ),
+                    "parts": [p["key"] for p in plist[-4:]],
+                    "state": "done" if done_flag else "running",
+                },
+            )
+
+        try:
+            report = SandboxRunner().run(
+                code,
+                self.root / ident,
+                self.stop,
+                publish,
+                original=self.original,
+                structure=self.context.get("tree"),
+                design=True,
+            )
+            exchange = report["exchange"]
+            if not exchange["valid"] or exchange["expected"] != exchange["read"]:
+                raise ValueError("STEP 回读与生成的实体不一致")
+            self.revision = ident
+            self._last_report = report
+            baseline = self.context.get("input_revision")
+            if baseline:
+                write_json(self.root / ident / "inputs.json", {"input_revision": baseline})
+            return self._build_response(ident, report, reused=False)
+        except Exception as exc:
+            self.build_error = str(exc)[-1200:]
+            err_line = next((ln.strip() for ln in reversed(self.build_error.splitlines()) if ln.strip()), "构建失败")
+            self.progress(
+                status="几何计算出错，等待 AI 修正",
+                step={
+                    "id": step_id,
+                    "kind": "build",
+                    "title": "几何构建异常 · 等待自愈",
+                    "detail": err_line[:52],
+                    "state": "error",
+                },
+            )
+            raise
+
+    def _build_response(self, ident: str, report: dict, *, reused: bool) -> dict:
+        return {
+            "revision": ident,
+            "reused": reused,
+            "units": {"length": "mm", "volume": "mm3"},
+            "parts": [_part_summary(p) for p in report.get("parts", [])],
+            "exchange": report.get("exchange"),
+            "assembly": report.get("assembly"),
+            "requirements_declared": len(report.get("requirements") or []),
+        }
+
+    def check(self, *, force: bool = False) -> dict:
+        ident, report = self._active_revision(auto_build=True)
+        if not force and self._last_check_rev == ident and self._last_check is not None:
+            return dict(self._last_check, reused=True)
+
+        parts = [p for p in report.get("parts") or [] if p.get("role", "solid") == "solid"]
+        if not parts:
+            raise ValueError("当前版本没有可检查的实体")
+        geo = _geometry_dir(self.root, ident)
+        files = {p["key"]: geo / f"p-{p['key']}.brep" for p in parts}
+        base_report = None
+        if self.base_revision:
+            try:
+                base_report = self._load_report(self.base_revision)
+            except Exception:
+                base_report = None
+        rows, unread, baseline_fps = prepare_targets(
+            report,
+            locked=self.context.get("locked") or [],
+            baseline_report=base_report,
+            baseline_dir=(self.root / self.base_revision) if self.base_revision else None,
+        )
+        issue = self.context.get("issue")
+        focus = [issue["a"], issue["b"]] if issue else None
+        spec = {"targets": rows, "focus": focus, "baseline_fingerprints": baseline_fps}
+
+        step_id = self._next_step_id("check")
+        self.progress(
+            status="正在执行静态干涉与要求核验",
+            step={
+                "id": step_id,
+                "kind": "check",
+                "title": "静态干涉与尺寸核验",
+                "detail": f"准备核验 {len(parts)} 件 · {len(rows)} 项指标",
+                "state": "running",
+            },
+        )
+        out = Path(self._scratch.name) / f"scan-{uuid4().hex[:10]}"
+
+        def publish_check(prog: dict):
+            if prog.get("phase") != "check":
+                return
+            done_p = prog.get("done", 0)
+            total_p = prog.get("total", 0)
+            ov_p = prog.get("overlaps", 0)
+            detail = f"已核验 {done_p}/{total_p} 对 · {ov_p} 对重叠"
+            self.progress(
+                status=f"静态干涉核验 ({done_p}/{total_p} 对)",
+                step={
+                    "id": step_id,
+                    "kind": "check",
+                    "title": "静态干涉与尺寸核验",
+                    "detail": detail,
+                    "state": "running",
+                },
+            )
+
+        raw = SandboxRunner().run("", out, self.stop, publish_check, inspection=(files, spec))
+        status = "partial" if raw["unknown"] or raw["invalid"] else "done"
+
+        overlaps = []
+        overlap_meshes: list[Path] = []
+        for pair in raw.get("pairs", []):
+            if pair.get("state") == "overlap":
+                overlaps.append(
+                    {
+                        "a": pair["a"],
+                        "b": pair["b"],
+                        "overlap_mm3": round(pair["overlap"], 6),
+                        "bounds_mm": pair.get("bounds"),
+                    }
+                )
+                if pair.get("mesh"):
+                    mesh_file = out / "geometry" / pair["mesh"]
+                    if mesh_file.is_file():
+                        overlap_meshes.append(mesh_file)
+
+        recheck = raw.get("recheck")
+        if recheck and issue:
+            recheck = {k: v for k, v in recheck.items() if k != "mesh"}
+            recheck["previous_overlap_mm3"] = issue.get("overlap")
+
+        result = {
+            "revision": ident,
+            "reused": False,
+            "status": status,
+            "units": {"overlap": "mm3", "distance": "mm", "length": "mm"},
+            "total": raw["total"],
+            "excluded": raw["excluded"],
+            "tested": raw["tested"],
+            "unknown": raw["unknown"],
+            "invalid": raw["invalid"],
+            "unread_requirements": unread,
+            "overlap_count": len(overlaps),
+            "overlaps": overlaps,
+            "targets": raw.get("targets", []),
+            "recheck": recheck,
+            "part_diff": summarize_revision_diff(base_report, report) if base_report else None,
+        }
+        self._last_check_rev = ident
+        self._last_check = result
+        self._last_overlap_meshes = overlap_meshes
+        targets_out = result["targets"]
+        met_cnt = sum(1 for t in targets_out if t.get("met") is True)
+        has_warn = bool(overlaps) or (bool(targets_out) and met_cnt < len(targets_out))
+        check_detail = f"{len(overlaps)} 对重叠"
+        if targets_out:
+            check_detail += f" · {met_cnt}/{len(targets_out)} 项达标"
+        self.progress(
+            status="已完成轮中核验",
+            step={
+                "id": step_id,
+                "kind": "check",
+                "title": "静态干涉与尺寸核验",
+                "detail": check_detail,
+                "state": "warn" if has_warn else "done",
+            },
+        )
+        return result
+
+    def inspect(self, *, part: str | None = None, kind: str = "summary", limit: int = 40) -> dict:
+        ident, report = self._active_revision(auto_build=True)
+        if kind not in ("summary", "faces", "edges", "solids"):
+            raise ValueError("kind 仅支持 summary | faces | edges | solids")
+        limit = max(1, min(int(limit), 200))
+        parts = {p["key"]: p for p in report.get("parts", [])}
+        geo = _geometry_dir(self.root, ident)
+
+        if not part:
+            rows = []
+            for key, meta in parts.items():
+                row = _part_summary(meta)
+                mesh_file = geo / f"p-{key}.json"
+                if mesh_file.is_file():
+                    doc = json.loads(mesh_file.read_bytes())
+                    row.update(
+                        faces_count=len(doc.get("faces", [])),
+                        edges_count=len(doc.get("edges", [])),
+                        vertices_count=len(doc.get("nodes", [])),
+                    )
+                rows.append(row)
+            return {"revision": ident, "units": "mm / mm2 / mm3", "parts": rows}
+
+        if part not in parts:
+            raise ValueError(f"找不到零件 {part}；可用零件: {', '.join(parts)}")
+        mesh_file = geo / f"p-{part}.json"
+        if not mesh_file.is_file():
+            raise ValueError(f"零件 {part} 缺少拓扑索引文件")
+        doc = json.loads(mesh_file.read_bytes())
+        base = {
+            "revision": ident,
+            "part": _part_summary(parts[part]),
+            "counts": {
+                "faces": len(doc.get("faces", [])),
+                "edges": len(doc.get("edges", [])),
+                "vertices": len(doc.get("nodes", [])),
+                "solids": len(doc.get("solids", [])),
+            },
+        }
+        if kind == "summary":
+            face_types: dict[str, int] = {}
+            cylinders = []
+            for idx, (_, info) in enumerate(doc.get("faces", [])):
+                ftype = info.get("type", "OTHER")
+                face_types[ftype] = face_types.get(ftype, 0) + 1
+                if ftype == "CYLINDER" and len(cylinders) < limit:
+                    cylinders.append({"face_index": idx, **info})
+            base["face_types"] = face_types
+            base["cylinders"] = cylinders
+            return base
+        if kind == "faces":
+            items = [{"face_index": i, **info} for i, (_, info) in enumerate(doc.get("faces", [])[:limit])]
+            base["faces"] = items
+            base["truncated"] = len(doc.get("faces", [])) > limit
+            return base
+        if kind == "edges":
+            items = [{"edge_index": i, **edge.get("curve", {})} for i, edge in enumerate(doc.get("edges", [])[:limit])]
+            base["edges"] = items
+            base["truncated"] = len(doc.get("edges", [])) > limit
+            return base
+        base["solids"] = [{"solid_index": i, **s} for i, s in enumerate(doc.get("solids", [])[:limit])]
+        base["truncated"] = len(doc.get("solids", [])) > limit
+        return base
+
+    def measure(
+        self,
+        *,
+        op: str = "distance",
+        raw_targets: list[str] | None = None,
+        joint: int | None = None,
+        value: float | None = None,
+    ) -> dict:
+        if op not in ("distance", "enclosed", "axis_distance", "angle"):
+            raise ValueError("op 仅支持 distance | axis_distance | angle | enclosed")
+        if (joint is None) != (value is None):
+            raise ValueError("姿态测量需同时提供 --joint INDEX 和 --value NUMBER")
+        if value is not None and not math.isfinite(float(value)):
+            raise ValueError("--value 必须为有限数值")
+        items = raw_targets or []
+        if op in ("distance", "axis_distance", "angle") and len(items) != 2:
+            raise ValueError(f"{op} 测量需要正好 2 个目标")
+        if op == "enclosed" and not items:
+            raise ValueError("enclosed 测量需要至少 1 条边引用（例如 part:edge:0）")
+
+        ident, report = self._active_revision(auto_build=True)
+        valid_keys = {p["key"] for p in report.get("parts", [])}
+        geo = _geometry_dir(self.root, ident)
+        refs = []
+        ref_keys = []
+        for tok in items:
+            key, kind, index = _parse_ref(tok)
+            if key not in valid_keys:
+                raise ValueError(f"找不到零件 {key}；可用零件: {', '.join(sorted(valid_keys))}")
+            brep = geo / f"p-{key}.brep"
+            if not brep.is_file():
+                raise ValueError(f"零件 {key} 缺少精确几何文件")
+            refs.append((brep, kind, index))
+            ref_keys.append(key)
+
+        transforms = None
+        pose_meta = None
+        if joint is not None and value is not None:
+            assembly = report.get("assembly")
+            if not assembly:
+                raise ValueError("当前模型未声明 ASSEMBLY 运动副，无法执行姿态测量")
+            j_idx = int(joint)
+            j_val = float(value)
+            poses = solve_drive(assembly, j_idx, j_val)
+            meta = (assembly.get("joints") or [])[j_idx]
+            transforms = [poses.get(k) for k in ref_keys]
+            pose_meta = {
+                "joint": j_idx,
+                "kind": meta.get("kind"),
+                "label": meta.get("label"),
+                "value": j_val,
+                "unit": "deg" if meta.get("kind") == "revolute" else "mm",
+            }
+
+        try:
+            if op == "enclosed":
+                out = enclosed_area(refs)
+                res = {
+                    "revision": ident,
+                    "op": "enclosed",
+                    "area_mm2": round(out["area"], 6),
+                    "targets": items,
+                }
+                if pose_meta is not None:
+                    res["pose"] = pose_meta
+                self.progress(
+                    step={
+                        "id": self._next_step_id("meas"),
+                        "kind": "measure",
+                        "title": "精确轮廓面积测量",
+                        "detail": f"{res['area_mm2']:.2f} mm²",
+                        "parts": list(dict.fromkeys(ref_keys)),
+                        "state": "done",
+                    }
+                )
+                return res
+            if op == "axis_distance":
+                out = axis_distance(refs, transforms=transforms)
+                res = {
+                    "revision": ident,
+                    "op": "axis_distance",
+                    "distance_mm": round(out["distance"], 6),
+                    "angle_deg": round(out["angle_deg"], 4),
+                    "points_mm": [[round(v, 6) for v in pt] for pt in out["points"]],
+                    "targets": items,
+                }
+                if "wall_clearance" in out:
+                    res["wall_clearance_mm"] = round(out["wall_clearance"], 6)
+                if pose_meta is not None:
+                    res["pose"] = pose_meta
+                self.progress(
+                    step={
+                        "id": self._next_step_id("meas"),
+                        "kind": "measure",
+                        "title": "精确轴心距测量",
+                        "detail": f"中心距 {res['distance_mm']:.3f} mm · 夹角 {res['angle_deg']:.2f}°",
+                        "parts": list(dict.fromkeys(ref_keys)),
+                        "state": "done",
+                    }
+                )
+                return res
+            if op == "angle":
+                out = angle_between(refs, transforms=transforms)
+                res = {"revision": ident, "op": "angle", **out, "targets": items}
+                if pose_meta is not None:
+                    res["pose"] = pose_meta
+                self.progress(
+                    step={
+                        "id": self._next_step_id("meas"),
+                        "kind": "measure",
+                        "title": "精确夹角测量",
+                        "detail": f"{res['angle_deg']:.3f}°",
+                        "parts": list(dict.fromkeys(ref_keys)),
+                        "state": "done",
+                    }
+                )
+                return res
+
+            out = minimum_distance(refs, transforms=transforms)
+        except IndexError as exc:
+            raise ValueError("所选几何索引超出范围，请先用 easycad inspect 查看有效索引") from exc
+        p1, p2 = out["points"]
+        delta = [round(p2[i] - p1[i], 6) for i in range(3)]
+        res = {
+            "revision": ident,
+            "op": "distance",
+            "distance_mm": round(out["distance"], 6),
+            "points_mm": [[round(v, 6) for v in p1], [round(v, 6) for v in p2]],
+            "delta_mm": delta,
+            "targets": items,
+        }
+        if pose_meta is not None:
+            res["pose"] = pose_meta
+        pose_tag = f" (@{pose_meta['value']}{pose_meta['unit']})" if pose_meta else ""
+        self.progress(
+            step={
+                "id": self._next_step_id("meas"),
+                "kind": "measure",
+                "title": f"精确最小距离测量{pose_tag}",
+                "detail": f"{' ↔ '.join(items[:2])} = {res['distance_mm']:.3f} mm",
+                "parts": list(dict.fromkeys(ref_keys)),
+                "state": "done",
+            }
+        )
+        return res
+
+    def drive(
+        self,
+        *,
+        joint: int,
+        value: float | None = None,
+        sweep: bool = False,
+        steps: int = 5,
+        clearance: str | list | None = None,
+    ) -> dict:
+        ident, report = self._active_revision(auto_build=True)
+        assembly = report.get("assembly")
+        if not assembly:
+            raise ValueError("当前模型未声明 ASSEMBLY 运动副")
+        if sweep:
+            geo = _geometry_dir(self.root, ident)
+            parts = [p for p in report.get("parts") or [] if p.get("role", "solid") == "solid"]
+            files = {p["key"]: geo / f"p-{p['key']}.brep" for p in parts}
+            if not files:
+                raise ValueError("当前版本没有可抽检的实体")
+            clearance_pairs = _parse_clearance_pairs(clearance, set(files))
+            step_id = self._next_step_id("sweep")
+            self.progress(
+                status="正在执行运动行程干涉抽检",
+                step={
+                    "id": step_id,
+                    "kind": "drive",
+                    "title": f"运动副 #{int(joint)} 全行程扫掠",
+                    "detail": f"采样 {int(steps)} 姿态"
+                    + (f" · 监测 {len(clearance_pairs)} 对间隙" if clearance_pairs else ""),
+                    "state": "running",
+                },
+            )
+            out = Path(self._scratch.name) / f"sweep-{uuid4().hex[:10]}"
+            sweep_spec: dict = {"assembly": assembly, "joint": int(joint), "steps": int(steps)}
+            if clearance_pairs:
+                sweep_spec["clearance_pairs"] = [[a, b] for a, b in clearance_pairs]
+            spec = {"targets": [], "sweep": sweep_spec}
+            res = SandboxRunner().run("", out, self.stop, inspection=(files, spec))
+            lims = res.get("limits") or [0, 0]
+            unit = res.get("unit") or ""
+            has_col = bool(res.get("has_collision"))
+            detail_parts = [
+                f"{lims[0]}~{lims[1]}{unit}",
+                "检出行程干涉" if has_col else f"{len(res.get('samples') or [])} 姿态零碰撞",
+            ]
+            csum = res.get("clearance_summary") or []
+            min_gaps = [c["min_distance_mm"] for c in csum if "min_distance_mm" in c]
+            if min_gaps:
+                detail_parts.append(f"最小间隙 {min(min_gaps):.2f} mm")
+            self.progress(
+                status="已完成行程抽检",
+                step={
+                    "id": step_id,
+                    "kind": "drive",
+                    "title": f"运动副全行程扫掠 ({res.get('label') or f'#{int(joint)}'})",
+                    "detail": " · ".join(detail_parts),
+                    "state": "warn" if has_col else "done",
+                },
+            )
+            return {"revision": ident, **res}
+        if clearance:
+            raise ValueError("--clearance 仅配合 --sweep 使用；单姿态精确测量请用 easycad measure --joint ... --value ...")
+        if value is None or not math.isfinite(float(value)):
+            raise ValueError("drive 需要有限数值的 --value NUMBER 或 --sweep")
+        poses = solve_drive(assembly, int(joint), float(value))
+        joints = assembly.get("joints") or []
+        meta = joints[int(joint)]
+        moved = []
+        for key, flat in poses.items():
+            mat = np.asarray(flat, dtype=np.float64).reshape(4, 4)
+            trans = mat[:3, 3]
+            trace = float(np.clip((np.trace(mat[:3, :3]) - 1.0) * 0.5, -1.0, 1.0))
+            angle_deg = math.degrees(math.acos(trace))
+            if np.linalg.norm(trans) > 1e-6 or angle_deg > 1e-5:
+                moved.append(
+                    {
+                        "key": key,
+                        "translation_mm": [round(float(x), 5) for x in trans],
+                        "rotation_deg": round(angle_deg, 5),
+                    }
+                )
+        unit_str = "deg" if meta.get("kind") == "revolute" else "mm"
+        self.progress(
+            step={
+                "id": self._next_step_id("drive"),
+                "kind": "drive",
+                "title": f"试动运动副 ({meta.get('label') or f'#{int(joint)}'})",
+                "detail": f"{float(value):g} {unit_str} · 带动 {len(moved)} 件",
+                "parts": [m["key"] for m in moved[:4]],
+                "state": "done",
+            }
+        )
+        return {
+            "revision": ident,
+            "joint": int(joint),
+            "kind": meta.get("kind"),
+            "label": meta.get("label"),
+            "value": float(value),
+            "unit": unit_str,
+            "moved_parts": moved,
+        }
+
+    def render(
+        self,
+        *,
+        views: str | list[str] | None = None,
+        parts: str | list[str] | None = None,
+        overlaps: bool = False,
+        out: str = "preview.png",
+    ) -> dict:
+        if not _SAFE_PNG.fullmatch(out):
+            raise ValueError("out 必须是工作目录内的普通 .png 文件名（不含路径分隔符）")
+        ident, report = self._active_revision(auto_build=True)
+        view_list = (
+            [v.strip() for v in views.split(",") if v.strip()]
+            if isinstance(views, str)
+            else (list(views) if views else list(DEFAULT_VIEWS))
+        )
+        part_list = (
+            [k.strip() for k in parts.split(",") if k.strip()]
+            if isinstance(parts, str)
+            else (list(parts) if parts is not None else None)
+        )
+        overlap_files = []
+        if overlaps:
+            if self._last_check_rev != ident:
+                self.check(force=False)
+            overlap_files = list(getattr(self, "_last_overlap_meshes", []))
+
+        geo = _geometry_dir(self.root, ident)
+        info = render_views(
+            geo,
+            report,
+            self.work / out,
+            views=view_list,
+            part_keys=part_list,
+            overlap_files=overlap_files,
+        )
+        self.progress(
+            step={
+                "id": self._next_step_id("render"),
+                "kind": "render",
+                "title": "渲染多视角视觉自检图",
+                "detail": f"{'/'.join(view_list)} → {out}",
+                "state": "done",
+            }
+        )
+        return {"revision": ident, **info}
+
+    def dispatch(self, cmd: str, params: dict) -> dict:
+        if cmd == "build":
+            return {"ok": True, **self.build(force=bool(params.get("force", False)))}
+        if cmd == "check":
+            return {"ok": True, **self.check(force=bool(params.get("force", False)))}
+        if cmd == "inspect":
+            return {
+                "ok": True,
+                **self.inspect(
+                    part=params.get("part"),
+                    kind=str(params.get("kind", "summary")),
+                    limit=int(params.get("limit", 40)),
+                ),
+            }
+        if cmd == "measure":
+            joint = int(params["joint"]) if "joint" in params else None
+            value = float(params["value"]) if "value" in params else None
+            return {
+                "ok": True,
+                **self.measure(
+                    op=str(params.get("op", "distance")),
+                    raw_targets=params.get("targets") or [],
+                    joint=joint,
+                    value=value,
+                ),
+            }
+        if cmd == "drive":
+            if "joint" not in params:
+                raise ValueError("drive 需要 --joint INDEX 以及 --value NUMBER 或 --sweep")
+            if params.get("sweep"):
+                return {
+                    "ok": True,
+                    **self.drive(
+                        joint=int(params["joint"]),
+                        sweep=True,
+                        steps=int(params.get("steps", 5)),
+                        clearance=params.get("clearance"),
+                    ),
+                }
+            if "value" not in params:
+                raise ValueError("drive 需要 --value NUMBER 或 --sweep")
+            return {
+                "ok": True,
+                **self.drive(
+                    joint=int(params["joint"]),
+                    value=float(params["value"]),
+                    clearance=params.get("clearance"),
+                ),
+            }
+        if cmd == "render":
+            return {
+                "ok": True,
+                **self.render(
+                    views=params.get("views"),
+                    parts=params.get("parts"),
+                    overlaps=bool(params.get("overlaps", False)),
+                    out=str(params.get("out", "preview.png")),
+                ),
+            }
+        raise ValueError(f"未知命令: {cmd}")
+
+    def poll(self) -> bool:
+        """Process any pending RPC request files in work/.easycad/rpc/. Returns True if any ran."""
+        if not self.rpc_dir.is_dir():
+            return False
+        handled = False
+        for entry in sorted(self.rpc_dir.iterdir()):
+            match = _REQ_FILE.fullmatch(entry.name)
+            if not match:
+                continue
+            req_id = match.group(1)
+            res_tmp = self.rpc_dir / f"res-{req_id}.json.tmp"
+            res_path = self.rpc_dir / f"res-{req_id}.json"
+            try:
+                if entry.is_symlink() or not entry.is_file() or entry.stat().st_size > 262_144:
+                    raise ValueError("非法 RPC 请求文件")
+                req = json.loads(entry.read_bytes())
+                cmd = str(req.get("cmd", ""))
+                params = req.get("params") or {}
+                if not isinstance(params, dict):
+                    raise ValueError("params 必须为对象")
+                response = self.dispatch(cmd, params)
+                encoded = json.dumps(response, ensure_ascii=False, allow_nan=False)
+            except Exception as exc:
+                encoded = json.dumps({"ok": False, "error": str(exc)[-1200:]}, ensure_ascii=False)
+            finally:
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+            res_tmp.write_text(encoded, encoding="utf-8")
+            os.replace(res_tmp, res_path)
+            handled = True
+        return handled

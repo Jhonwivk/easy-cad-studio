@@ -1,0 +1,532 @@
+"""Static review of the final revision inside the CAD worker.
+Inputs: indexed world-space B-reps and optional dimensional targets in mm.
+Outputs: coverage, positive volumes, failed pairs and targeted measurements.
+Non-goals: decide whether a press fit was intended or validate moving assemblies.
+"""
+
+import json
+import time
+from itertools import combinations
+from math import isfinite
+from pathlib import Path
+
+import numpy as np
+from build123d import Compound
+from OCP.Bnd import Bnd_Box
+from OCP.BRep import BRep_Builder
+from OCP.BRepAdaptor import BRepAdaptor_Surface
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+from OCP.BRepExtrema import BRepExtrema_DistShapeShape, BRepExtrema_ShapeProximity
+from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.collections import List_TopoDS_Shape
+from OCP.GeomAbs import GeomAbs_Cylinder
+from OCP.gp import gp_Pnt
+from OCP.TopAbs import TopAbs_IN
+from OCP.TopoDS import TopoDS_Compound
+
+from studio.assembly.relations import drive as solve_drive
+from studio.geometry.measure import axis_distance_vectors, minimum_distance_shapes, resolve, transform_shape
+from studio.geometry.mesh import classify_change, mesh, part_fingerprint, save
+
+VOLUME_EPS = 1e-6  # mm³ numerical noise only
+_PROX_DEFL = 0.02  # mm tight tessellation chordal tolerance for BVH broadphase
+_PROX_TOL = 0.05  # mm (> 2 * _PROX_DEFL) guarantees zero false negatives on curved surfaces
+
+
+def _aabb_tuple(shape_wrapped) -> tuple[Bnd_Box, tuple[float, float, float, float, float, float]]:
+    box = Bnd_Box()
+    BRepBndLib.Add_s(shape_wrapped, box, False)
+    cmin, cmax = box.CornerMin(), box.CornerMax()
+    return box, (cmin.X(), cmin.Y(), cmin.Z(), cmax.X(), cmax.Y(), cmax.Z())
+
+
+def _aabb_inside(inner: tuple[float, ...], outer: tuple[float, ...], eps: float = 1e-3) -> bool:
+    return (
+        inner[0] >= outer[0] - eps
+        and inner[3] <= outer[3] + eps
+        and inner[1] >= outer[1] - eps
+        and inner[4] <= outer[4] + eps
+        and inner[2] >= outer[2] - eps
+        and inner[5] <= outer[5] + eps
+    )
+
+
+def _prepare_clash_meta(shape: Compound) -> dict:
+    """Triangulate once and extract per-solid AABBs + sample points for fast exact clash pruning."""
+    BRepMesh_IncrementalMesh(shape.wrapped, _PROX_DEFL, False, 0.25, True)
+    box, _ = _aabb_tuple(shape.wrapped)
+    solids_meta = []
+    for solid in shape.solids():
+        _, sbounds = _aabb_tuple(solid.wrapped)
+        vert = next(iter(solid.vertices()), None)
+        pt = gp_Pnt(*tuple(vert.center())) if vert is not None else gp_Pnt(*tuple(solid.center()))
+        solids_meta.append((solid.wrapped, sbounds, pt))
+    return {"box": box, "solids": solids_meta}
+
+
+def _solids_contained(meta_a: dict, meta_b: dict) -> bool:
+    """Check strict solid-in-solid containment; pruned in O(1) via per-solid AABB inclusion."""
+    for _, bounds_a, pt_a in meta_a["solids"]:
+        for solid_b, bounds_b, _ in meta_b["solids"]:
+            if _aabb_inside(bounds_a, bounds_b):
+                if BRepClass3d_SolidClassifier(solid_b, pt_a, 1e-4).State() == TopAbs_IN:
+                    return True
+    for _, bounds_b, pt_b in meta_b["solids"]:
+        for solid_a, bounds_a, _ in meta_a["solids"]:
+            if _aabb_inside(bounds_b, bounds_a):
+                if BRepClass3d_SolidClassifier(solid_a, pt_b, 1e-4).State() == TopAbs_IN:
+                    return True
+    return False
+
+
+def _subcompound_from_proximity(prox: BRepExtrema_ShapeProximity, which: int) -> TopoDS_Compound:
+    builder = BRep_Builder()
+    comp = TopoDS_Compound()
+    builder.MakeCompound(comp)
+    omap = prox.OverlapSubShapes1() if which == 1 else prox.OverlapSubShapes2()
+    total = prox.ElementSet1().Size() if which == 1 else prox.ElementSet2().Size()
+    for idx in range(total):
+        if omap.IsBound(idx):
+            builder.Add(comp, prox.GetSubShape1(idx) if which == 1 else prox.GetSubShape2(idx))
+    return comp
+
+
+def _proven_clear(shape_a: Compound, shape_b: Compound, meta_a: dict, meta_b: dict) -> bool:
+    """Exact conservative broadphase: returns True ONLY when mathematically proven non-overlapping."""
+    try:
+        prox = BRepExtrema_ShapeProximity(_PROX_TOL)
+        if not (prox.LoadShape1(shape_a.wrapped) and prox.LoadShape2(shape_b.wrapped)):
+            return False
+        prox.Perform()
+        n1 = prox.OverlapSubShapes1().Size()
+        n2 = prox.OverlapSubShapes2().Size()
+        if n1 == 0 or n2 == 0:
+            return not _solids_contained(meta_a, meta_b)
+        # If zero-tolerance triangles already touch/cross, skip sub-face distance and go straight to boolean.
+        prox0 = BRepExtrema_ShapeProximity(0.0)
+        if prox0.LoadShape1(shape_a.wrapped) and prox0.LoadShape2(shape_b.wrapped):
+            prox0.Perform()
+            if prox0.OverlapSubShapes1().Size() > 0 and prox0.OverlapSubShapes2().Size() > 0:
+                return False
+        if n1 * n2 <= 400:
+            c1 = _subcompound_from_proximity(prox, 1)
+            c2 = _subcompound_from_proximity(prox, 2)
+            ex = BRepExtrema_DistShapeShape(c1, c2)
+            if ex.IsDone() and ex.NbSolution() >= 1 and ex.Value() > 1e-4:
+                return not _solids_contained(meta_a, meta_b)
+    except Exception:
+        return False
+    return False
+
+
+def inspect_pair(shapes, a, b, index, measure=False, *, write_mesh=True, clash_meta=None):
+    one, two = shapes[a], shapes[b]
+    result = dict(a=a, b=b)
+    if clash_meta is not None and a in clash_meta and b in clash_meta:
+        if _proven_clear(one, two, clash_meta[a], clash_meta[b]):
+            result.update(overlap=0.0, state="clear")
+            if measure:
+                try:
+                    res = minimum_distance_shapes(one.wrapped, two.wrapped)
+                    distance = res["distance"]
+                    if not isfinite(distance):
+                        raise ValueError("无法取得距离")
+                    result.update(distance=distance, points=res["points"])
+                    if distance <= 1e-5:
+                        result["state"] = "touch"
+                except Exception as exc:
+                    result["distance_error"] = str(exc)[:160]
+            return result
+    try:
+        op = BRepAlgoAPI_Common()
+        op.SetNonDestructive(True)
+        op.SetRunParallel(True)
+        # Keep the native intersection result available for viewport highlighting.
+        args, tools = List_TopoDS_Shape(), List_TopoDS_Shape()
+        args.Append(one.wrapped)
+        tools.Append(two.wrapped)
+        op.SetArguments(args)
+        op.SetTools(tools)
+        op.Build()
+        if not op.IsDone() or op.Shape().IsNull():
+            raise ValueError("实体求交未完成")
+        common = Compound.cast(op.Shape())
+        solids = common.solids()
+        if any(not s.is_valid for s in solids):
+            raise ValueError("交集几何无效")
+        volume = sum(abs(s.volume) for s in solids)
+        if not isfinite(volume):
+            raise ValueError("交集体积不可用")
+        result.update(overlap=volume, state="clear")
+    except Exception as exc:
+        return dict(result, state="unknown", error=str(exc)[:160])
+    if volume > VOLUME_EPS:
+        box = common.bounding_box()
+        result.update(state="overlap", distance=0, bounds=[list(box.min), list(box.max)])
+        if write_mesh:
+            try:
+                filename = f"x-{index}.json"
+                mesh(common, filename)
+                result["mesh"] = filename
+            except Exception:
+                result["display_error"] = "重叠区域网格不可用"
+    elif measure:
+        try:
+            res = minimum_distance_shapes(one.wrapped, two.wrapped)
+            distance = res["distance"]
+            if not isfinite(distance):
+                raise ValueError("无法取得距离")
+            result.update(distance=distance, points=res["points"])
+            if distance <= 1e-5:
+                result["state"] = "touch"
+        except Exception as exc:
+            result["distance_error"] = str(exc)[:160]
+    return result
+
+
+def _cylinders(shape) -> list[dict]:
+    found = []
+    for face in shape.faces():
+        adaptor = BRepAdaptor_Surface(face.wrapped)
+        if adaptor.GetType() != GeomAbs_Cylinder:
+            continue
+        cyl = adaptor.Cylinder()
+        axis = np.asarray(cyl.Axis().Direction().Coord(), dtype=np.float64)
+        norm = float(np.linalg.norm(axis))
+        if norm < 1e-12:
+            continue
+        axis = axis / norm
+        origin = np.asarray(cyl.Location().Coord(), dtype=np.float64)
+        center = np.asarray(tuple(face.center()), dtype=np.float64)
+        found.append({"diameter": 2.0 * cyl.Radius(), "origin": origin, "axis": axis, "center": center})
+    return found
+
+
+def _pick_cylinder(cyls: list[dict], *, near=None, axis=None, target_mm: float | None = None) -> dict | None:
+    pool = cyls
+    if axis is not None:
+        ref = np.asarray(axis, dtype=np.float64)
+        n = float(np.linalg.norm(ref))
+        if n > 1e-12:
+            ref = ref / n
+            pool = [c for c in pool if abs(float(np.dot(c["axis"], ref))) > 0.985]
+    if not pool:
+        return None
+    if near is not None:
+        pt = np.asarray(near, dtype=np.float64)
+        return min(pool, key=lambda c: float(np.linalg.norm(c["center"] - pt)))
+    if target_mm is not None:
+        return min(pool, key=lambda c: abs(c["diameter"] - target_mm))
+    return pool[0]
+
+
+def evaluate_targets(
+    shapes: dict,
+    target_rows: list[dict],
+    *,
+    measured: dict | None = None,
+    baseline_fingerprints: dict[str, dict] | None = None,
+) -> list[dict]:
+    """Evaluate declarative engineering CHECKS targets against actual OCCT shapes."""
+    measured = measured or {}
+    baseline_fingerprints = baseline_fingerprints or {}
+    cyl_cache: dict[str, list[dict]] = {}
+    out = []
+    for raw in target_rows:
+        row = dict(raw)
+        kind = row.get("kind") or ("span" if "axis" in row else "min_gap")
+        members = row["keys"]
+        if kind == "min_gap":
+            value = measured.get(tuple(sorted(members)), {}).get("distance")
+            if value is not None:
+                row["actual"] = value
+                row["met"] = value >= row["mm"] - 1e-6
+        elif kind == "span":
+            if members[0] in shapes:
+                value = list(shapes[members[0]].bounding_box().size)["XYZ".index(row["axis"])]
+                row["actual"] = value
+                row["met"] = abs(value - row["mm"]) <= row.get("tolerance", 0) + 1e-6
+        elif kind == "bore":
+            key = members[0]
+            if key in shapes:
+                if key not in cyl_cache:
+                    cyl_cache[key] = _cylinders(shapes[key])
+                cyl = _pick_cylinder(
+                    cyl_cache[key],
+                    near=row.get("near"),
+                    axis=row.get("axis"),
+                    target_mm=row["mm"],
+                )
+                if cyl is not None:
+                    row["actual"] = round(cyl["diameter"], 6)
+                    row["met"] = abs(cyl["diameter"] - row["mm"]) <= row.get("tolerance", 0) + 1e-6
+        elif kind == "axis_distance":
+            k1, k2 = members
+            if k1 in shapes and k2 in shapes:
+                for k in (k1, k2):
+                    if k not in cyl_cache:
+                        cyl_cache[k] = _cylinders(shapes[k])
+                c1 = _pick_cylinder(cyl_cache[k1], near=row.get("near_a"))
+                c2 = _pick_cylinder(cyl_cache[k2], near=row.get("near_b"))
+                if c1 is not None and c2 is not None:
+                    dist, angle, _ = axis_distance_vectors(c1["origin"], c1["axis"], c2["origin"], c2["axis"])
+                    row["actual"] = round(dist, 6)
+                    row["angle_deg"] = round(angle, 4)
+                    row["met"] = abs(dist - row["mm"]) <= row.get("tolerance", 0) + 1e-6 and angle <= 0.5
+        elif kind == "frozen":
+            key = members[0]
+            base_fp = baseline_fingerprints.get(key)
+            if key not in shapes:
+                row["actual"] = "missing"
+                row["met"] = False
+            elif base_fp is not None:
+                state = classify_change(base_fp, part_fingerprint(shapes[key]))
+                row["actual"] = state
+                row["met"] = state == "unchanged"
+        out.append(row)
+    return out
+
+
+def _transform_shape(shape, flat_matrix: list[float]):
+    moved, did_move = transform_shape(shape.wrapped, flat_matrix)
+    if not did_move:
+        return shape, False
+    return Compound.cast(moved), True
+
+
+def sweep_interference(
+    shapes: dict,
+    assembly: dict,
+    joint_index: int,
+    *,
+    steps: int = 5,
+    clearance_pairs: list[tuple[str, str]] | None = None,
+) -> dict:
+    """Sample rigid poses along a 1-DOF joint's limits and detect swept collisions and optional clearances."""
+    if not assembly or assembly.get("issues"):
+        raise ValueError("缺少有效装配关系或存在冲突，无法执行行程干涉抽检")
+    joints = assembly.get("joints") or []
+    if not 0 <= joint_index < len(joints):
+        raise ValueError("运动副序号不存在")
+    joint = joints[joint_index]
+    limits = joint.get("limits")
+    if not limits or len(limits) != 2:
+        raise ValueError("该运动副未声明 limits 行程范围，无法自动采样")
+    lo, hi = float(limits[0]), float(limits[1])
+    count = max(2, min(int(steps), 11))
+    values = sorted({round(v, 5) for v in np.linspace(lo, hi, count).tolist()} | ({0.0} if lo <= 0 <= hi else set()))
+
+    tracked_pairs: list[tuple[str, str]] = []
+    if clearance_pairs:
+        for pair in clearance_pairs:
+            a, b = str(pair[0]), str(pair[1])
+            if a == b:
+                raise ValueError(f"间隙测量不能选择同一零件: {a}")
+            tracked_pairs.append((a, b))
+
+    keys = sorted(shapes)
+    unit = "deg" if joint.get("kind") == "revolute" else "mm"
+    samples = []
+    any_collision = False
+    total_unknown = 0
+    min_by_pair: dict[tuple[str, str], dict] = {}
+    base_meta = {k: _prepare_clash_meta(shapes[k]) for k in keys}
+    for val in values:
+        poses = solve_drive(assembly, joint_index, val)
+        posed_shapes = {}
+        posed_meta = {}
+        moved_keys = set()
+        for k in keys:
+            if k in poses:
+                shp, did_move = _transform_shape(shapes[k], poses[k])
+                if did_move:
+                    moved_keys.add(k)
+                    posed_shapes[k] = shp
+                    posed_meta[k] = _prepare_clash_meta(shp)
+                else:
+                    posed_shapes[k] = shapes[k]
+                    posed_meta[k] = base_meta[k]
+            else:
+                posed_shapes[k] = shapes[k]
+                posed_meta[k] = base_meta[k]
+
+        overlaps = []
+        unknown_pairs = []
+        overlap_set: set[tuple[str, str]] = set()
+        for a, b in combinations(keys, 2):
+            if val != 0.0 and a not in moved_keys and b not in moved_keys:
+                continue
+            if posed_meta[a]["box"].IsOut(posed_meta[b]["box"]):
+                continue
+            pair = inspect_pair(
+                posed_shapes, a, b, len(overlaps), measure=False, write_mesh=False, clash_meta=posed_meta
+            )
+            if pair.get("state") == "overlap":
+                overlap_set.add(tuple(sorted((a, b))))
+                overlaps.append(
+                    {
+                        "a": a,
+                        "b": b,
+                        "overlap_mm3": round(pair["overlap"], 6),
+                        "bounds_mm": pair.get("bounds"),
+                    }
+                )
+            elif pair.get("state") == "unknown":
+                unknown_pairs.append({"a": a, "b": b, "error": pair.get("error", "未核实")})
+        if overlaps:
+            any_collision = True
+        total_unknown += len(unknown_pairs)
+
+        sample: dict = {
+            "value": val,
+            "overlap_count": len(overlaps),
+            "overlaps": overlaps,
+            "unknown_count": len(unknown_pairs),
+            "unknown_pairs": unknown_pairs,
+        }
+        if tracked_pairs:
+            clearances = []
+            for a, b in tracked_pairs:
+                if a not in posed_shapes or b not in posed_shapes:
+                    clearances.append({"a": a, "b": b, "state": "unknown", "error": "缺少有效实体"})
+                    continue
+                norm_key = tuple(sorted((a, b)))
+                if norm_key in overlap_set:
+                    entry = {"a": a, "b": b, "state": "overlap", "distance_mm": 0.0}
+                else:
+                    try:
+                        res = minimum_distance_shapes(posed_shapes[a].wrapped, posed_shapes[b].wrapped)
+                        dist = float(res["distance"])
+                        if not isfinite(dist):
+                            raise ValueError("无法取得距离")
+                        entry = {
+                            "a": a,
+                            "b": b,
+                            "state": "touch" if dist <= 1e-5 else "clear",
+                            "distance_mm": round(dist, 6),
+                            "points_mm": [[round(float(x), 6) for x in pt] for pt in res["points"]],
+                        }
+                    except Exception as exc:
+                        entry = {"a": a, "b": b, "state": "unknown", "error": str(exc)[:160]}
+                clearances.append(entry)
+                if entry.get("state") == "unknown":
+                    total_unknown += 1
+                if "distance_mm" in entry:
+                    prev = min_by_pair.get((a, b))
+                    if prev is None or entry["distance_mm"] < prev["min_distance_mm"]:
+                        min_by_pair[(a, b)] = {
+                            "a": a,
+                            "b": b,
+                            "min_distance_mm": entry["distance_mm"],
+                            "at_value": val,
+                            "unit": unit,
+                            "state": entry["state"],
+                        }
+            sample["clearances"] = clearances
+        samples.append(sample)
+
+    out: dict = {
+        "joint": joint_index,
+        "kind": joint.get("kind"),
+        "label": joint.get("label"),
+        "limits": [lo, hi],
+        "unit": unit,
+        "status": "partial" if total_unknown else "done",
+        "unknown": total_unknown,
+        "samples": samples,
+        "has_collision": any_collision,
+    }
+    if tracked_pairs:
+        out["clearance_summary"] = [
+            min_by_pair.get(pair, {"a": pair[0], "b": pair[1], "state": "unknown"}) for pair in tracked_pairs
+        ]
+    return out
+
+
+def run_inspection():
+    spec = json.loads(Path("../inspect.json").read_bytes())
+    keys = spec["keys"]
+    shapes, boxes, invalid = {}, {}, []
+    for i, key in enumerate(keys):
+        try:
+            (raw,) = resolve([(Path(f"../{i}.brep"), "part", 0)])
+            shape = Compound.cast(raw)
+            if not shape.solids() or not shape.is_valid:
+                raise ValueError("无有效实体")
+            box = Bnd_Box()
+            BRepBndLib.Add_s(raw, box, False)
+            shapes[key], boxes[key] = shape, box
+        except Exception:
+            invalid.append(key)
+    if sweep_spec := spec.get("sweep"):
+        result = sweep_interference(
+            shapes,
+            sweep_spec["assembly"],
+            int(sweep_spec["joint"]),
+            steps=int(sweep_spec.get("steps", 5)),
+            clearance_pairs=sweep_spec.get("clearance_pairs"),
+        )
+        result["invalid"] = invalid
+        if invalid:
+            result["status"] = "partial"
+        save("report.json", result)
+        return
+    focus = spec.get("focus")
+    requested = {
+        tuple(sorted(row["keys"]))
+        for row in spec["targets"]
+        if (row.get("kind") or ("span" if "axis" in row else "min_gap")) == "min_gap"
+        and len(row["keys"]) == 2
+    }
+    if focus:
+        requested.add(tuple(sorted(focus)))
+    total = len(keys) * (len(keys) - 1) // 2
+    report = dict(total=total, excluded=0, tested=0, unknown=0, pairs=[], invalid=invalid, targets=[])
+    clash_meta = {k: _prepare_clash_meta(shp) for k, shp in shapes.items()}
+    measured = {}
+    last_emit = time.monotonic()
+    overlap_cnt = 0
+    for idx_pair, (a, b) in enumerate(combinations(keys, 2), start=1):
+        key = tuple(sorted((a, b)))
+        if a not in shapes or b not in shapes:
+            pair = dict(a=a, b=b, state="unknown", error="缺少有效实体")
+        elif key not in requested and boxes[a].IsOut(boxes[b]):
+            report["excluded"] += 1
+            continue
+        else:
+            pair = inspect_pair(shapes, a, b, len(report["pairs"]), key in requested, clash_meta=clash_meta)
+        if pair["state"] == "unknown":
+            report["unknown"] += 1
+        else:
+            report["tested"] += 1
+        if pair["state"] == "overlap":
+            overlap_cnt += 1
+        if key in requested:
+            measured[key] = pair
+        if pair["state"] in ("unknown", "overlap") or key in requested:
+            report["pairs"].append(pair)
+        now = time.monotonic()
+        if now - last_emit >= 0.25:
+            last_emit = now
+            save(
+                "state.json",
+                {
+                    "phase": "check",
+                    "done": idx_pair,
+                    "total": total,
+                    "excluded": report["excluded"],
+                    "tested": report["tested"],
+                    "overlaps": overlap_cnt,
+                },
+            )
+    report["targets"] = evaluate_targets(
+        shapes,
+        spec["targets"],
+        measured=measured,
+        baseline_fingerprints=spec.get("baseline_fingerprints"),
+    )
+    if focus:
+        report["recheck"] = measured.get(tuple(sorted(focus)), dict(a=focus[0], b=focus[1], state="missing"))
+    save("report.json", report)

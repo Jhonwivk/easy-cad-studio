@@ -1,0 +1,14 @@
+[project]
+name = "easy-cad-studio"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["build123d==0.13.0", "fastapi==0.165.0", "pydantic>=2.12", "uvicorn>=0.40", "pillow>=11","numpy>=2","scipy>=1.14"]
+[dependency-groups]
+dev = ["pytest>=8", "httpx>=0.28","ruff>=0.12"]
+[tool.ruff]
+line-length = 110
+builtins = ["show"]
+[tool.pytest.ini_options]
+pythonpath = ["."]
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]

@@ -1,0 +1,300 @@
+/** Unified single-tier precision CAD command header. */
+import { useRef } from 'react'
+import {
+  Box,
+  ChevronDown,
+  CopyPlus,
+  Expand,
+  FolderOpen,
+  Grid3X3,
+  Layers,
+  Maximize,
+  Moon,
+  MousePointer2,
+  Ruler,
+  Scissors,
+  Search,
+  Sparkles,
+  Square,
+  Sun,
+  X,
+} from 'lucide-react'
+import { EasyCadCubeMark, SegmentedPill } from '../shared/controls'
+import { Tool } from '../shared/Tool'
+import { VernierSlider } from '../shared/PrecisionUI'
+import { filters, SectionPanel, sectionMiddle } from '../shared/inspect'
+import { Files } from '../design/Files'
+import type { SessionControl, Model } from '../design/session'
+import type { ExplosionScope } from '../assembly/tree'
+import type { Part, Section, Style } from '../shared/types'
+import type { useSelection } from './useSelection'
+
+const actions = [
+  { value: 'select', label: '选择', icon: <MousePointer2 /> },
+  { value: 'measure', label: '测量', icon: <Ruler />, title: '几何测量 (M)' },
+] as const
+
+const styles = [
+  { value: 'edges', label: '带边', icon: <Box /> },
+  { value: 'shaded', label: '着色', icon: <Square /> },
+  { value: 'wire', label: '线框', icon: <Grid3X3 /> },
+] as const
+
+const projections = [
+  { value: 'ortho', label: '正交', title: '正交投影' },
+  { value: 'perspective', label: '透视', title: '透视投影' },
+] as const
+
+export function Header({
+  model,
+  session,
+  menu,
+  choose,
+  setMenu,
+  reviewing,
+  selection,
+  theme,
+  setTheme,
+  ghost,
+  setGhost,
+  grid,
+  setGrid,
+  panel,
+  setPanel,
+  setTree,
+  loading,
+  open,
+  parts,
+  cut,
+  setCut,
+  scope,
+  explode,
+  setExplode,
+  style,
+  setStyle,
+  perspective,
+  toggleProjection,
+  fit,
+  openPalette,
+}: {
+  model: Model
+  session: SessionControl
+  menu: string
+  choose: (v: string) => void
+  setMenu: (v: string) => void
+  reviewing: boolean
+  selection: ReturnType<typeof useSelection>
+  theme: 'studio' | 'light'
+  setTheme: (v: 'studio' | 'light') => void
+  ghost: boolean
+  setGhost: (v: boolean) => void
+  grid: boolean
+  setGrid: (v: boolean) => void
+  panel: boolean
+  setPanel: (v: boolean) => void
+  setTree: (v: boolean) => void
+  loading: boolean
+  open: (file: File) => void
+  parts: Part[]
+  cut: Section | null
+  setCut: (next: Section | null) => void
+  scope: ExplosionScope | null
+  explode: number
+  setExplode: (amount: number) => void
+  style: Style
+  setStyle: (mode: Style) => void
+  perspective: boolean
+  toggleProjection: () => void
+  fit: () => void
+  openPalette: () => void
+}) {
+  const { multi, setMulti, measuring, changeTool, filter, setFilter } = selection
+  const input = useRef<HTMLInputElement>(null)
+  const { busy } = session
+  const id = model.id
+
+  return (
+    <header className="topbar chrome-bar" data-menu="">
+      <div className="topbar-left">
+        <button className="brand-trigger" title={model.name} onClick={() => choose('file')}>
+          <EasyCadCubeMark />
+          <span className="brand-name">EasyCAD</span>
+          <span className="slash">/</span>
+          <span className="doc-name">{model.name}</span>
+          <ChevronDown />
+        </button>
+        {menu === 'file' && (
+          <Files
+            visibleId={id}
+            reviewing={reviewing}
+            session={session}
+            open={() => input.current?.click()}
+            close={() => setMenu('')}
+          />
+        )}
+        <button className="cmd-trigger" title="打开命令面板 (⌘K)" onClick={openPalette}>
+          <Search />
+          <span>命令</span>
+          <kbd>⌘K</kbd>
+        </button>
+      </div>
+
+      <div className="topbar-center">
+        <SegmentedPill
+          options={actions}
+          ariaLabel="当前模式"
+          className="actions accent"
+          value={measuring ? 'measure' : 'select'}
+          onChange={(v) => changeTool(v === 'measure')}
+        />
+        <em />
+        <SegmentedPill
+          className="filters"
+          ariaLabel="选择过滤器"
+          options={filters}
+          value={filter}
+          onChange={setFilter}
+        />
+        {!measuring && (
+          <Tool title="连续多选" shortcut="Shift" active={multi} onClick={() => setMulti(!multi)}>
+            <CopyPlus />
+          </Tool>
+        )}
+        <em />
+        <Tool
+          title="动态剖切"
+          disabled={!parts.length}
+          active={!!cut}
+          onClick={() => {
+            if (!cut) setCut({ axis: 'Z', offset: sectionMiddle('Z', parts), flip: false })
+            choose('section')
+          }}
+        >
+          <Scissors />
+          <span>剖切</span>
+        </Tool>
+        {scope && (
+          <Tool
+            title="装配爆炸视图"
+            active={explode > 0 || menu === 'explode'}
+            onClick={() => choose('explode')}
+          >
+            <Expand />
+            <span>爆炸</span>
+            {explode > 0 && <b className="mono">{Math.round(explode * 100)}%</b>}
+          </Tool>
+        )}
+        <em />
+        <SegmentedPill
+          options={styles}
+          ariaLabel="显示样式"
+          className="styles"
+          value={style}
+          onChange={setStyle}
+        />
+        <SegmentedPill
+          options={projections}
+          ariaLabel="投影方式"
+          className="projection"
+          value={perspective ? 'perspective' : 'ortho'}
+          onChange={(v) => {
+            if ((v === 'perspective') !== perspective) toggleProjection()
+          }}
+        />
+        <Tool title="透明显示" active={ghost} onClick={() => setGhost(!ghost)}>
+          <Layers />
+        </Tool>
+        <Tool title="参考网格" active={grid} onClick={() => setGrid(!grid)}>
+          <Grid3X3 />
+        </Tool>
+        <Tool title="适应窗口" shortcut="F" className="fit" onClick={fit}>
+          <Maximize />
+        </Tool>
+
+        {menu === 'section' && cut && (
+          <SectionPanel
+            parts={parts}
+            cut={cut}
+            setCut={(v) => {
+              setCut(v)
+              if (!v) setMenu('')
+            }}
+          />
+        )}
+        {scope && menu === 'explode' && (
+          <div className="popover explode">
+            <div>
+              <Expand />
+              <strong title={scope.label}>爆炸 · {scope.label}</strong>
+              <i />
+              <b>{Math.round(explode * 100)}%</b>
+              <Tool title="关闭爆炸面板" onClick={() => setMenu('')}>
+                <X />
+              </Tool>
+            </div>
+            <div>
+              <VernierSlider
+                ariaLabel="爆炸比例"
+                min={0}
+                max={100}
+                step={1}
+                unit="%"
+                resetValue={0}
+                value={Math.round(explode * 100)}
+                onChange={(v) => setExplode(v / 100)}
+              />
+            </div>
+            <div className="presets">
+              {[0, 35, 70, 100].map((n) => (
+                <button
+                  key={n}
+                  className={Math.round(explode * 100) === n ? 'on' : ''}
+                  onClick={() => setExplode(n / 100)}
+                >
+                  {n}%
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="topbar-right">
+        <Tool
+          title={theme === 'studio' ? '切换浅色制图室' : '切换深色工作室'}
+          onClick={() => setTheme(theme === 'studio' ? 'light' : 'studio')}
+        >
+          {theme === 'studio' ? <Sun /> : <Moon />}
+        </Tool>
+        <Tool
+          title={panel ? '收起设计副驾' : '展开设计副驾'}
+          shortcut="Tab"
+          active={panel && !measuring}
+          onClick={() => {
+            if (measuring) changeTool(false)
+            setPanel(measuring || !panel)
+            if (innerWidth < 920) setTree(false)
+          }}
+        >
+          <Sparkles />
+          <span>副驾</span>
+        </Tool>
+        <button className="primary" disabled={loading || busy} onClick={() => input.current?.click()}>
+          <FolderOpen />
+          打开 STEP
+        </button>
+        <input
+          ref={input}
+          type="file"
+          hidden
+          accept=".step,.stp"
+          onChange={(e) => {
+            const file = e.target.files?.[0]
+            if (file) open(file)
+            e.target.value = ''
+          }}
+        />
+      </div>
+    </header>
+  )
+}

@@ -1,0 +1,226 @@
+"""Design intent, follow-up references, project brief and SSE live telemetry stream."""
+
+import asyncio
+import json
+import time
+from threading import Thread
+from uuid import uuid4
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
+
+from studio.checks import review
+from studio.design.agent import available_engines, default_engine, digest, resolve_engine_bin
+from studio.design.conversation import design
+from studio.design.selection import screenshot, selected_relation, selection
+from studio.projects import workspace as ws
+
+from .contracts import Brief, Design, EngineSelect, LockParts
+from .projects import job_snapshot, state_snapshot
+
+router = APIRouter()
+
+
+@router.get("/api/design/stream")
+async def stream_design(request: Request):
+    """Server-Sent Events stream for real-time thinking tokens, action timeline and 3D previews."""
+    loop = asyncio.get_running_loop()
+    queue = ws.subscribe(loop)
+
+    async def event_generator():
+        try:
+            initial = json.dumps(state_snapshot(), ensure_ascii=False)
+            yield f"event: state\ndata: {initial}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    _, kind = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                # Micro-batch rapid token bursts (~25ms) for smooth 40fps UI updates without disk thrash.
+                await asyncio.sleep(0.025)
+                while not queue.empty():
+                    try:
+                        _, extra_kind = queue.get_nowait()
+                        if extra_kind == "state":
+                            kind = "state"
+                    except asyncio.QueueEmpty:
+                        break
+                if kind == "job":
+                    with ws.lock:
+                        j_snap = job_snapshot()
+                    if j_snap is not None:
+                        payload = json.dumps(j_snap, ensure_ascii=False)
+                        yield f"event: job\ndata: {payload}\n\n"
+                        continue
+                payload = json.dumps(state_snapshot(), ensure_ascii=False)
+                yield f"event: state\ndata: {payload}\n\n"
+        finally:
+            ws.unsubscribe(loop, queue)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/api/design/brief")
+def save_brief(req: Brief):
+    with ws.lock:
+        if req.project != ws.data["active"]:
+            raise HTTPException(409, "当前工程已切换，请刷新再试")
+        ws.current()["brief"] = req.text.strip()
+        ws.persist()
+        return {"ok": True}
+
+
+@router.post("/api/design/lock")
+def save_locked(req: LockParts):
+    with ws.lock:
+        if req.project != ws.data["active"]:
+            raise HTTPException(409, "当前工程已切换，请刷新再试")
+        clean = sorted({k for k in req.keys if isinstance(k, str) and k})
+        ws.current()["locked"] = clean
+        ws.persist()
+        return {"ok": True, "locked": clean}
+
+
+@router.post("/api/design/engine")
+def select_engine(req: EngineSelect):
+    with ws.lock:
+        if ws.job:
+            raise HTTPException(409, "请等待当前设计完成后再切换引擎")
+        if not resolve_engine_bin(req.engine):
+            raise HTTPException(503, f"本机未找到 {req.engine} CLI")
+        ws.data["engine"] = req.engine
+        ws.persist()
+        return {"ok": True, "engine": req.engine}
+
+
+@router.post("/api/design/send")
+def send(req: Design):
+    with ws.lock:
+        project = ws.current()
+        if req.task:
+            if (
+                not ws.job
+                or ws.job["id"] != req.task
+                or ws.job["changing"]
+                or req.project != ws.data["active"]
+            ):
+                raise HTTPException(409, "设计进度已变化，已保留输入。请确认当前模型后重新发送")
+            preview = ws.job["preview"]
+            active_ver = preview["id"] if preview else ws.head(project)
+            if req.version != active_ver:
+                has_sub_pick = any(
+                    (p.face is not None or p.edge is not None or p.vertex is not None or p.solid is not None)
+                    for p in req.picks
+                )
+                active_report = preview["report"] if preview else ws.read_report(active_ver)
+                active_keys = {p["key"] for p in (active_report or {}).get("parts", [])}
+                if has_sub_pick or req.issue or any(p.key not in active_keys for p in req.picks):
+                    raise HTTPException(409, "预览已更新，已保留输入。请检查引用后再补充")
+                req.version = active_ver
+        else:
+            ws.check(req)
+            preview = None
+        avail = available_engines()
+        engine = ws.data.get("engine")
+        if engine not in avail:
+            engine = default_engine()
+        if engine not in avail:
+            raise HTTPException(503, "本机未找到 Antigravity、Codex 或 Gemini CLI，请安装后重新启动 EasyCAD")
+        if not req.text.strip():
+            raise HTTPException(422, "请输入设计意图")
+        report = preview["report"] if preview else ws.read_report(req.version)
+        checks = review.read(ws.ROOT / req.version) if req.version and not preview else None
+        issue = None
+        if req.issue:
+            ref = req.issue
+            selected = {p.key for p in req.picks}
+            if checks and checks.get("token") == ref.token and {ref.a, ref.b} <= selected:
+                issue = next((p for p in checks["pairs"] if p["a"] == ref.a and p["b"] == ref.b), None)
+            if not issue:
+                raise HTTPException(409, "干涉引用已改变，请在本版重新选择")
+            issue = {k: v for k, v in issue.items() if k != "mesh"}
+        picks = selection(req, report)
+        relation = selected_relation(req, report)
+        photo = screenshot(req.image)
+        reference = screenshot(req.reference) if req.reference else (ws.job["reference"] if ws.job else None)
+        source = (ws.ROOT / req.version / "model.py").read_text() if req.version else ""
+        text = req.text.strip()
+        line = dict(
+            role="user",
+            text=text,
+            picks=picks,
+            issue=issue,
+            version=req.version,
+            relation=relation,
+            supplement=bool(req.task),
+            attached=bool(req.reference),
+        )
+        context = dict(
+            name=project["name"],
+            engine=engine,
+            brief=project.get("brief", ""),
+            locked=project.get("locked", []),
+            input_revision=ws.input_revision(ws.head(project)),
+            tree=ws.model_tree(report, project["name"]) if report else [],
+            revision=req.version,
+            selected=picks,
+            relation=relation,
+            view=req.view.model_dump() if req.view else None,
+            hidden=req.hidden,
+            geometry=digest(report, checks),
+            issue=issue,
+            recent=project["messages"][-16:],
+            ledger=project.get("ledger", [])[-16:],
+            continuing=list(ws.job["instructions"]) if ws.job else [],
+            preview_complete=bool(preview and report["complete"]),
+            has_reference=bool(reference),
+        )
+        # Image bytes remain task-local and never become part of the project history.
+        request = (text, context, source, (photo, reference) if reference else photo)
+        project["messages"].append(line)
+        ws.persist()
+        if req.task:
+            ws.job["instructions"].append(line)
+            ws.job.update(
+                follow=request,
+                reference=reference,
+                changing=True,
+                status="已收到补充，正在切换",
+                note="",
+                thinking_active=False,
+            )
+            ws.stop.set()
+            ws.notify("job")
+        else:
+            ws.stop.clear()
+            ws.last_timeline = None
+            ws.job = dict(
+                id=uuid4().hex,
+                started_at=time.time(),
+                status="正在理解设计意图",
+                note="",
+                thinking="",
+                thinking_active=False,
+                thinking_ms=0,
+                steps=[],
+                preview=None,
+                follow=None,
+                changing=False,
+                origin=text,
+                instructions=[line],
+                reference=reference,
+            )
+            ws.notify("state")
+            Thread(target=design, args=(project, request), daemon=True).start()
+        return {"ok": True}
