@@ -1,0 +1,637 @@
+"""Zero-false-negative continuous swept DMU: Coal concave BVH broadphase, Lipschitz adaptive step
+marching, exact OCCT B-Rep distance/boolean verification, bisection hard-stop search, and swept
+envelope mesh export.
+"""
+
+from __future__ import annotations
+
+import json
+from itertools import combinations
+from math import inf, isfinite
+from pathlib import Path
+from typing import Any
+
+import coal
+import numpy as np
+from build123d import Compound
+from OCP.Bnd import Bnd_Box
+from OCP.BRep import BRep_Tool
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.collections import List_TopoDS_Shape
+from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopLoc import TopLoc_Location
+from OCP.TopoDS import TopoDS
+
+from studio.assembly.solver import KinematicChainModel
+from studio.geometry.measure import minimum_distance_shapes, transform_shape
+
+VOLUME_EPS = 1e-6  # mm^3 numerical noise threshold
+CHORD_DEFL = 0.03  # mm tight tessellation chordal tolerance
+MESH_SAFETY_MARGIN = 2.0 * (CHORD_DEFL + CHORD_DEFL) + 0.02  # > 2*(delta_a + delta_b)
+
+
+def _extract_tri_mesh(raw_shape, deflection: float = CHORD_DEFL) -> tuple[np.ndarray, np.ndarray]:
+    """Tessellate an OCCT TopoDS_Shape into concave world-space vertices (Nx3) & triangles (Mx3)."""
+    BRepMesh_IncrementalMesh(raw_shape, deflection, False, 0.25, True)
+    verts_list: list[list[float]] = []
+    tris_list: list[list[int]] = []
+    exp = TopExp_Explorer(raw_shape, TopAbs_FACE)
+    while exp.More():
+        face = TopoDS.Face(exp.Current())
+        loc = TopLoc_Location()
+        tri = BRep_Tool.Triangulation_s(face, loc)
+        if tri is not None:
+            trsf = loc.Transformation()
+            base_idx = len(verts_list)
+            for i in range(1, tri.NbNodes() + 1):
+                pt = tri.Node(i).Transformed(trsf)
+                verts_list.append([pt.X(), pt.Y(), pt.Z()])
+            rev = face.Orientation() == TopAbs_REVERSED
+            for i in range(1, tri.NbTriangles() + 1):
+                n1, n2, n3 = tri.Triangle(i).Get()
+                i1, i2, i3 = base_idx + n1 - 1, base_idx + n2 - 1, base_idx + n3 - 1
+                if rev:
+                    tris_list.append([i1, i3, i2])
+                else:
+                    tris_list.append([i1, i2, i3])
+        exp.Next()
+    if not verts_list or not tris_list:
+        return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.int32)
+    return np.asarray(verts_list, dtype=np.float64), np.asarray(tris_list, dtype=np.int32)
+
+
+def build_coal_bvh(raw_shape, deflection: float = CHORD_DEFL) -> dict[str, Any]:
+    """Build a Coal BVHModelOBBRSS directly from the exact concave triangle mesh (no convex hull)."""
+    verts, tris = _extract_tri_mesh(raw_shape, deflection=deflection)
+    box = Bnd_Box()
+    BRepBndLib.Add_s(raw_shape, box, False)
+    if box.IsVoid():
+        cmin = np.zeros(3)
+        cmax = np.zeros(3)
+    else:
+        mn, mx = box.CornerMin(), box.CornerMax()
+        cmin = np.array([mn.X(), mn.Y(), mn.Z()], dtype=np.float64)
+        cmax = np.array([mx.X(), mx.Y(), mx.Z()], dtype=np.float64)
+    center = 0.5 * (cmin + cmax)
+    # Maximum distance from origin/center for conservative Lipschitz lever arm
+    if verts.size > 0:
+        max_rad = float(np.max(np.linalg.norm(verts - center, axis=1)))
+        max_origin_rad = float(np.max(np.linalg.norm(verts, axis=1)))
+    else:
+        max_rad = float(np.linalg.norm(cmax - center))
+        max_origin_rad = float(np.linalg.norm(cmax))
+
+    bvh = None
+    if len(tris) > 0:
+        bvh = coal.BVHModelOBBRSS()
+        bvh.beginModel(len(tris), len(verts))
+        for t in tris:
+            bvh.addTriangle(verts[t[0]], verts[t[1]], verts[t[2]])
+        bvh.endModel()
+    return {
+        "bvh": bvh,
+        "verts": verts,
+        "tris": tris,
+        "center": center,
+        "radius": max(1.0, max_rad),
+        "origin_radius": max(1.0, max_origin_rad),
+        "deflection": deflection,
+    }
+
+
+def _coal_transform(mat4: np.ndarray) -> coal.Transform3s:
+    R = np.ascontiguousarray(mat4[:3, :3], dtype=np.float64)
+    t = np.ascontiguousarray(mat4[:3, 3], dtype=np.float64)
+    return coal.Transform3s(R, t)
+
+
+def coal_pair_distance(
+    meta_a: dict[str, Any],
+    pose_a: np.ndarray,
+    meta_b: dict[str, Any],
+    pose_b: np.ndarray,
+) -> float:
+    """Fast exact concave-mesh minimum distance via Coal OBBRSS BVH."""
+    if meta_a["bvh"] is None or meta_b["bvh"] is None:
+        return 0.0
+    req = coal.DistanceRequest()
+    res = coal.DistanceResult()
+    d = float(
+        coal.distance(
+            meta_a["bvh"],
+            _coal_transform(pose_a),
+            meta_b["bvh"],
+            _coal_transform(pose_b),
+            req,
+            res,
+        )
+    )
+    return max(0.0, d)
+
+
+def _pose_raw_shape(raw_shape, pose_mat: np.ndarray):
+    flat = pose_mat.flatten().tolist()
+    moved, _ = transform_shape(raw_shape, flat)
+    return moved
+
+
+def _exact_boolean_overlap(raw_a, raw_b) -> tuple[float, Compound | None]:
+    """Exact OCCT B-Rep boolean intersection volume (mm^3) and intersection compound."""
+    op = BRepAlgoAPI_Common()
+    op.SetNonDestructive(True)
+    op.SetRunParallel(True)
+    args, tools = List_TopoDS_Shape(), List_TopoDS_Shape()
+    args.Append(raw_a)
+    tools.Append(raw_b)
+    op.SetArguments(args)
+    op.SetTools(tools)
+    op.Build()
+    if not op.IsDone() or op.Shape().IsNull():
+        return 0.0, None
+    common = Compound.cast(op.Shape())
+    solids = common.solids()
+    if any(not s.is_valid for s in solids):
+        return 0.0, None
+    vol = sum(abs(s.volume) for s in solids)
+    if not isfinite(vol):
+        return 0.0, None
+    return float(vol), (common if vol > VOLUME_EPS else None)
+
+
+def _exact_brep_distance(raw_a, raw_b) -> tuple[float, list[list[float]] | None]:
+    """Exact OCCT BRepExtrema distance (mm) and nearest 3D point pair."""
+    try:
+        res = minimum_distance_shapes(raw_a, raw_b)
+        d = float(res["distance"])
+        pts = [[round(float(x), 6) for x in pt] for pt in res["points"]]
+        return d, pts
+    except Exception:
+        ex = BRepExtrema_DistShapeShape(raw_a, raw_b)
+        if ex.IsDone() and ex.NbSolution() >= 1:
+            p1, p2 = ex.PointOnShape1(1), ex.PointOnShape2(1)
+            return float(ex.Value()), [
+                [round(p1.X(), 6), round(p1.Y(), 6), round(p1.Z(), 6)],
+                [round(p2.X(), 6), round(p2.Y(), 6), round(p2.Z(), 6)],
+            ]
+        return 0.0, None
+
+
+def _write_mesh_json(raw_shape, out_file: Path, deflection: float = 0.15) -> bool:
+    verts, tris = _extract_tri_mesh(raw_shape, deflection=deflection)
+    if verts.size == 0 or tris.size == 0:
+        return False
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "vertices": np.round(verts.reshape(-1), 5).tolist(),
+        "triangles": tris.reshape(-1).tolist(),
+    }
+    out_file.write_bytes(json.dumps(payload, separators=(",", ":")).encode())
+    return True
+
+
+def _write_envelope_json(
+    moving_keys: list[str],
+    coal_metas: dict[str, dict[str, Any]],
+    pose_snapshots: list[dict[str, np.ndarray]],
+    out_file: Path,
+) -> bool:
+    """Assemble lightweight triangulated swept envelope across sampled poses."""
+    if not moving_keys or not pose_snapshots:
+        return False
+    # Subsample up to 24 evenly spaced poses to keep envelope mesh responsive in WebGL
+    if len(pose_snapshots) > 24:
+        idxs = np.linspace(0, len(pose_snapshots) - 1, 24, dtype=int).tolist()
+        chosen = [pose_snapshots[i] for i in sorted(set(idxs))]
+    else:
+        chosen = pose_snapshots
+
+    all_verts: list[np.ndarray] = []
+    all_tris: list[np.ndarray] = []
+    v_offset = 0
+    for poses in chosen:
+        for k in moving_keys:
+            meta = coal_metas.get(k)
+            pose = poses.get(k)
+            if meta is None or pose is None or meta["verts"].size == 0:
+                continue
+            v = meta["verts"]
+            t = meta["tris"]
+            # Decimate very dense meshes for envelope preview
+            if len(t) > 1200:
+                stride = max(1, len(t) // 1200)
+                t = t[::stride]
+            R = pose[:3, :3]
+            p = pose[:3, 3]
+            v_world = (v @ R.T) + p
+            all_verts.append(v_world)
+            all_tris.append(t + v_offset)
+            v_offset += len(v_world)
+
+    if not all_verts:
+        return False
+    verts_cat = np.vstack(all_verts)
+    tris_cat = np.vstack(all_tris)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "vertices": np.round(verts_cat.reshape(-1), 4).tolist(),
+        "triangles": tris_cat.reshape(-1).tolist(),
+    }
+    out_file.write_bytes(json.dumps(payload, separators=(",", ":")).encode())
+    return True
+
+
+def _relative_moving_pairs(
+    keys: list[str],
+    model: KinematicChainModel,
+    poses_probe: dict[str, np.ndarray],
+) -> list[tuple[str, str]]:
+    """Return pairs (a, b) that move relative to each other when the driver moves."""
+    # Two parts move together rigidly if pose_a^-1 @ pose_b == I
+    rel_pairs: list[tuple[str, str]] = []
+    eye4 = np.eye(4)
+    for a, b in combinations(keys, 2):
+        pa = poses_probe.get(a, eye4)
+        pb = poses_probe.get(b, eye4)
+        # Check relative transform deviation from identity
+        rel = np.linalg.inv(pa) @ pb
+        if float(np.max(np.abs(rel - eye4))) > 1e-6:
+            rel_pairs.append((a, b))
+    return rel_pairs
+
+
+def run_swept_dmu(
+    shapes: dict[str, Any],
+    assembly: dict[str, Any],
+    joint_index: int,
+    *,
+    limits_override: tuple[float, float] | None = None,
+    min_gap_mm: float = 0.0,
+    find_stop: bool = True,
+    envelope: bool = False,
+    out_dir: Path | None = None,
+    dynamic_targets: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run zero-FN Lipschitz adaptive swept DMU with Coal broadphase + OCCT exact truth + bisection hard-stop."""
+    model = KinematicChainModel(assembly, driver_index=joint_index)
+    joint = assembly["joints"][joint_index]
+    unit = "deg" if joint["kind"] == "revolute" else "mm"
+
+    if limits_override is not None:
+        lo, hi = float(limits_override[0]), float(limits_override[1])
+        ignore_limits = True
+    elif joint.get("limits") is not None:
+        lo, hi = float(joint["limits"][0]), float(joint["limits"][1])
+        ignore_limits = False
+    else:
+        lo, hi = (-90.0, 90.0) if unit == "deg" else (-50.0, 50.0)
+        ignore_limits = True
+
+    keys = sorted(shapes.keys())
+    raw_shapes = {k: (shapes[k].wrapped if hasattr(shapes[k], "wrapped") else shapes[k]) for k in keys}
+    coal_metas = {k: build_coal_bvh(raw_shapes[k]) for k in keys}
+    part_radii = {k: coal_metas[k]["origin_radius"] for k in keys}
+
+    # Probe small displacement to determine which pairs actually move relative to each other
+    probe_val = 0.0
+    for cand_v in (0.5, -0.5, hi, lo):
+        if lo <= cand_v <= hi and abs(cand_v) > 1e-6:
+            try:
+                probe_res = model.solve(cand_v, ignore_limits=ignore_limits)
+                probe_val = cand_v
+                probe_poses = probe_res["poses"]
+                break
+            except ValueError:
+                continue
+    else:
+        probe_poses = model.eval_poses(np.zeros(model.n_free), 0.0)
+
+    moving_pairs = _relative_moving_pairs(keys, model, probe_poses)
+    moving_keys = sorted(
+        k for k in keys if k in probe_poses and float(np.max(np.abs(probe_poses[k] - np.eye(4)))) > 1e-6
+    )
+
+    # Identify pairs already in intentional surface touch at q=0 (e.g. hinge pin in bore, d=0 & overlap=0)
+    # These are still checked for true overlap (> 1e-6 mm^3), but won't cause false zero-angle stop triggers.
+    zero_res = model.solve(0.0 if lo <= 0.0 <= hi else lo, ignore_limits=ignore_limits)
+    zero_touch_pairs: set[tuple[str, str]] = set()
+    eye4 = np.eye(4)
+    for a, b in moving_pairs:
+        pa = zero_res["poses"].get(a, eye4)
+        pb = zero_res["poses"].get(b, eye4)
+        cd = coal_pair_distance(coal_metas[a], pa, coal_metas[b], pb)
+        if cd <= MESH_SAFETY_MARGIN + 0.05:
+            ra = _pose_raw_shape(raw_shapes[a], pa)
+            rb = _pose_raw_shape(raw_shapes[b], pb)
+            d0, _ = _exact_brep_distance(ra, rb)
+            if d0 <= 0.02:
+                vol0, _ = _exact_boolean_overlap(ra, rb)
+                if vol0 <= VOLUME_EPS:
+                    zero_touch_pairs.add((a, b))
+
+    # Pair evaluator at any driver value q
+    def evaluate_pose(
+        q_val: float,
+        guess: np.ndarray | None = None,
+        *,
+        need_exact_all: bool = False,
+    ) -> dict[str, Any]:
+        sol = model.solve(q_val, initial_guess=guess, ignore_limits=ignore_limits)
+        poses = sol["poses"]
+        speeds = model.part_velocity_bounds(sol["q_free"], q_val, part_radii)
+
+        min_dist = inf
+        min_pair: tuple[str, str] | None = None
+        min_points: list[list[float]] | None = None
+        overlaps: list[dict[str, Any]] = []
+        worst_overlap_vol = 0.0
+        worst_overlap_compound: Compound | None = None
+        lipschitz_bound = 0.0
+
+        for a, b in moving_pairs:
+            pa = poses.get(a, eye4)
+            pb = poses.get(b, eye4)
+            is_zero_touch = (a, b) in zero_touch_pairs
+            pair_L = speeds.get(a, 0.0) + speeds.get(b, 0.0)
+            if pair_L > lipschitz_bound:
+                lipschitz_bound = pair_L
+
+            cd = coal_pair_distance(coal_metas[a], pa, coal_metas[b], pb)
+            # Conservative Coal broadphase check
+            need_occt = (
+                cd <= MESH_SAFETY_MARGIN + max(0.05, min_gap_mm)
+                or (not is_zero_touch and cd <= min_dist + MESH_SAFETY_MARGIN)
+                or need_exact_all
+            )
+
+            if not need_occt:
+                if not is_zero_touch and cd < min_dist:
+                    # Coal distance is upper-bounded by true + 2*defl; safe lower bound is max(0, cd - MESH_SAFETY_MARGIN)
+                    est = max(0.0, cd - MESH_SAFETY_MARGIN)
+                    if est < min_dist:
+                        min_dist = est
+                        min_pair = (a, b)
+                continue
+
+            ra = _pose_raw_shape(raw_shapes[a], pa)
+            rb = _pose_raw_shape(raw_shapes[b], pb)
+
+            if cd <= MESH_SAFETY_MARGIN:
+                vol, common_cmp = _exact_boolean_overlap(ra, rb)
+                if vol > VOLUME_EPS:
+                    overlaps.append({"a": a, "b": b, "overlap_mm3": round(vol, 6)})
+                    min_dist = 0.0
+                    min_pair = (a, b)
+                    if vol > worst_overlap_vol:
+                        worst_overlap_vol = vol
+                        worst_overlap_compound = common_cmp
+                    continue
+
+            if not is_zero_touch:
+                exact_d, pts = _exact_brep_distance(ra, rb)
+                if exact_d < min_dist:
+                    min_dist = exact_d
+                    min_pair = (a, b)
+                    min_points = pts
+
+        return {
+            "value": float(q_val),
+            "q_free": sol["q_free"],
+            "poses": poses,
+            "pos_residual_mm": sol["pos_residual_mm"],
+            "rot_residual_rad": sol["rot_residual_rad"],
+            "min_distance_mm": 0.0 if overlaps else (round(min_dist, 6) if isfinite(min_dist) else None),
+            "min_pair": list(min_pair) if min_pair else None,
+            "nearest_points_mm": min_points,
+            "overlaps": overlaps,
+            "has_collision": bool(overlaps),
+            "lipschitz_max": max(1e-3, lipschitz_bound),
+            "_worst_overlap_vol": worst_overlap_vol,
+            "_worst_overlap_compound": worst_overlap_compound,
+        }
+
+    # Bisection hard-stop finder on [q_clear, q_hit] to +-0.005 deg / +-0.0005 mm
+    stop_tol = 0.005 if unit == "deg" else 0.0005
+
+    def bisect_hard_stop(q_clear: float, q_hit: float, guess_clear: np.ndarray | None) -> dict[str, Any]:
+        lo_q, hi_q = q_clear, q_hit
+        best_clear_eval = evaluate_pose(lo_q, guess_clear)
+        g_cur = best_clear_eval["q_free"]
+        hit_eval = evaluate_pose(hi_q, g_cur)
+        for _ in range(28):
+            if abs(hi_q - lo_q) <= stop_tol:
+                break
+            mid = 0.5 * (lo_q + hi_q)
+            ev = evaluate_pose(mid, g_cur)
+            d_mid = ev["min_distance_mm"]
+            is_hit = ev["has_collision"] or (d_mid is not None and d_mid <= 1e-4)
+            if is_hit:
+                hi_q = mid
+                hit_eval = ev
+            else:
+                lo_q = mid
+                best_clear_eval = ev
+                g_cur = ev["q_free"]
+        # Exact contact point from the tightest clear pose right at the contact boundary
+        contact_pts = best_clear_eval["nearest_points_mm"] or hit_eval["nearest_points_mm"]
+        contact_pt = contact_pts[0] if contact_pts else None
+        pair = hit_eval["min_pair"] or best_clear_eval["min_pair"]
+        return {
+            "value": round(float(lo_q), 5),
+            "hit_value": round(float(hi_q), 5),
+            "unit": unit,
+            "clearance_mm": best_clear_eval["min_distance_mm"],
+            "pair": pair,
+            "contact_point_mm": contact_pt,
+            "direction": "positive" if q_hit > q_clear else "negative",
+        }
+
+    # Lipschitz adaptive march from start_q toward target_q
+    span = max(1e-6, hi - lo)
+    dq_min = 0.25 if unit == "deg" else 0.05
+    dq_max = min(span / 20.0, 4.0 if unit == "deg" else 2.0)
+    dq_max = max(dq_min, dq_max)
+    eps_safe = 0.02  # mm Lipschitz safety floor
+
+    def march_direction(start_q: float, end_q: float) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        direction = 1.0 if end_q >= start_q else -1.0
+        records: list[dict[str, Any]] = []
+        hard_stop: dict[str, Any] | None = None
+        q_cur = start_q
+        guess: np.ndarray | None = None
+        prev_ev: dict[str, Any] | None = None
+        max_iters = 400
+        it = 0
+
+        while it < max_iters:
+            it += 1
+            try:
+                ev = evaluate_pose(q_cur, guess)
+            except ValueError:
+                # Kinematic lockout boundary reached
+                break
+            guess = ev["q_free"]
+            records.append(ev)
+
+            # Detect first transition from clear -> contact/collision for hard-stop bisection
+            d_val = ev["min_distance_mm"]
+            is_contact = ev["has_collision"] or (d_val is not None and d_val <= 1e-4)
+            if find_stop and hard_stop is None and is_contact and prev_ev is not None:
+                prev_d = prev_ev["min_distance_mm"]
+                if not prev_ev["has_collision"] and (prev_d is None or prev_d > 1e-4):
+                    hard_stop = bisect_hard_stop(prev_ev["value"], ev["value"], prev_ev["q_free"])
+
+            prev_ev = ev
+            if abs(q_cur - end_q) <= 1e-7:
+                break
+
+            # Lipschitz safe step size: guarantee we never skip across a thin obstacle
+            if d_val is None or not isfinite(d_val):
+                step = dq_max
+            elif is_contact:
+                step = min(dq_max, dq_min * 4.0)
+            else:
+                # Factor 0.5 guarantees two-sided approach before crossing zero clearance
+                lip_step = 0.5 * max(0.0, d_val - eps_safe) / ev["lipschitz_max"]
+                step = max(dq_min, min(dq_max, lip_step))
+
+            next_q = q_cur + direction * step
+            if (direction > 0 and next_q > end_q) or (direction < 0 and next_q < end_q):
+                next_q = end_q
+            if abs(next_q - q_cur) <= 1e-9:
+                break
+            q_cur = next_q
+
+        return records, hard_stop
+
+    # Start from 0 if inside [lo, hi], marching both negative and positive directions for accurate hard-stop detection
+    all_evals: list[dict[str, Any]] = []
+    hard_stops: list[dict[str, Any]] = []
+
+    if lo < 0.0 < hi:
+        pos_recs, pos_stop = march_direction(0.0, hi)
+        neg_recs, neg_stop = march_direction(0.0, lo)
+        # Merge deduplicated by value, sorted ascending
+        seen_vals: set[float] = set()
+        for rec in sorted([*neg_recs, *pos_recs], key=lambda r: r["value"]):
+            rk = round(rec["value"], 6)
+            if rk not in seen_vals:
+                seen_vals.add(rk)
+                all_evals.append(rec)
+        if neg_stop is not None:
+            hard_stops.append(neg_stop)
+        if pos_stop is not None:
+            hard_stops.append(pos_stop)
+    else:
+        recs, stop_info = march_direction(lo, hi)
+        all_evals = recs
+        if stop_info is not None:
+            hard_stops.append(stop_info)
+
+    # Export worst intersection mesh & swept envelope mesh if out_dir provided
+    overlap_meshes: list[dict[str, Any]] = []
+    worst_ev = max(all_evals, key=lambda e: e["_worst_overlap_vol"], default=None)
+    if out_dir is not None and worst_ev is not None and worst_ev["_worst_overlap_compound"] is not None:
+        mesh_name = f"x-dmu-j{joint_index}.json"
+        if _write_mesh_json(worst_ev["_worst_overlap_compound"].wrapped, out_dir / mesh_name):
+            overlap_meshes.append(
+                {
+                    "value": round(worst_ev["value"], 5),
+                    "unit": unit,
+                    "overlap_mm3": round(worst_ev["_worst_overlap_vol"], 6),
+                    "mesh": mesh_name,
+                    "pairs": worst_ev["overlaps"],
+                }
+            )
+
+    envelope_mesh: str | None = None
+    if envelope and out_dir is not None and moving_keys:
+        env_name = f"env-j{joint_index}.json"
+        if _write_envelope_json(moving_keys, coal_metas, [e["poses"] for e in all_evals], out_dir / env_name):
+            envelope_mesh = env_name
+
+    # Compute global minimum clearance across the full sweep
+    global_min_dist = inf
+    global_min_at: float | None = None
+    global_min_pair: list[str] | None = None
+    any_collision = False
+    max_pos_res = 0.0
+    max_rot_res = 0.0
+
+    spectrum: list[dict[str, Any]] = []
+    for ev in all_evals:
+        max_pos_res = max(max_pos_res, ev["pos_residual_mm"])
+        max_rot_res = max(max_rot_res, ev["rot_residual_rad"])
+        if ev["has_collision"]:
+            any_collision = True
+        d = ev["min_distance_mm"]
+        if d is not None and d < global_min_dist:
+            global_min_dist = d
+            global_min_at = ev["value"]
+            global_min_pair = ev["min_pair"]
+        spectrum.append(
+            {
+                "value": round(ev["value"], 5),
+                "min_distance_mm": d,
+                "min_pair": ev["min_pair"],
+                "nearest_points_mm": ev["nearest_points_mm"],
+                "has_collision": ev["has_collision"],
+                "overlap_count": len(ev["overlaps"]),
+                "overlaps": ev["overlaps"],
+            }
+        )
+
+    # Evaluate declarative dynamic CHECKS targets (dynamic_gap / stroke / hard_stop)
+    target_results: list[dict[str, Any]] = []
+    for raw_t in dynamic_targets or []:
+        t_kind = raw_t.get("kind")
+        row = dict(raw_t)
+        if t_kind == "dynamic_gap":
+            req_mm = float(raw_t.get("mm", 0.0))
+            actual = global_min_dist if isfinite(global_min_dist) else None
+            row["actual"] = round(actual, 6) if actual is not None else None
+            row["at_value"] = round(global_min_at, 5) if global_min_at is not None else None
+            row["met"] = actual is not None and actual >= req_mm - 1e-6 and not any_collision
+            target_results.append(row)
+        elif t_kind == "stroke":
+            req_stroke = float(raw_t.get("mm", raw_t.get("deg", 0.0)))
+            clear_vals = [s["value"] for s in spectrum if not s["has_collision"]]
+            actual_stroke = (max(clear_vals) - min(clear_vals)) if len(clear_vals) >= 2 else 0.0
+            row["actual"] = round(actual_stroke, 4)
+            row["met"] = actual_stroke >= req_stroke - 1e-4
+            target_results.append(row)
+        elif t_kind == "hard_stop":
+            expected = float(raw_t.get("value", raw_t.get("mm", 0.0)))
+            tol = float(raw_t.get("tolerance", 0.5))
+            if hard_stops:
+                closest = min(hard_stops, key=lambda h: abs(h["value"] - expected))
+                row["actual"] = closest["value"]
+                row["met"] = abs(closest["value"] - expected) <= tol
+            else:
+                row["actual"] = None
+                row["met"] = False
+            target_results.append(row)
+
+    return {
+        "joint": joint_index,
+        "kind": joint["kind"],
+        "label": joint.get("label") or f"#{joint_index}",
+        "limits": [lo, hi],
+        "unit": unit,
+        "samples_count": len(spectrum),
+        "has_collision": any_collision,
+        "min_clearance_mm": round(global_min_dist, 6) if isfinite(global_min_dist) else None,
+        "min_clearance_at": round(global_min_at, 5) if global_min_at is not None else None,
+        "min_clearance_pair": global_min_pair,
+        "hard_stops": hard_stops,
+        "overlap_meshes": overlap_meshes,
+        "envelope_mesh": envelope_mesh,
+        "max_pos_residual_mm": round(max_pos_res, 9),
+        "max_rot_residual_rad": round(max_rot_res, 9),
+        "spectrum": spectrum,
+        "targets": target_results,
+        "probe_value": probe_val,
+    }

@@ -6,13 +6,12 @@ No inference from part names, collision assumptions, force or compliance model.
 """
 
 import json
-from math import inf, radians
+from math import radians
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
-from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 Vector = tuple[FiniteFloat, FiniteFloat, FiniteFloat]
@@ -32,6 +31,7 @@ class Joint(Link):
     origin: Vector | None = None
     axis: Vector | None = None
     limits: tuple[FiniteFloat, FiniteFloat] | None = None
+    status: Literal["declared", "inferred", "confirmed"] | None = None
 
 
 class Mate(Link):
@@ -41,11 +41,23 @@ class Mate(Link):
     value: FiniteFloat = 0
 
 
+class Coupling(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["gear", "rack_pinion", "screw"]
+    joint_a: int = Field(ge=0)
+    joint_b: int = Field(ge=0)
+    ratio: FiniteFloat = 1.0
+    radius_mm: FiniteFloat | None = None
+    pitch_mm: FiniteFloat | None = None
+    label: str = ""
+
+
 class Definition(BaseModel):
     model_config = ConfigDict(extra="forbid")
     grounded: list[str] = Field(default_factory=list)
     joints: list[Joint] = Field(default_factory=list)
     constraints: list[Mate] = Field(default_factory=list)
+    couplings: list[Coupling] = Field(default_factory=list)
 
 
 def unit(v):
@@ -150,7 +162,16 @@ def evaluate(raw, parts, folder: Path):
         except (IndexError, KeyError, ValueError, OSError):
             m["status"] = "invalid"
             checks.append(f"{m['a']} / {m['b']} · 请检查几何引用")
+    for c in result.get("couplings") or []:
+        if c["joint_a"] == c["joint_b"] or not (
+            0 <= c["joint_a"] < len(result["joints"]) and 0 <= c["joint_b"] < len(result["joints"])
+        ):
+            checks.append(f"耦合副 {c.get('label') or c['kind']} 引用的运动副序号无效")
     result.update(issues=checks, unlinked=sorted(keys - linked - set(result["grounded"])))
+    if not checks and result["joints"] and result["grounded"]:
+        from studio.assembly.solver import diagnose_assembly
+
+        result["diagnosis"] = diagnose_assembly(result)
     return result
 
 
@@ -180,84 +201,7 @@ def transform(j, q):
 
 
 def drive(assembly, index, value):
-    """Propagate an open chain, or solve remaining variables against closure equations."""
-    if not assembly or assembly["issues"]:
-        raise ValueError("缺少有效关系或存在冲突，请先检查装配")
-    joints = assembly["joints"]
-    if not 0 <= index < len(joints) or joints[index]["kind"] not in ("slider", "revolute"):
-        raise ValueError("仅可直接驱动移动副或转动副")
-    driver = joints[index]
-    low, high = driver["limits"] or (-inf, inf)
-    if not low <= value <= high:
-        raise ValueError("驱动值超出定义的行程")
-    active = {driver["a"], driver["b"]}
-    while True:
-        count = len(active)
-        for j in joints:
-            if j["a"] in active or j["b"] in active:
-                active.update((j["a"], j["b"]))
-        if len(active) == count:
-            break
-    grounds = set(assembly["grounded"]) & active
-    if not grounds:
-        raise ValueError("该运动链没有固定基准，不能确定绝对位置")
-    mates = [m for m in assembly["constraints"] if {m["a"], m["b"]} & active]
-    if any(m["status"] != "verified" for m in mates):
-        raise ValueError("有未核实的配合面，无法确认机构联动")
-    connected = set(grounds)
-    pending = [i for i, j in enumerate(joints) if j["a"] in active]
-    edges = []
-    while True:
-        added = False
-        for i in pending.copy():
-            a, b = joints[i]["a"], joints[i]["b"]
-            if (a in connected) == (b in connected):
-                continue
-            reverse = b in connected
-            edges.append((i, b if reverse else a, a if reverse else b, reverse))
-            pending.remove(i)
-            connected.update([a, b])
-            added = True
-        if not added:
-            break
-    free = {}
-    lower = []
-    upper = []
-    for i, j in enumerate(joints):
-        if i == index or j["a"] not in active:
-            continue
-        start = len(lower)
-        for _ in range(j["dof"]):
-            lo, hi = j["limits"] or (-inf, inf)
-            lower.append(lo)
-            upper.append(hi)
-        free[i] = slice(start, len(lower))
+    """Propagate an open chain, or solve remaining variables against closure equations via CasADi."""
+    from studio.assembly.solver import solve_pose
 
-    def calculate(x):
-        poses = {k: np.eye(4) for k in grounds}
-
-        def delta(i):
-            return transform(joints[i], [value] if i == index else x[free[i]])
-
-        for i, parent, child, reverse in edges:
-            rel = delta(i)
-            poses[child] = poses[parent] @ (np.linalg.inv(rel) if reverse else rel)
-        residual = []
-        for i in pending:
-            j = joints[i]
-            gap = poses[j["a"]] @ delta(i) - poses[j["b"]]
-            residual.extend(gap[:3, :].flatten())
-        for m in mates:
-            residual.extend(mate_error(m, poses))
-        return poses, np.array(residual)
-
-    init = np.zeros(len(lower))
-    poses, err = calculate(init)
-    if len(init) and np.max(abs(err), initial=0) > TOL:
-        solution = least_squares(
-            lambda x: calculate(x)[1], init, bounds=(lower, upper), max_nfev=120, gtol=1e-11
-        )
-        poses, err = calculate(solution.x)
-    if np.max(abs(err), initial=0) > TOL:
-        raise ValueError("该位置未能满足全部已定义的连接与配合，保留上一姿态")
-    return {key: matrix.flatten().tolist() for key, matrix in poses.items()}
+    return solve_pose(assembly, index, float(value))["poses_flat"]
