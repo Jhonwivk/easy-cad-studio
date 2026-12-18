@@ -1,55 +1,139 @@
-# EasyCAD 三维工作台
+# EasyCAD Studio
 
-在一个三维工作台内打开 STEP、点选几何、测量、描述设计和试动机构。建模方法由 AI 自主选择，工程师保留对候选版本的决定权。详见[工程基础与运行边界](docs/ENGINEERING_FOUNDATION.md)。
+[![Release](https://img.shields.io/badge/release-v1.0.0-2563eb.svg)](https://github.com/Jhonwivk/easy-cad-studio/releases/tag/v1.0.0)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.12-3776ab.svg)](pyproject.toml)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178c6.svg)](package.json)
+[![Three.js](https://img.shields.io/badge/Three.js-0.174-000000.svg)](package.json)
 
-## 打开
+**AI 自主设计，EasyCAD 提供确定性工程能力，工程师掌握最终决策权。**
 
-在已配置的 Mac 上双击「启动 EasyCAD.command」，也可在本地服务运行时直接打开 [工作台](http://127.0.0.1:8767/)。恢复上次的工程。可从左上角文件菜单开始新设计、打开示例、切换工程、恢复已采用的版本或导出 STEP。单击树节点名称选择当前层级，点箭头展开或折叠子树。点击右上角「打开 STEP」或拖入文件，读取本机的 .step / .stp 文件。
+EasyCAD Studio 是一款面向机械与结构工程师的本机三维 CAD 智能协同工作台。你可以在同一个 WebGL 2 工作台内直接打开 STEP 装配体、点选点/边/面/实体、精确测量、用自然语言驱动 AI 编写参数化 B-Rep 代码并实时增量预览、按需执行工业级自动 DMU（闭链运动学、零漏报扫掠与撞停、纯 B-Rep 自动配副、DFA 可拆装性、Exudyn 多体动力学），并一键导出 PBR 渲染图与建模演化视频。
 
-当前仅支持本机单用户、macOS、WebGL 2，单文件不超过 160 MB。应用把工程和缓存保存在 `~/Library/Application Support/EasyCAD Studio/projects/`。首次启动时，如果该目录不存在且旧版 `.studio/state.json` 存在，程序会完整复制旧工程并保留原件。备份或恢复时请先关闭本机服务，并保留完整目录，包括所有版本和 STEP 原件。
+> 📖 查看完整 1.0 更新说明：[v1.0.0 发布与更新文档](docs/RELEASE_v1.0.0.md) · [变更日志 (CHANGELOG)](CHANGELOG.md)
 
-## 设计与装配
+---
 
-- 右侧「设计要求」可选填本项目后续需要保留的条件，保存后每次请求都会附带。清空并保存可移除。几何结果仍需复核。
-- 「参考图」接受一张图片，也能直接粘贴。发送时与可关闭的当前视图截图分开传递。参考图只用于本次任务及其中途补充，不会自动附到下一轮。
-- 在生成中选中已出现的对象，输入要求后点「补充」。当前计算会被中断，系统携带原任务、已有模型及新意见继续。点击「停止」则退回任务开始前的版本。旧引用失效时需要重新选择。
-- 点击「STEP 回读」可查看零件的几何摘要。有上一稿时可以在同一视角切换并单独测量，返回候选后再修改或采用。摘要只比较列出的读数，不能据此证明全部几何相同。
+## 核心特性（v1.0.0）
 
-- 只看模型、测量、切换版本和试动已有机构均无需登录。生成需要本机已配置并登录的 Codex。只在主动发送时启动设计任务。请求会使用所选对象、当前装配、建模源码、近期对话及可选的视图截图，任务可读取当前工程的输入 STEP。仅使用允许交给该服务的资料。关闭截图不会关闭其他上下文。
-- 选择一个孔壁后可以直接输入“把这个孔改到直径 16，其他不变”。模型按实际发布的零件更新预览。修改形成候选，采用后才更新当前版本。失败或停止不会替换已采用的模型。
-- 左侧装配关系可以按所选实例筛选。点一条关系会分别高亮连接两侧。转动副或移动副有明确固定基准且连接有效时可在关系详情中试动。角度单位为度，长度单位为 mm。可针对当前选中的关系和试动值提问。退出预览后回到零位。
-- 装配树记录层级。关系保存在 EasyCAD 工程中，当前 STEP 导入与导出不传递运动副或约束。无定义时不会凭外形推测约束。试动按已声明的理想刚体关系计算，未验证连续碰撞、受力或物理极限。
+### 1. 自由编程建模与隔离沙箱
+- **原生工程库自由调用**：AI 在隔离任务工作区直接编写 `model.py`（`build123d`、`OCP`、`numpy`、`scipy`），不把建模步骤固化为受限指令。
+- **macOS 隔离沙箱与版本保护**：所有几何计算经 `SandboxRunner` 隔离执行；修改先保存为独立候选版本，支持同视角前后对比与测量复核，仅在工程师确认采用后更新主版本。
+- **内置同步核验工具桥（`easycad` CLI）**：基于任务目录文件 RPC，提供 `build`、`check`、`inspect`、`measure`、`drive`、`render`、`memory`、`dmu` 按需发现与确定性回读。
 
-## 工程检查
+### 2. 完整思考流与建模经验记忆（Memory）
+- **多步思考流完整保留**：在 Antigravity / Codex / Gemini 多引擎及中途补充转向场景下，按时间顺序完整保留并展示每条推理记录，不再覆盖为单条。
+- **确认制建模经验记忆**：AI 遇到并解决建模难题后通过 `easycad memory propose` 发起提案卡片，**未经用户确认绝不写入**；确认后持久化至工程记忆库，后续建模自动检索辅助排错。
 
-一轮生成结束后，左侧「工程检查」显示当前版本的静态检查记录。打开旧版本或导入 STEP 后可点「检查当前版本」。检查使用装配零位，隐藏、剖切、爆炸、试动不改变检查位置。已采用版本可以照常继续修改。
+### 3. 精密三维工作台与装配展示
+- **高效看模与交互**：支持正交/透视、带边/线框切换、动态 XYZ 剖切（带三维半透明剖切平面与边框）、按所选节点局部爆炸、精确 OCCT 点/线/面/体测量与内联工程改名。
+- **6 类运动副专属图标与零件缩略图**：为 `rigid`、`revolute`、`slider`、`cylindrical`、`ball`、`planar` 提供可区分的矢量图标；模型树每个零件节点名称前自动渲染基于真实网格的等轴测 SVG 缩略图。
 
-- 点击一条重叠记录，工作台会聚焦两个实例，并在网格可用时标红公共实体。输入要怎么改，例如“只动滑块，给挡块留出 3 mm”。发送前可移除问题引用。
-- 新候选按原实例复查，结果与旧稿的重叠体积一起显示。若原实例已移除或改名，需人工重新关联。过盈或接触的工程意义由设计者判断。
-- 可自动实测的要求目前包括指定实例的 XYZ 外形尺寸和两件最小间隙，取决于设计助手是否把要求对应到实际对象。其他条件仍需逐项复核。详情见[工作台需求](docs/WORKBENCH_REQUIREMENTS.md)。
+### 4. 工程材质库、PBR 实时渲染与演化视频导出
+- **14 种工程材质预设**：涵盖碳钢、不锈钢、铝合金、黄铜、紫铜、钛合金、铸铁、ABS、尼龙、POM、亚克力、橡胶、碳纤维、工业陶瓷；支持 AI 建模时通过 `show(..., material=...)` 自动匹配，也支持用户在界面按零件实时切换材质/颜色（无损持久化至 `appearance.json`）。
+- **实时 PBR 与高清出图**：`MeshPhysicalMaterial` + 工作室三点布光 + `RoomEnvironment` 环境反射，支持曝光/反射/阴影实时微调与 PNG 渲染图导出。
+- **建模演化回放与 MP4/WebM 导出**：自动记录导入、阶段构建与候选演化节点，支持多倍速步骤回放及基于 Pillow + `ffmpeg` 的高清演化视频导出。
 
-## 操作
+### 5. 工业级受控自动 DMU（Auto-DMU）
+- **严格受控触发（绝不后台静默自启）**：轮末例行检查仅执行轻量静态干涉；DMU 仅在用户主动点击、点击 AI 嵌入式确认卡、或在对话中明确下达核验指令时执行。
+- **CasADi 精确闭链运动学与雅可比诊断**：支持开链/多环闭链（残差 $< 10^{-6}\text{ mm}$、$< 10^{-7}\text{ rad}$）、`gear / rack_pinion / screw` 机械耦合副，以及解析雅可比 SVD 自由度（DOF）/过约束/奇异死点诊断。
+- **纯 B-Rep 自动配副推断**：无需脚本或零件名猜测，仅通过 OCCT 精确曲面接触图识别外部 STEP 的候选固定座与运动副（`status: "inferred"` 待确认）。
+- **Coal 零漏报扫掠与二分精确撞停**：原始凹三角网格 `BVHModelOBBRSS` $+2(\delta_a+\delta_b)$ 保守粗筛 + Lipschitz 自适应步长推进 + OCCT 布尔终审 + 二分法精确物理撞停（实测精度 $\le \pm 0.01^\circ$），支持三维全行程扫掠包络与撞停磁吸时间轴（`MotionScrubber`）。
+- **DFA 可拆装性与 Exudyn 多体动力学**：核验零件无碰撞抽离通道并三维标注拆装箭头/锁死警告；由 OCCT `GProp_GProps` 精确惯量驱动 `Exudyn` 求解全行程驱动扭矩曲线与轴承支反力（与解析理论值误差 $< 0.1\%$）。
 
-| 操作 | 入口 |
-|---|---|
-| 旋转、平移、缩放 | 左键拖动、右键拖动、滚轮 |
-| 定向与聚焦 | 右下角立方体切换六向视图、F 适应窗口、Home 三轴测、End 等轴测 |
-| 选择对象 | 顶部过滤器，0 智能、1 顶点、2 边、3 面、4 实体。按住 Shift 或开启连续多选。装配树选择零件实例 |
-| 观察内部 | 剖切面可切换 X/Y/Z、拖动、输入偏置或反向。关闭面板后可在画布上结束剖切 |
-| 爆炸视图 | 在模型树中选中有至少两个可见直接子件的节点。只展开所选节点的下一层，每个子件及其后代一起移动。切换节点会收回原先的爆炸。调整展开百分比，0% 回到装配位置。也可关闭面板后点击「收回爆炸」 |
-| 测量 | 点击测量或按 M。可选通用测量、最小距离、边长、轮廓面积、面面积、实体体积。Esc 或完成测量返回普通选择 |
-| 量点到面 | 在「最小距离」中选「点到面」，先拾取顶点，再拾取目标面。蓝线标出原装配中两个最近点 |
+---
 
-普通多选只高亮对象。测量按原装配几何计算，不受透视、爆炸或剖切影响。展开时隐藏原位置的距离标注线并保留读数。几何边与面均按实际边界计算。爆炸方向是显示用的自动估算，不代表实际拆装顺序。
+## 环境要求与快速开始
 
-## 开发
+### 环境要求
+- **操作系统**：macOS（Apple Silicon / Intel，支持本机 `SandboxRunner` 隔离）
+- **Python**：`3.12` + [uv](https://docs.astral.sh/uv/)
+- **Node.js**：`24+` + [pnpm](https://pnpm.io/)
+- **媒体编码**：`ffmpeg` / `ffprobe`（用于演化视频导出，可通过 `brew install ffmpeg` 安装）
+- **浏览器**：支持 WebGL 2 的现代浏览器
 
-本地使用 Python 3.12、uv、Node 24 与 pnpm。首次安装和启动可依次运行以下命令。
+### 安装与启动
 
-    uv sync --frozen
-    pnpm install --frozen-lockfile
-    pnpm dev
+```bash
+git clone https://github.com/Jhonwivk/easy-cad-studio.git
+cd easy-cad-studio
 
-入口为 `studio.app` 与 `web/main.tsx`。工作台从 dist 加载前端。开发说明见[项目结构](docs/PROJECT_STRUCTURE.md)、[需求](docs/WORKBENCH_REQUIREMENTS.md)、[交互布局](docs/PROJECT_DESIGN.md)和[视图架构](docs/VIEWER_ARCHITECTURE.md)。`studio.projects.viewer` 提供 STEP 读取与独立几何测试。
+# 安装后端与工业计算内核依赖（build123d / OCCT / CasADi / Coal / Exudyn）
+uv sync --frozen
 
-上一版 EasyCAD 的图标、分段按钮、视图立方体和爆炸动画逻辑经适配复用，见 [Apache 2.0 许可](LICENSE-EasyCAD)。
+# 安装前端依赖
+pnpm install --frozen-lockfile
+
+# 构建前端并启动本机服务（默认 http://127.0.0.1:8767/）
+pnpm dev
+```
+
+也可在已配置的 macOS 上直接双击根目录的 `启动 EasyCAD.command`。
+
+> 仅浏览 STEP、测量、静态检查、自动配副、DMU 仿真、渲染出图和视频导出均完全本机离线运行，无需登录云端 AI；使用右侧设计副驾发起 AI 建模需本机已配置 `agy`、`codex` 或 `gemini` CLI 之一。
+
+---
+
+## 工程架构
+
+```text
+easy-cad-studio/
+├── studio/                     # Python 3.12 + FastAPI 后端与确定性 CAD/DMU 内核
+│   ├── api/                    # HTTP/SSE 路由（design, dmu, geometry, projects, contracts）
+│   ├── assembly/               # 装配关系、CasADi 求解器、B-Rep 接触图、DFA 拆装、Exudyn 动力学
+│   ├── checks/                 # 静态干涉检查、轮末复核、Coal+OCCT 零漏报扫掠 DMU
+│   ├── design/                 # 多引擎设计代理、会话流转、记忆库、easycad RPC 工具桥
+│   ├── geometry/               # build123d 沙箱执行、STEP 读写、网格与测量、材质预设、离线渲染
+│   ├── projects/               # 本机单用户工程存储、版本管理、演化视频导出
+│   └── worker.py               # macOS sandbox_init 隔离计算子进程入口
+├── web/                        # React 19 + TypeScript + Three.js 前端工作台
+│   ├── assembly/               # 模型树、缩略图、6 类运动副图标、装配面板、DMU 时间轴
+│   ├── checks/                 # 静态检查与动态 DMU 报告面板
+│   ├── design/                 # 设计副驾、思考流、记忆管理、演化回放、Markdown 确认卡
+│   ├── measurement/            # 独立几何测量命令面板
+│   ├── viewport/               # Three.js PBR 渲染器、剖切平面、外观编辑器、DMU 3D 图层
+│   └── workbench/              # 顶栏、工作台编排、选择与视口 Hooks
+├── tests/                      # 后端 pytest 精度/接口测试 + 前端 Node 原生单测
+├── examples/                   # 示例模型与装配脚本
+└── docs/                       # 架构规范、需求文档、Auto-DMU 方案与 1.0 发布文档
+```
+
+---
+
+## 研发验证命令
+
+```bash
+# 后端代码风格检查
+uv run ruff check studio tests
+
+# 后端全量测试（63 项，含 CasADi / Coal / OCCT / Exudyn 精度基准）
+uv run pytest -q tests
+
+# 前端单元与组件测试（30 项）
+node --test tests/frontend/*.test.mjs
+
+# 前端 TypeScript 类型检查与生产构建
+pnpm build
+```
+
+---
+
+## 文档导航
+
+- [v1.0.0 发布与更新文档](docs/RELEASE_v1.0.0.md)
+- [变更日志 (CHANGELOG.md)](CHANGELOG.md)
+- [工程开发准则 (AGENTS.md)](AGENTS.md)
+- [工业级自动 DMU 实施方案](docs/DMU_PLAN.md)
+- [工程基础与运行边界](docs/ENGINEERING_FOUNDATION.md)
+- [三维工作台需求说明](docs/WORKBENCH_REQUIREMENTS.md)
+- [项目代码组织规范](docs/PROJECT_STRUCTURE.md)
+- [交互布局设计](docs/PROJECT_DESIGN.md)
+- [三维视图架构](docs/VIEWER_ARCHITECTURE.md)
+
+---
+
+## 参与贡献与许可
+
+欢迎提交 Issue 与 Pull Request，请先阅读 [贡献指南 (CONTRIBUTING.md)](CONTRIBUTING.md) 与 [安全说明 (SECURITY.md)](SECURITY.md)。
+
+本项目基于 [Apache License 2.0](LICENSE) 开源发布。部分图标、分段控件、视图立方体与爆炸动画逻辑经适配复用自早期 EasyCAD，详见 [LICENSE-EasyCAD](LICENSE-EasyCAD)。
