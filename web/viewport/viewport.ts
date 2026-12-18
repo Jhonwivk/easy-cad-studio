@@ -21,10 +21,17 @@ import {
 } from '../shared/types'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { asset, json, type Hit, type Part, type MeshData, type Report } from '../shared/types'
+import { applyPresetToThreeMaterial, resolveMaterialPreset } from './materials'
+
+export type RenderSettings = {
+  exposure: number
+  envIntensity: number
+  shadows: boolean
+}
 
 type Body = {
   part: Part
-  solid: T.Mesh<T.BufferGeometry, T.MeshStandardMaterial>
+  solid: T.Mesh<T.BufferGeometry, T.MeshPhysicalMaterial>
   outline: T.LineSegments<T.EdgesGeometry, T.LineBasicMaterial>
   data: MeshData
   wire: T.LineSegments<T.BufferGeometry, T.LineBasicMaterial>
@@ -139,8 +146,16 @@ export class Viewport {
     new T.PlaneGeometry(1, 1),
     new T.ShadowMaterial({ transparent: true, opacity: 0.14, depthWrite: false }),
   )
-  sun = new T.DirectionalLight(0xfffafa, 1.65)
+  sun = new T.DirectionalLight(0xfff8f0, 1.75)
+  fillLight = new T.DirectionalLight(0xdbeafe, 0.65)
+  rimLight = new T.DirectionalLight(0xf1f5f9, 0.55)
+  hemiLight = new T.HemisphereLight(0xf5faff, 0xdbe3f0, 0.45)
   env: T.WebGLRenderTarget
+  renderSettings: RenderSettings = {
+    exposure: 1.04,
+    envIntensity: 0.9,
+    shadows: true,
+  }
   marks: Mark[] = []
   offsets = new Map<string, T.Vector3>()
   amount = 0
@@ -183,8 +198,8 @@ export class Viewport {
     r.localClippingEnabled = true
     r.setPixelRatio(Math.min(2, devicePixelRatio))
     r.toneMapping = T.ACESFilmicToneMapping
-    r.toneMappingExposure = 1.02
-    r.shadowMap.enabled = true
+    r.toneMappingExposure = this.renderSettings.exposure
+    r.shadowMap.enabled = this.renderSettings.shadows
     r.shadowMap.type = T.PCFSoftShadowMap
     c.ariaLabel = '三维模型，拖动旋转，滚轮缩放，按过滤器点选对象'
     host.appendChild(c)
@@ -196,7 +211,7 @@ export class Viewport {
       room = new RoomEnvironment()
     this.env = gen.fromScene(room, 0.04)
     this.scene.environment = this.env.texture
-    this.scene.environmentIntensity = 0.82
+    this.scene.environmentIntensity = 0.88 * this.renderSettings.envIntensity
     room.dispose()
     gen.dispose()
     this.nav = new Navigation(c, this.draw, cameraChanged)
@@ -204,15 +219,19 @@ export class Viewport {
     this.tooltip.hidden = true
     this.overlay.className = 'dim'
     host.append(this.overlay, this.tooltip)
-    this.sun.castShadow = true
+    this.sun.castShadow = this.renderSettings.shadows
     this.sun.shadow.mapSize.set(2048, 2048)
-    this.plane.receiveShadow = true
+    this.plane.receiveShadow = this.renderSettings.shadows
     this.scene.add(
       this.grid,
       this.sun,
       this.sun.target,
+      this.fillLight,
+      this.fillLight.target,
+      this.rimLight,
+      this.rimLight.target,
       this.plane,
-      new T.HemisphereLight(0xf5faff, 0xe1e5f5, 0.45),
+      this.hemiLight,
     )
     this.floor(new T.Box3(new T.Vector3(-200, -200, -50), new T.Vector3(200, 200, 80)))
     const opts = { signal: this.controller.signal }
@@ -337,6 +356,16 @@ export class Viewport {
       .multiplyScalar(size * 2)
       .add(center)
     this.sun.target.position.copy(center)
+    this.fillLight.position
+      .set(0.85, -0.55, 0.45)
+      .multiplyScalar(size * 2.2)
+      .add(center)
+    this.fillLight.target.position.copy(center)
+    this.rimLight.position
+      .set(-0.65, 0.9, 0.72)
+      .multiplyScalar(size * 2.1)
+      .add(center)
+    this.rimLight.target.position.copy(center)
     this.sun.shadow.normalBias = size * 0.001
     this.sun.shadow.bias = -0.0005
     Object.assign(this.sun.shadow.camera, {
@@ -430,6 +459,108 @@ export class Viewport {
       }
     }
   }
+  getRenderSettings(): RenderSettings {
+    return { ...this.renderSettings }
+  }
+  setRenderSettings(patch: Partial<RenderSettings>) {
+    this.renderSettings = {
+      exposure:
+        typeof patch.exposure === 'number' && Number.isFinite(patch.exposure)
+          ? Math.max(0.4, Math.min(2.2, patch.exposure))
+          : this.renderSettings.exposure,
+      envIntensity:
+        typeof patch.envIntensity === 'number' && Number.isFinite(patch.envIntensity)
+          ? Math.max(0, Math.min(2.5, patch.envIntensity))
+          : this.renderSettings.envIntensity,
+      shadows: typeof patch.shadows === 'boolean' ? patch.shadows : this.renderSettings.shadows,
+    }
+    this.renderer.toneMappingExposure = this.renderSettings.exposure
+    this.renderer.shadowMap.enabled = this.renderSettings.shadows
+    this.sun.castShadow = this.renderSettings.shadows
+    this.plane.receiveShadow = this.renderSettings.shadows
+    this.materials()
+  }
+  syncPartAppearances(parts: Part[]) {
+    const byKey = new Map(parts.map((p) => [p.key, p]))
+    for (const [k, b] of this.bodies) {
+      const next = byKey.get(k)
+      if (!next) continue
+      b.part = { ...b.part, color: next.color, material: next.material }
+    }
+    this.materials()
+  }
+  async exportRenderImage(options?: {
+    width?: number
+    height?: number
+    dark?: boolean
+  }): Promise<{ blob: Blob; dataUrl: string; filename: string }> {
+    const targetW = Math.max(1, Math.round(options?.width ?? this.width))
+    const targetH = Math.max(1, Math.round(options?.height ?? this.height))
+    const dark = options?.dark ?? this.state.dark
+    const savedMarkVis = this.marks.map((m) => m.visible)
+    const savedHoverVis = this.hoverMarks.map((m) => m.visible)
+    const savedGuidesVis = this.guides.visible
+
+    try {
+      for (const m of this.marks) m.visible = false
+      for (const m of this.hoverMarks) m.visible = false
+      this.guides.visible = false
+
+      this.renderer.setSize(targetW, targetH, false)
+      this.nav.resize(targetW, targetH)
+      this.renderer.render(this.scene, this.camera)
+
+      const canvas = document.createElement('canvas')
+      canvas.width = targetW
+      canvas.height = targetH
+      const ctx = canvas.getContext('2d')!
+      const grad = ctx.createLinearGradient(0, 0, 0, targetH)
+      if (dark) {
+        grad.addColorStop(0, '#0f172a')
+        grad.addColorStop(1, '#1e293b')
+      } else {
+        grad.addColorStop(0, '#f8fafc')
+        grad.addColorStop(1, '#e2e8f0')
+      }
+      ctx.fillStyle = grad
+      ctx.fillRect(0, 0, targetW, targetH)
+      ctx.drawImage(this.renderer.domElement, 0, 0, targetW, targetH)
+
+      const dataUrl = canvas.toDataURL('image/png')
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob((out) => {
+          if (out) {
+            resolve(out)
+            return
+          }
+          try {
+            const [, b64 = ''] = dataUrl.split(',')
+            const raw = atob(b64)
+            const bytes = new Uint8Array(raw.length)
+            for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+            resolve(new Blob([bytes], { type: 'image/png' }))
+          } catch (err) {
+            reject(err)
+          }
+        }, 'image/png')
+      })
+      const prefix = this.id ? this.id.slice(0, 8) : 'model'
+      return {
+        blob,
+        dataUrl,
+        filename: `EasyCAD-render-${prefix}.png`,
+      }
+    } finally {
+      this.marks.forEach((m, i) => {
+        m.visible = savedMarkVis[i] ?? true
+      })
+      this.hoverMarks.forEach((m, i) => {
+        m.visible = savedHoverVis[i] ?? true
+      })
+      this.guides.visible = savedGuidesVis
+      this.resize()
+    }
+  }
   snapshot(dark: boolean) {
     const source = this.renderer.domElement
     const image = document.createElement('canvas')
@@ -469,15 +600,13 @@ export class Viewport {
           g = external(data)
         const solid = new T.Mesh(
           g,
-          new T.MeshStandardMaterial({
+          new T.MeshPhysicalMaterial({
             color: part.color,
-            metalness: 0.58,
-            roughness: 0.42,
             side: T.DoubleSide,
           }),
         )
         solid.name = part.key
-        solid.castShadow = solid.receiveShadow = true
+        solid.castShadow = solid.receiveShadow = this.renderSettings.shadows
         const outline = new T.LineSegments(
           new T.EdgesGeometry(g, 23),
           new T.LineBasicMaterial({ color: 0x202c37, transparent: true, opacity: 0.38 }),
@@ -609,7 +738,7 @@ export class Viewport {
     this.grid.material.uniforms.uMajor.value.set(dark ? 0x94a3b8 : 0x334155)
     this.grid.material.uniforms.uOpacity.value = dark ? 0.24 : 0.2
     this.plane.material.opacity = dark ? 0.24 : 0.11
-    this.scene.environmentIntensity = dark ? 1.08 : 0.88
+    this.scene.environmentIntensity = (dark ? 1.08 : 0.88) * this.renderSettings.envIntensity
     const visible: T.Mesh[] = []
     for (const [k, b] of this.bodies) {
       const relation = this.state.inspection?.link
@@ -630,15 +759,21 @@ export class Viewport {
       )
       b.outline.material.opacity = active ? 0.9 : ghost || isRef ? 0.3 : dark ? 0.42 : 0.38
       const m = b.solid.material
-      m.color.set(isRef ? '#3b82f6' : b.part.color)
-      if (active) m.color.lerp(new T.Color(second ? 0x3b82f6 : 0xf59e0b), 0.78)
+      const preset = resolveMaterialPreset(b.part.material)
+      applyPresetToThreeMaterial(m, preset, {
+        color: b.part.color,
+        envIntensity: this.renderSettings.envIntensity,
+        style,
+        isRef,
+        ghost,
+        active,
+        highlightColor: second ? 0x3b82f6 : 0xf59e0b,
+      })
       b.wire.material.color.set(
         active ? (second ? 0x3b82f6 : 0xf59e0b) : isRef ? 0x60a5fa : dark ? 0x93c5fd : 0x1e3a5f,
       )
-      m.transparent = ghost || style === 'wire' || isRef
-      m.opacity = style === 'wire' ? 0 : isRef ? (active ? 0.42 : 0.2) : m.transparent ? (active ? 0.5 : 0.22) : 1
-      m.depthWrite = !m.transparent
-      b.solid.castShadow = !m.transparent && !isRef
+      b.solid.castShadow = this.renderSettings.shadows && !m.transparent && !isRef
+      b.solid.receiveShadow = this.renderSettings.shadows
       for (const mat of [m, b.outline.material, b.wire.material, b.nodes.material]) {
         mat.clippingPlanes = cut ? [this.section.plane] : null
       }

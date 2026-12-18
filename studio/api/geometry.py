@@ -1,18 +1,20 @@
 """Measurement, assembly pose and read-only artifact routes."""
 
+import json
 import re
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from studio.assembly.relations import drive
 from studio.checks import review
 from studio.design.selection import pick_index
+from studio.geometry.materials import DEFAULT_MATERIAL_ID, MATERIAL_PRESET_LIST, MATERIAL_PRESETS
 from studio.geometry.measure import angle_between, axis_distance, enclosed_area, minimum_distance
 from studio.projects import workspace as ws
 from studio.projects.artifacts import mesh_path
 
-from .contracts import Action, Drive, MeasureRequest
+from .contracts import Action, AppearanceUpdate, Drive, MeasureRequest
 
 router = APIRouter()
 
@@ -116,14 +118,90 @@ def motion(req: Drive):
         raise HTTPException(422, str(exc)) from exc
 
 
+@router.get("/api/materials")
+def list_materials():
+    return {"presets": MATERIAL_PRESET_LIST}
+
+
+@router.post("/api/geometry/appearance")
+def update_appearance(req: AppearanceUpdate):
+    if req.material is not None and req.material not in MATERIAL_PRESETS:
+        raise HTTPException(422, f"未知材质预设: {req.material}")
+    if req.color is not None and not re.fullmatch(r"#[0-9a-fA-F]{6}", req.color):
+        raise HTTPException(422, "颜色格式应为 #rrggbb")
+
+    with ws.lock:
+        project = ws.current()
+        if req.project != ws.data.get("active"):
+            raise HTTPException(409, "当前工程已切换，请刷新再试")
+        if not req.version or req.version not in ws.valid_project_versions(project):
+            raise HTTPException(409, "当前版本已变更，请刷新再试")
+
+        preview = ws.job.get("preview") if ws.job else None
+        is_live_preview = bool(preview and preview.get("id") == req.version and isinstance(preview.get("report"), dict))
+        if is_live_preview:
+            report = preview["report"]
+        else:
+            try:
+                report = ws.read_report(req.version)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(404, "未找到该版本的几何报告") from exc
+        if not isinstance(report, dict):
+            raise HTTPException(404, "未找到该版本的几何报告")
+
+        parts = report.get("parts") or []
+        part = next((p for p in parts if isinstance(p, dict) and p.get("key") == req.key), None)
+        if part is None:
+            raise HTTPException(422, "未找到指定零件")
+
+        rev_dir = ws.ROOT / req.version
+        rev_dir.mkdir(parents=True, exist_ok=True)
+        appearance_path = rev_dir / "appearance.json"
+        overrides: dict = {}
+        if appearance_path.is_file():
+            try:
+                loaded = json.loads(appearance_path.read_bytes())
+                if isinstance(loaded, dict):
+                    overrides = loaded
+            except (OSError, ValueError):
+                overrides = {}
+
+        existing_ov = overrides.get(req.key) if isinstance(overrides.get(req.key), dict) else {}
+        next_material = (
+            req.material
+            if req.material is not None
+            else (existing_ov.get("material") or part.get("material") or DEFAULT_MATERIAL_ID)
+        )
+        if next_material not in MATERIAL_PRESETS:
+            next_material = DEFAULT_MATERIAL_ID
+        next_color = (
+            req.color
+            if req.color is not None
+            else (existing_ov.get("color") or part.get("color") or MATERIAL_PRESETS[next_material]["color"])
+        )
+
+        overrides[req.key] = {"material": next_material, "color": next_color}
+        ws.write_json(appearance_path, overrides)
+
+        updated_part = dict(part)
+        updated_part["material"] = next_material
+        updated_part["color"] = next_color
+
+        if is_live_preview:
+            preview["report"]["parts"] = [
+                updated_part if isinstance(p, dict) and p.get("key") == req.key else p for p in parts
+            ]
+
+    ws.notify("state")
+    return {"ok": True, "part": updated_part}
+
+
 @router.get("/geometry/{ident}/{name}")
 def geometry(ident: str, name: str):
     if not re.fullmatch(r"[0-9a-f]{32}", ident):
-        # Existing projects can have older revision IDs. Only serve saved entries.
+        # Existing projects can have older revision IDs, candidates, or evolution steps.
         with ws.lock:
-            known = any(
-                rev["id"] == ident for project in ws.data["projects"].values() for rev in project["versions"]
-            )
+            known = any(ident in ws.valid_project_versions(project) for project in ws.data["projects"].values())
         if not known or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", ident):
             raise HTTPException(404)
     if re.fullmatch(r"check-[0-9a-f]{32}-x-\d+\.json", name):
@@ -134,6 +212,13 @@ def geometry(ident: str, name: str):
         raise HTTPException(404)
     if not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1:
         raise HTTPException(404)
+    if name == "report.json":
+        try:
+            report = json.loads(path.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise HTTPException(404) from exc
+        report = ws.apply_appearance(ident, report)
+        return JSONResponse(report, headers={"Cache-Control": "no-store"})
     return FileResponse(
         path,
         filename="EasyCAD-" + ident[:8] + ".step" if name == "model.step" else None,

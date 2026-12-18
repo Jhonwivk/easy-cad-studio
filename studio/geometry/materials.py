@@ -1,0 +1,191 @@
+"""Canonical engineering material presets and PBR appearance metadata."""
+
+from __future__ import annotations
+
+DEFAULT_MATERIAL_ID = "aluminum"
+
+_PRESETS: tuple[dict, ...] = (
+    {
+        "id": "steel",
+        "name": "碳钢",
+        "category": "metal",
+        "color": "#8c96a3",
+        "metalness": 0.88,
+        "roughness": 0.34,
+        "clearcoat": 0.0,
+        "opacity": 1.0,
+        "ior": 1.5,
+        "density": 7.85,
+    },
+    {
+        "id": "stainless_steel",
+        "name": "不锈钢",
+        "category": "metal",
+        "color": "#b8c2cc",
+        "metalness": 0.94,
+        "roughness": 0.22,
+        "clearcoat": 0.0,
+        "opacity": 1.0,
+        "ior": 1.5,
+        "density": 7.93,
+    },
+    {
+        "id": "aluminum",
+        "name": "铝合金",
+        "category": "metal",
+        "color": "#cbd5e1",
+        "metalness": 0.90,
+        "roughness": 0.28,
+        "clearcoat": 0.0,
+        "opacity": 1.0,
+        "ior": 1.5,
+        "density": 2.70,
+    },
+    {
+        "id": "brass",
+        "name": "黄铜",
+        "category": "metal",
+        "color": "#d4a84f",
+        "metalness": 0.92,
+        "roughness": 0.24,
+        "clearcoat": 0.0,
+        "opacity": 1.0,
+        "ior": 1.5,
+        "density": 8.50,
+    },
+    {
+        "id": "copper",
+        "name": "紫铜",
+        "category": "metal",
+        "color": "#c87551",
+        "metalness": 0.92,
+        "roughness": 0.25,
+        "clearcoat": 0.0,
+        "opacity": 1.0,
+        "ior": 1.5,
+        "density": 8.96,
+    },
+    {
+        "id": "titanium",
+        "name": "钛合金",
+        "category": "metal",
+        "color": "#9ca3af",
+        "metalness": 0.86,
+        "roughness": 0.36,
+        "clearcoat": 0.0,
+        "opacity": 1.0,
+        "ior": 1.5,
+        "density": 4.51,
+    },
+    {
+        "id": "cast_iron",
+        "name": "铸铁",
+        "category": "metal",
+        "color": "#525866",
+        "metalness": 0.72,
+        "roughness": 0.56,
+        "clearcoat": 0.0,
+        "opacity": 1.0,
+        "ior": 1.5,
+        "density": 7.20,
+    },
+    {
+        "id": "abs",
+        "name": "ABS 工程塑料",
+        "category": "polymer",
+        "color": "#e2e8f0",
+        "metalness": 0.0,
+        "roughness": 0.52,
+        "clearcoat": 0.15,
+        "opacity": 1.0,
+        "ior": 1.54,
+        "density": 1.05,
+    },
+    {
+        "id": "nylon",
+        "name": "尼龙 PA6",
+        "category": "polymer",
+        "color": "#d6d3c9",
+        "metalness": 0.0,
+        "roughness": 0.58,
+        "clearcoat": 0.05,
+        "opacity": 1.0,
+        "ior": 1.53,
+        "density": 1.14,
+    },
+    {
+        "id": "pom",
+        "name": "赛钢 POM",
+        "category": "polymer",
+        "color": "#f1f5f9",
+        "metalness": 0.0,
+        "roughness": 0.44,
+        "clearcoat": 0.2,
+        "opacity": 1.0,
+        "ior": 1.48,
+        "density": 1.41,
+    },
+    {
+        "id": "acrylic",
+        "name": "亚克力 PMMA",
+        "category": "glass",
+        "color": "#bae6fd",
+        "metalness": 0.0,
+        "roughness": 0.08,
+        "clearcoat": 0.85,
+        "opacity": 0.45,
+        "ior": 1.49,
+        "density": 1.18,
+    },
+    {
+        "id": "rubber",
+        "name": "橡胶",
+        "category": "elastomer",
+        "color": "#2b303a",
+        "metalness": 0.0,
+        "roughness": 0.86,
+        "clearcoat": 0.0,
+        "opacity": 1.0,
+        "ior": 1.52,
+        "density": 1.20,
+    },
+    {
+        "id": "carbon_fiber",
+        "name": "碳纤维复合材料",
+        "category": "composite",
+        "color": "#333942",
+        "metalness": 0.18,
+        "roughness": 0.40,
+        "clearcoat": 0.35,
+        "opacity": 1.0,
+        "ior": 1.55,
+        "density": 1.55,
+    },
+    {
+        "id": "ceramic",
+        "name": "工业陶瓷",
+        "category": "ceramic",
+        "color": "#f8fafc",
+        "metalness": 0.0,
+        "roughness": 0.18,
+        "clearcoat": 0.75,
+        "opacity": 1.0,
+        "ior": 1.65,
+        "density": 3.90,
+    },
+)
+
+MATERIAL_PRESET_LIST: list[dict] = [dict(p) for p in _PRESETS]
+MATERIAL_PRESETS: dict[str, dict] = {p["id"]: dict(p) for p in _PRESETS}
+
+
+def resolve_material(material_id: str | None) -> dict:
+    """Resolve an explicit material preset ID, or return the default preset when None.
+
+    Raises ValueError on any unknown explicit material ID and never guesses from part labels.
+    """
+    if material_id is None:
+        return dict(MATERIAL_PRESETS[DEFAULT_MATERIAL_ID])
+    if not isinstance(material_id, str) or material_id not in MATERIAL_PRESETS:
+        raise ValueError(f"Unknown material preset: {material_id!r}")
+    return dict(MATERIAL_PRESETS[material_id])

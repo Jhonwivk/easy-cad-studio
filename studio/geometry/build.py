@@ -8,6 +8,7 @@ from pathlib import Path
 from build123d import Compound, Shape, export_step, import_step
 
 from .exchange import export_design, read_named_step
+from .materials import DEFAULT_MATERIAL_ID, resolve_material
 from .mesh import mesh, part_fingerprint, save
 
 shapes = {}
@@ -69,7 +70,7 @@ def assembly_shape(node):
     return Compound(label=node["label"], children=[assembly_shape(child) for child in node["children"]])
 
 
-def show(key, shape, label=None, color="#91a3b2", *, group=None, role="solid"):
+def show(key, shape, label=None, color="#91a3b2", *, group=None, role="solid", material=None):
     if not isinstance(key, str) or not re.fullmatch("[A-Za-z][A-Za-z0-9_-]{0,79}", key) or key in shapes:
         raise ValueError(f"零件标识需唯一，采用英文、数字、横线或下划线 {key}")
     if role not in ("solid", "reference"):
@@ -80,7 +81,11 @@ def show(key, shape, label=None, color="#91a3b2", *, group=None, role="solid"):
     else:
         if not isinstance(shape, Shape) or not shape.faces():
             raise ValueError(f"{key} 参考几何缺少可显示的面")
-    if not re.fullmatch("#[a-fA-F0-9]{6}", color):
+    preset = resolve_material(material)
+    material_id = preset["id"]
+    if material is not None and color == "#91a3b2":
+        color = preset["color"]
+    if not isinstance(color, str) or not re.fullmatch("#[a-fA-F0-9]{6}", color):
         raise ValueError("颜色应为 #rrggbb")
     if group:
         paths[key] = [group] if isinstance(group, str) else list(group)
@@ -94,6 +99,7 @@ def show(key, shape, label=None, color="#91a3b2", *, group=None, role="solid"):
             key=key,
             label=str(label or key),
             color=color,
+            material=material_id,
             role=role,
             lo=list(box.min),
             hi=list(box.max),
@@ -140,6 +146,7 @@ def open_viewer_step():
                 key=key,
                 label=node.label or f"零件 {len(parts) + 1}",
                 color=color,
+                material=DEFAULT_MATERIAL_ID,
                 role="solid" if bodies else "reference",
                 lo=list(box.min),
                 hi=list(box.max),

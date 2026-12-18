@@ -1,8 +1,13 @@
 // Attach one renderer to the host. Hot-swap revisions within a project without losing user view state.
-import { useRef, useEffect } from 'react'
+import { useRef, useEffect, useState, useCallback } from 'react'
 import { Viewport } from '../viewport/viewport'
-import type { Hit } from '../shared/types'
+import type { Hit, Part } from '../shared/types'
 import type { SessionControl, Model } from '../design/session'
+
+function appearanceSignature(parts: Part[] | undefined): string {
+  if (!parts?.length) return ''
+  return parts.map((p) => `${p.key}:${p.color}:${p.material ?? ''}`).join('|')
+}
 
 export function useViewport({
   model,
@@ -32,6 +37,8 @@ export function useViewport({
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<Viewport | null>(null)
   const loadedProject = useRef('')
+  const [meshVersion, setMeshVersion] = useState(0)
+  const getMesh = useCallback((key: string) => view.current?.bodies.get(key)?.data, [])
   const handler = useRef(select)
   handler.current = select
 
@@ -54,13 +61,22 @@ export function useViewport({
     }
   }, [])
 
+  const targetAppearance = appearanceSignature(target?.parts)
+
   useEffect(() => {
     const scene = view.current
     if (!scene || !target || !state) return
     let cancelled = false
     const sameProject = loadedProject.current === state.active
     const append = sameProject && target.id === model.id && !!target.id
-    if (append && target.parts.length === model.parts.length) {
+    const keysMatch =
+      append &&
+      target.parts.length === model.parts.length &&
+      target.parts.every((p, i) => model.parts[i]?.key === p.key)
+    if (keysMatch) {
+      if (targetAppearance !== appearanceSignature(model.parts)) {
+        scene.syncPartAppearances(target.parts)
+      }
       setModel(target)
       setLoading(false)
       return
@@ -81,6 +97,7 @@ export function useViewport({
       setLoading(false)
       if (!ok) return
       loadedProject.current = state.active
+      setMeshVersion((v) => v + 1)
       setModel(target)
       if (!sameProject || !model.id) reset(target, sameProject)
       else preserveUpdate(target)
@@ -88,7 +105,7 @@ export function useViewport({
     return () => {
       cancelled = true
     }
-  }, [state?.active, target?.id, target?.name, target?.parts.length, target?.complete])
+  }, [state?.active, target?.id, target?.name, target?.parts.length, target?.complete, targetAppearance])
 
-  return { host, view, loadedProject }
+  return { host, view, loadedProject, meshVersion, getMesh }
 }
