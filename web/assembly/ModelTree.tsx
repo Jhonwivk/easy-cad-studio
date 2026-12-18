@@ -1,12 +1,18 @@
-import type { ReactNode } from 'react'
+import { useMemo, type ReactNode } from 'react'
 import { Boxes, ChevronDown, ChevronRight, Eye, EyeOff, Lock, Unlock } from 'lucide-react'
 import { Tool } from '../shared/Tool'
 import type { TreeItem } from './tree'
-import type { Hit, Part } from '../shared/types'
+import type { Hit, MeshData, Part } from '../shared/types'
+import type { Assembly } from './assembly'
+import { JointIcon } from './JointIcon'
+import { renderPartThumbnailDataUrl } from './thumbnail'
 
 export function ModelTree({
   roots,
   parts,
+  assembly,
+  getMesh,
+  meshVersion,
   expanded,
   setExpanded,
   hidden,
@@ -20,6 +26,9 @@ export function ModelTree({
 }: {
   roots: TreeItem[]
   parts: Part[]
+  assembly?: Assembly | null
+  getMesh?: (key: string) => MeshData | undefined
+  meshVersion?: number
   expanded: Set<string>
   setExpanded: (next: Set<string>) => void
   hidden: string[]
@@ -33,6 +42,27 @@ export function ModelTree({
 }) {
   const partByKey = new Map(parts.map((p) => [p.key, p]))
   const lockedSet = new Set(locked)
+  const jointsByPart = useMemo(() => {
+    const map = new Map<string, Assembly['joints']>()
+    for (const joint of assembly?.joints || []) {
+      for (const endpoint of [joint.a, joint.b]) {
+        if (!endpoint) continue
+        const list = map.get(endpoint)
+        if (list) list.push(joint)
+        else map.set(endpoint, [joint])
+      }
+    }
+    return map
+  }, [assembly])
+
+  const thumbs = useMemo(() => {
+    void meshVersion
+    const map = new Map<string, string>()
+    for (const part of parts) {
+      map.set(part.key, renderPartThumbnailDataUrl(part, getMesh?.(part.key)))
+    }
+    return map
+  }, [parts, getMesh, meshVersion])
 
   function row(node: TreeItem, depth = 0): ReactNode {
     const branch = node.children.length > 0
@@ -41,6 +71,14 @@ export function ModelTree({
     const isLocked = !branch && lockedSet.has(node.key)
     const meta = !branch ? partByKey.get(node.key) : undefined
     const isRef = meta?.role === 'reference'
+    const partJoints = !branch ? jointsByPart.get(node.key) || [] : []
+    const thumbUrl = !branch
+      ? (thumbs.get(node.key) ??
+        renderPartThumbnailDataUrl(
+          { key: node.key, label: node.label, color: node.color || '#91a3b2' },
+          getMesh?.(node.key),
+        ))
+      : ''
     return (
       <div
         key={node.key}
@@ -86,12 +124,23 @@ export function ModelTree({
             {branch ? (
               <Boxes />
             ) : (
-              <span
-                className={'part-swatch' + (isRef ? ' reference' : '')}
-                style={{ backgroundColor: node.color || '#64748b' }}
+              <img
+                className={'part-thumb' + (isRef ? ' reference' : '')}
+                data-part-thumb={node.key}
+                width={20}
+                height={20}
+                src={thumbUrl}
+                alt=""
               />
             )}
             <span>{node.label}</span>
+            {!branch && partJoints.length > 0 && (
+              <span className="part-joints" title={partJoints.map((j) => j.label || j.kind).join(' · ')}>
+                {partJoints.map((j, idx) => (
+                  <JointIcon key={`${j.kind}-${idx}`} kind={j.kind} title={j.label || j.kind} />
+                ))}
+              </span>
+            )}
             {branch && <small>{node.children.length}</small>}
           </button>
           <div className="partrow-actions">

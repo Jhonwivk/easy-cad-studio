@@ -99,17 +99,34 @@
   color: var(--accent);
   fill: none;
 }
-.part-swatch {
-  width: 8px;
-  height: 8px;
-  border-radius: 2px;
+.part-thumb {
+  width: 20px;
+  height: 20px;
   flex: none;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+  display: block;
+  border-radius: 3px;
+  background: var(--slot);
+  object-fit: contain;
 }
-.part-swatch.reference {
-  background: transparent !important;
-  border: 1.5px dashed var(--accent);
-  box-shadow: none;
+.part-thumb.reference {
+  opacity: 0.65;
+  outline: 1px dashed var(--accent);
+  outline-offset: -1px;
+}
+.part-joints {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  flex: none;
+  color: var(--muted);
+}
+.part-joints .joint-icon {
+  width: 13px;
+  height: 13px;
+}
+.partrow.active .part-joints {
+  color: var(--accent);
 }
 .partrow:hover {
   background: var(--slot);

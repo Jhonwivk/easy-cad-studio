@@ -45,20 +45,37 @@
   line-height: 1.45;
   margin-bottom: 2px;
 }
-.relation-row b,
-.relation-row span {
-  display: block;
+.relation-row-title,
+.relation-row > span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.relation-row b {
+.relation-row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-weight: 550;
   font-size: 12px;
+  min-width: 0;
 }
-.relation-row span {
+.relation-row-title > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.relation-row > span {
+  display: block;
   font-size: 11px;
   color: var(--muted);
+  padding-left: 20px;
+}
+.relation-row .joint-icon,
+.relation-detail .joint-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--accent);
 }
 .relation-detail {
   padding: 9px;

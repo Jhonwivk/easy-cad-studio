@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight, RotateCcw, X } from 'lucide-react'
 import { fmt, json, type Point, type Part } from '../shared/types'
 import { VernierSlider } from '../shared/PrecisionUI'
+import { JointIcon } from './JointIcon'
 import './assembly.css'
 
 type Link = {
@@ -158,6 +159,7 @@ export function AssemblyPanel({
           {link && active && (
             <div className="relation-detail">
               <div>
+                <JointIcon kind={link.kind} title={names[link.kind] || link.kind} />
                 <strong>{names[link.kind]}</strong>
                 {link.dof != null && <span>局部 {link.dof} 自由度</span>}
                 <i />
@@ -236,9 +238,12 @@ export function AssemblyPanel({
                             inspect(active?.id === id ? null : { id, link: item, value: 0 })
                           }}
                         >
-                          <b>
-                            {names[item.kind]}
-                            {item.label && item.label !== names[item.kind] ? ' · ' + item.label : ''}
+                          <b className="relation-row-title">
+                            <JointIcon kind={item.kind} title={names[item.kind] || item.kind} />
+                            <span>
+                              {names[item.kind]}
+                              {item.label && item.label !== names[item.kind] ? ' · ' + item.label : ''}
+                            </span>
                           </b>
                           <span>
                             {name(item.a)}
