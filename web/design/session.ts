@@ -1,9 +1,11 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { json, type Report, type Surface } from '../shared/types'
 import type { Checks, Pair } from '../checks/results'
+import type { DmuReport } from '../assembly/dmuTypes'
 
 export type Model = Report & {
   checks?: Checks | null
+  dmu?: DmuReport | null
   id: string
   name: string
   exchange?: { expected: number; read: number; valid: boolean }

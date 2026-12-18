@@ -161,6 +161,8 @@ export class Viewport {
   amount = 0
   lastTick = 0
   guides = new T.Group()
+  dmuOverlay = new T.Group()
+  dmuSeq = 0
   reading?: [Point, Point]
   readingLabel?: string
   overlay = document.createElement('canvas')
@@ -232,6 +234,7 @@ export class Viewport {
       this.rimLight.target,
       this.plane,
       this.hemiLight,
+      this.dmuOverlay,
     )
     this.floor(new T.Box3(new T.Vector3(-200, -200, -50), new T.Vector3(200, 200, 80)))
     const opts = { signal: this.controller.signal }
@@ -999,7 +1002,113 @@ export class Viewport {
     this.lastTick = 0
     this.plane.visible = true
   }
+  clearDmuOverlay() {
+    this.dmuSeq++
+    for (const child of [...this.dmuOverlay.children]) {
+      this.dmuOverlay.remove(child)
+      if (child instanceof T.Mesh || child instanceof T.Line || child instanceof T.LineSegments) {
+        child.geometry.dispose()
+        if (!Array.isArray(child.material)) child.material.dispose()
+      } else if (child instanceof T.ArrowHelper) {
+        child.dispose()
+      }
+    }
+    this.draw()
+  }
+  showDmuOverlay(opts: {
+    envelopeUrl?: string | null
+    overlapUrl?: string | null
+    nearestPoints?: [Point, Point] | null
+    dfaArrows?: Array<{ origin: Point; direction?: Point | null; extractable: boolean; travel?: number | null }> | null
+  }) {
+    this.clearDmuOverlay()
+    const seq = this.dmuSeq
+    const { envelopeUrl, overlapUrl, nearestPoints, dfaArrows } = opts
+    const scaleRef = Math.max(10, this.nav.pose.scale || 80)
+
+    if (nearestPoints) {
+      const [p1, p2] = nearestPoints
+      const pts = [new T.Vector3(...p1), new T.Vector3(...p2)]
+      const lineGeo = new T.BufferGeometry().setFromPoints(pts)
+      const lineMat = new T.LineDashedMaterial({
+        color: 0x22d3ee,
+        dashSize: 2.0,
+        gapSize: 1.0,
+        depthTest: false,
+      })
+      const line = new T.Line(lineGeo, lineMat)
+      line.computeLineDistances()
+      line.renderOrder = 25
+      this.dmuOverlay.add(line)
+
+      const beadRadius = Math.max(0.6, Math.min(2.5, scaleRef * 0.014))
+      for (const pt of pts) {
+        const bead = new T.Mesh(
+          new T.SphereGeometry(beadRadius, 12, 12),
+          new T.MeshBasicMaterial({ color: 0x22d3ee, depthTest: false }),
+        )
+        bead.position.copy(pt)
+        bead.renderOrder = 26
+        this.dmuOverlay.add(bead)
+      }
+    }
+
+    if (dfaArrows?.length) {
+      const arrowLen = Math.max(12, scaleRef * 0.18)
+      for (const item of dfaArrows) {
+        const origin = new T.Vector3(...item.origin)
+        if (item.extractable && item.direction) {
+          const dir = new T.Vector3(...item.direction).normalize()
+          const arrow = new T.ArrowHelper(dir, origin, arrowLen, 0x10b981, arrowLen * 0.25, arrowLen * 0.14)
+          arrow.renderOrder = 24
+          this.dmuOverlay.add(arrow)
+        } else {
+          const lockGeo = new T.SphereGeometry(Math.max(1.5, scaleRef * 0.025), 14, 14)
+          const lockMat = new T.MeshBasicMaterial({
+            color: 0xef4444,
+            transparent: true,
+            opacity: 0.78,
+            depthTest: false,
+          })
+          const marker = new T.Mesh(lockGeo, lockMat)
+          marker.position.copy(origin)
+          marker.renderOrder = 24
+          this.dmuOverlay.add(marker)
+        }
+      }
+    }
+
+    const loadMesh = (url: string, color: number, opacity: number, order: number) => {
+      void json<{ vertices: number[]; triangles: number[] }>(url)
+        .then((data) => {
+          if (seq !== this.dmuSeq || !data.vertices?.length || !data.triangles?.length) return
+          const g = new T.BufferGeometry()
+          g.setAttribute('position', new T.Float32BufferAttribute(data.vertices, 3))
+          g.setIndex(data.triangles)
+          g.computeVertexNormals()
+          const m = new T.MeshPhysicalMaterial({
+            color,
+            transparent: true,
+            opacity,
+            roughness: 0.25,
+            metalness: 0.05,
+            side: T.DoubleSide,
+            depthWrite: false,
+          })
+          const meshObj = new T.Mesh(g, m)
+          meshObj.renderOrder = order
+          this.dmuOverlay.add(meshObj)
+          this.draw()
+        })
+        .catch(() => {})
+    }
+
+    if (envelopeUrl) loadMesh(envelopeUrl, 0x38bdf8, 0.16, 12)
+    if (overlapUrl) loadMesh(overlapUrl, 0xef4444, 0.58, 22)
+    this.draw()
+  }
   dispose() {
+    this.clearDmuOverlay()
     this.controller.abort()
     this.observer.disconnect()
     this.controls.dispose()

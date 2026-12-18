@@ -42,6 +42,8 @@ import {
 import './style.css'
 
 import { AssemblyPanel, type Inspection } from '../assembly/assembly'
+import { MotionScrubber } from '../assembly/MotionScrubber'
+import type { DmuReport, DmuRunOptions, InferredAssembly } from '../assembly/dmuTypes'
 import { DesignPanel } from '../design/DesignPanel'
 import { EvolutionPlayer, type PlaybackSpeed } from '../design/EvolutionPlayer'
 import { useSession, type Model } from '../design/session'
@@ -208,6 +210,11 @@ export function Workbench() {
   const [playbackModel, setPlaybackModel] = useState<Model | null>(null)
   const [exportingVideo, setExportingVideo] = useState(false)
   const [exportProgress, setExportProgress] = useState<{ current: number; total: number } | null>(null)
+  const [dmuRunning, setDmuRunning] = useState(false)
+  const [dmuReportLocal, setDmuReportLocal] = useState<DmuReport | null>(null)
+  const [dmuEnvelopeVisible, setDmuEnvelopeVisible] = useState(false)
+  const [dmuDfaVisible, setDmuDfaVisible] = useState(false)
+  const [draftInsert, setDraftInsert] = useState('')
   const loadedRevWaiters = useRef<Array<{ rev: string; resolve: () => void }>>([])
   const modelIdRef = useRef(model.id)
   modelIdRef.current = model.id
@@ -395,6 +402,164 @@ export function Workbench() {
       setExportProgress(null)
     }
   }
+
+  useEffect(() => {
+    setDmuReportLocal(null)
+    setDmuEnvelopeVisible(false)
+    setDmuDfaVisible(false)
+  }, [id, state?.active])
+
+  const activeDmu: DmuReport | null = dmuReportLocal?.version === id ? dmuReportLocal : model.dmu || null
+
+  async function handleRunDmu(opts: DmuRunOptions) {
+    if (!state?.active || !id || dmuRunning) return
+    setDmuRunning(true)
+    try {
+      const res = await json<{ ok: boolean; report: DmuReport }>('/api/dmu/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
+        body: JSON.stringify({
+          project: state.active,
+          version: id,
+          joint: opts.joint ?? null,
+          sweep: opts.sweep ?? true,
+          find_stop: opts.find_stop ?? true,
+          envelope: opts.envelope ?? false,
+          disassembly: opts.disassembly ?? false,
+          dynamics: opts.dynamics ?? null,
+        }),
+      })
+      if (res.report) {
+        setDmuReportLocal(res.report)
+        if (res.report.sweeps?.length && model.assembly?.joints.length) {
+          const firstSw = res.report.sweeps[0]
+          const jObj = model.assembly.joints[firstSw.joint]
+          if (jObj) {
+            setExpansion({ key: '', amount: 0 })
+            inspect({ id: 'j' + firstSw.joint, link: jObj, value: 0 })
+          }
+        }
+        toast.success('自动 DMU 核验完成')
+      }
+    } catch (e) {
+      notifyError((e as Error).message || 'DMU 核验失败')
+    } finally {
+      setDmuRunning(false)
+    }
+  }
+
+  async function handleInferDmu(): Promise<InferredAssembly | null> {
+    if (!state?.active || !id) return null
+    try {
+      const res = await json<{ ok: boolean; inferred: InferredAssembly }>('/api/dmu/infer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
+        body: JSON.stringify({ project: state.active, version: id }),
+      })
+      toast.success(`纯 B-Rep 识别到 ${res.inferred.joints.length} 条候选配合，请在左侧面板确认启用`)
+      setTree(true)
+      return res.inferred
+    } catch (e) {
+      notifyError((e as Error).message || '自动识别配合失败')
+      return null
+    }
+  }
+
+  async function handleConfirmDmuRelations(payload: {
+    grounded: string[]
+    joints: InferredAssembly['joints']
+    constraints: InferredAssembly['constraints']
+  }): Promise<boolean> {
+    if (!state?.active || !id) return false
+    try {
+      await json('/api/dmu/confirm_relations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
+        body: JSON.stringify({
+          project: state.active,
+          version: id,
+          grounded: payload.grounded,
+          joints: payload.joints,
+          constraints: payload.constraints,
+        }),
+      })
+      toast.success('已确认并启用装配关系')
+      return true
+    } catch (e) {
+      notifyError((e as Error).message || '保存配合关系失败')
+      return false
+    }
+  }
+
+  async function jumpToJointPose(jointIndex: number, value: number) {
+    if (!state?.active || !id || !model.assembly?.joints?.[jointIndex]) return
+    const link = model.assembly.joints[jointIndex]
+    setExpansion({ key: '', amount: 0 })
+    setMenu('')
+    if (Math.abs(value) < 1e-6) {
+      inspect({ id: 'j' + jointIndex, link, value: 0 })
+      return
+    }
+    try {
+      const data = await json<{ poses: Record<string, number[]> }>('/api/assembly/drive', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
+        body: JSON.stringify({ project: state.active, version: id, index: jointIndex, value }),
+      })
+      inspect({ id: 'j' + jointIndex, link, value, poses: data.poses })
+    } catch (e) {
+      notifyError((e as Error).message || '驱动姿态失败')
+    }
+  }
+
+  const activeJointIdx =
+    inspection && inspection.id.startsWith('j') ? Number(inspection.id.slice(1)) : -1
+  const activeSweep =
+    activeJointIdx >= 0 ? activeDmu?.sweeps?.find((s) => s.joint === activeJointIdx) || null : null
+  const activeDynamics =
+    activeJointIdx >= 0 ? activeDmu?.dynamics?.find((d) => d.joint === activeJointIdx) || null : null
+
+  // Sync 3D DMU overlays (swept envelope, intersection mesh, nearest points, DFA arrows)
+  useEffect(() => {
+    const scene = view.current
+    if (!scene || !id) return
+    const closestSample =
+      activeSweep && inspection
+        ? activeSweep.spectrum.reduce(
+            (best, cur) =>
+              !best || Math.abs(cur.value - inspection.value) < Math.abs(best.value - inspection.value)
+                ? cur
+                : best,
+            activeSweep.spectrum[0],
+          )
+        : null
+    const overlapEntry =
+      closestSample?.has_collision && activeSweep?.overlap_meshes?.[0]
+        ? activeSweep.overlap_meshes[0]
+        : null
+    const envelopeUrl =
+      dmuEnvelopeVisible && activeSweep?.envelope_mesh
+        ? `/api/dmu/mesh/${encodeURIComponent(id)}/${encodeURIComponent(activeSweep.envelope_mesh)}`
+        : null
+    const overlapUrl = overlapEntry
+      ? `/api/dmu/mesh/${encodeURIComponent(id)}/${encodeURIComponent(overlapEntry.mesh)}`
+      : null
+    const dfaArrows =
+      dmuDfaVisible && activeDmu?.disassembly?.parts?.length
+        ? activeDmu.disassembly.parts.map((p) => ({
+            origin: p.origin,
+            direction: p.best_direction,
+            extractable: p.extractable,
+            travel: p.clearance_travel_mm,
+          }))
+        : null
+    scene.showDmuOverlay({
+      envelopeUrl,
+      overlapUrl,
+      nearestPoints: closestSample?.nearest_points_mm || null,
+      dfaArrows,
+    })
+  }, [id, inspection?.id, inspection?.value, activeSweep, activeDmu, dmuEnvelopeVisible, dmuDfaVisible])
 
   const singleSelectedLeaf: Part | null =
     picks.length === 1 && !byKey.get(picks[0].key)?.children.length
@@ -749,6 +914,61 @@ export function Workbench() {
               />
             </div>
           )}
+          {measuring && inspection && Math.abs(inspection.value) > 1e-4 && (
+            <div className="effects">
+              <button
+                onClick={() => {
+                  if (activeJointIdx >= 0) void jumpToJointPose(activeJointIdx, 0)
+                }}
+              >
+                当前测量姿态：{inspection.value >= 0 ? '+' : ''}
+                {inspection.value.toFixed(2)}
+                {inspection.link.kind === 'revolute' ? '°' : ' mm'} · 切回零位 0
+                <RotateCcw />
+              </button>
+            </div>
+          )}
+          {inspection &&
+            activeJointIdx >= 0 &&
+            (inspection.link.kind === 'revolute' || inspection.link.kind === 'slider') &&
+            !evolutionOpen && (
+              <MotionScrubber
+                jointLabel={inspection.link.label || `运动副 #${activeJointIdx}`}
+                unit={inspection.link.kind === 'revolute' ? 'deg' : 'mm'}
+                range={
+                  inspection.link.limits ||
+                  (inspection.link.kind === 'revolute' ? [-90, 90] : [-25, 25])
+                }
+                value={inspection.value}
+                sweep={activeSweep}
+                dynamics={activeDynamics}
+                runningDmu={dmuRunning}
+                envelopeVisible={dmuEnvelopeVisible}
+                partLabel={partLabel}
+                onChangeValue={(val) => void jumpToJointPose(activeJointIdx, val)}
+                onToggleEnvelope={() => setDmuEnvelopeVisible((v) => !v)}
+                onRunSweep={() =>
+                  void handleRunDmu({
+                    joint: activeJointIdx,
+                    sweep: true,
+                    find_stop: true,
+                    envelope: true,
+                    dynamics: { rpm: 30 },
+                  })
+                }
+                onCitePoseIssue={(chipText, pairKeys) => {
+                  if (pairKeys) {
+                    setSelected(pairKeys.map((k) => ({ key: k })))
+                  }
+                  setDraftInsert(chipText)
+                  setPanel(true)
+                  requestAnimationFrame(() =>
+                    document.querySelector<HTMLTextAreaElement>('.entry textarea')?.focus(),
+                  )
+                }}
+                onClose={() => inspect(null)}
+              />
+            )}
           {evolutionOpen && evolutionSteps.length > 0 && (
             <EvolutionPlayer
               steps={evolutionSteps}
@@ -879,13 +1099,18 @@ export function Workbench() {
               </div>
               {showChecks && target && (
                 <ChecksPanel
-                  model={target}
+                  model={activeDmu ? { ...target, dmu: activeDmu } : target}
                   open={checksOpen}
                   active={issue}
                   toggle={() => setChecksOpen(!checksOpen)}
                   run={() => void act('geometry/check')}
                   choose={referenceCheck}
                   label={partLabel}
+                  dmuRunning={dmuRunning}
+                  onRunDmu={(opts) => void handleRunDmu(opts)}
+                  onJumpPose={(jIdx, val) => void jumpToJointPose(jIdx, val)}
+                  dfaOverlayVisible={dmuDfaVisible}
+                  onToggleDfaOverlay={() => setDmuDfaVisible((v) => !v)}
                 />
               )}
               {!(showChecks && checksOpen) && (
@@ -943,6 +1168,10 @@ export function Workbench() {
                       }
                     }}
                     disabled={measuring || pending || !model.complete || reviewing}
+                    dmuRunning={dmuRunning}
+                    onRunDmu={(opts) => void handleRunDmu(opts)}
+                    onInferDmu={handleInferDmu}
+                    onConfirmRelations={handleConfirmDmuRelations}
                   />
                 </>
               )}
@@ -995,6 +1224,18 @@ export function Workbench() {
                 requestAnimationFrame(() => view.current?.fit('focus'))
               }}
               onPinCandidate={() => setFollowLive(false)}
+              onRunDmu={(opts) => void handleRunDmu(opts)}
+              onInferDmu={() => void handleInferDmu()}
+              onSelectPose={(poseLabel, val) => {
+                const joints = model.assembly?.joints || []
+                let idx = joints.findIndex(
+                  (j) => j.label && (j.label === poseLabel || j.label.includes(poseLabel) || poseLabel.includes(j.label)),
+                )
+                if (idx < 0) idx = joints.findIndex((j) => j.kind === 'revolute' || j.kind === 'slider')
+                if (idx >= 0) void jumpToJointPose(idx, val)
+              }}
+              draftInsert={draftInsert}
+              onConsumeDraftInsert={() => setDraftInsert('')}
               switchView={() => showPriorDraft(reviewing ? '' : state.model.id)}
               close={() => setPanel(false)}
               send={send}

@@ -1,6 +1,7 @@
 /** Inspect the assembly at its original pose. A finding refers to actual leaf instances. */
-import { ChevronDown, ChevronRight, ScanSearch, Crosshair } from 'lucide-react'
+import { Activity, ChevronDown, ChevronRight, ScanSearch, Crosshair, LoaderCircle } from 'lucide-react'
 import type { Model } from '../design/session'
+import type { DmuRunOptions } from '../assembly/dmuTypes'
 import { number, volume, pairReading, summary, type Pair } from './results'
 import './checks.css'
 
@@ -12,6 +13,11 @@ export function ChecksPanel({
   choose,
   label,
   active,
+  dmuRunning = false,
+  onRunDmu,
+  onJumpPose,
+  onToggleDfaOverlay,
+  dfaOverlayVisible = false,
 }: {
   model: Model
   open: boolean
@@ -20,9 +26,15 @@ export function ChecksPanel({
   choose: (keys: string[], pair?: Pair) => void
   label: (key: string) => string
   active?: Pair
+  dmuRunning?: boolean
+  onRunDmu?: (opts: DmuRunOptions) => void
+  onJumpPose?: (jointIndex: number, value: number) => void
+  onToggleDfaOverlay?: () => void
+  dfaOverlayVisible?: boolean
 }) {
   const c = model.checks,
     a = model.assembly,
+    dmu = model.dmu,
     e = model.exchange
   const pairs = c?.pairs?.filter((p) => p.state === 'overlap' || p.state === 'unknown') ?? []
   const review = c?.recheck
@@ -174,10 +186,105 @@ export function ChecksPanel({
                   {label(k)} · 未关联
                 </button>
               ))}
-              <p>运动副仅核对定义和引用，未验证完整行程。</p>
             </>
           ) : (
             model.parts.length > 1 && <p>未定义装配关系</p>
+          )}
+          <h4>动态与行程 (DMU)</h4>
+          {!dmu || dmu.status === 'not_run' ? (
+            <div data-dmu-not-run="">
+              <p>未执行动态核验（按需由工程师主动触发）。</p>
+              {onRunDmu && (
+                <button
+                  className="run-check"
+                  disabled={dmuRunning}
+                  onClick={() =>
+                    onRunDmu({
+                      sweep: !!a?.joints.length,
+                      find_stop: !!a?.joints.length,
+                      envelope: !!a?.joints.length,
+                      disassembly: true,
+                      dynamics: a?.joints.length ? { rpm: 30 } : null,
+                    })
+                  }
+                >
+                  {dmuRunning ? <LoaderCircle className="spin" /> : <Activity />}
+                  {dmuRunning ? '正在运行自动 DMU…' : '运行自动 DMU'}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div data-dmu-report-section="" style={{ display: 'grid', gap: 6 }}>
+              {dmu.sweeps?.map((sw) => (
+                <div key={sw.joint} className={'finding ' + (sw.has_collision ? 'overlap' : 'pass')}>
+                  <div>
+                    <strong>{sw.label}</strong> · 采样 {sw.samples_count} 帧
+                  </div>
+                  {sw.error ? (
+                    <small className="attention">{sw.error}</small>
+                  ) : (
+                    <>
+                      <div>
+                        {sw.has_collision
+                          ? '全行程检出碰撞干涉'
+                          : sw.min_clearance_mm != null
+                            ? `最小动态间隙 ${number(sw.min_clearance_mm)} mm (@${sw.min_clearance_at}${sw.unit === 'deg' ? '°' : ' mm'})`
+                            : '全行程无碰撞'}
+                      </div>
+                      {sw.hard_stops.map((hs, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          className="run-check"
+                          onClick={() => onJumpPose?.(sw.joint, hs.value)}
+                        >
+                          物理撞停 @ {hs.value}
+                          {hs.unit === 'deg' ? '°' : ' mm'}
+                          {hs.pair ? ` (${label(hs.pair[0])}↔${label(hs.pair[1])})` : ''}
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </div>
+              ))}
+              {dmu.disassembly && (
+                <div className={'finding ' + (dmu.disassembly.all_extractable ? 'pass' : 'fail')}>
+                  <div>
+                    <strong>可拆装性 (DFA)</strong>：
+                    {dmu.disassembly.all_extractable
+                      ? '全部零件具备无碰撞抽离通道'
+                      : `${dmu.disassembly.trapped_parts.length} 件被锁死（${dmu.disassembly.trapped_parts.map(label).join('、')}）`}
+                  </div>
+                  {onToggleDfaOverlay && (
+                    <button type="button" className="run-check" onClick={onToggleDfaOverlay}>
+                      {dfaOverlayVisible ? '隐藏拆装箭头' : '三维显示拆装通道'}
+                    </button>
+                  )}
+                </div>
+              )}
+              {dmu.dynamics?.map((dyn) => (
+                <div key={dyn.joint} className="finding">
+                  <div>
+                    <strong>Exudyn 动力学 · {dyn.label}</strong>
+                  </div>
+                  {dyn.error ? (
+                    <small className="attention">{dyn.error}</small>
+                  ) : (
+                    <>
+                      <div>
+                        {dyn.kind === 'revolute'
+                          ? `峰值驱动扭矩 ${number(dyn.peak_torque_nmm)} N·mm (@${dyn.peak_torque_at}°)`
+                          : `峰值驱动力 ${number(dyn.peak_force_n)} N (@${dyn.peak_force_at} mm)`}
+                      </div>
+                      <div>
+                        最大轴承支反力 {number(dyn.peak_bearing_force_n)} N
+                      </div>
+                      <small>{dyn.assumptions.friction}；{dyn.assumptions.density_note}</small>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
           )}
         </section>
       )}

@@ -26,6 +26,7 @@ import { MemoryPanel, MemoryProposalList, type MemoryConfirmEdits } from './Memo
 import './design.css'
 
 import type { SessionControl } from './session'
+import type { DmuRunOptions } from '../assembly/dmuTypes'
 
 function CopyMessageButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false)
@@ -63,6 +64,11 @@ export function DesignPanel({
   choosePart,
   clearRelation,
   onPinCandidate,
+  onRunDmu,
+  onInferDmu,
+  onSelectPose,
+  draftInsert,
+  onConsumeDraftInsert,
 }: {
   issue?: Pair
   clearIssue: () => void
@@ -72,6 +78,11 @@ export function DesignPanel({
   switchView: () => void
   choosePart: (key: string) => void
   onPinCandidate?: () => void
+  onRunDmu?: (opts: DmuRunOptions) => void
+  onInferDmu?: () => void
+  onSelectPose?: (label: string, value: number) => void
+  draftInsert?: string
+  onConsumeDraftInsert?: () => void
   relation: string
   clearRelation: () => void
   session: SessionControl
@@ -93,6 +104,12 @@ export function DesignPanel({
   const [view, setView] = useState(true)
   const [editing, setEditing] = useState(false)
   const [memoryOpen, setMemoryOpen] = useState(false)
+
+  useEffect(() => {
+    if (!draftInsert) return
+    setText((prev) => (prev.includes(draftInsert.trim()) ? prev : draftInsert + prev))
+    onConsumeDraftInsert?.()
+  }, [draftInsert])
   const [memoryBusy, setMemoryBusy] = useState(false)
   const [attachment, attach] = useState('')
   const [imageError, setImageError] = useState('')
@@ -290,7 +307,14 @@ export function DesignPanel({
               />
             )}
             {line.role === 'ai' ? (
-              <AssistantMarkdown text={line.text} parts={model.parts} onFocusPart={choosePart} />
+              <AssistantMarkdown
+                text={line.text}
+                parts={model.parts}
+                onFocusPart={choosePart}
+                onRunDmu={onRunDmu}
+                onInferDmu={onInferDmu}
+                onSelectPose={onSelectPose}
+              />
             ) : (
               line.text
             )}

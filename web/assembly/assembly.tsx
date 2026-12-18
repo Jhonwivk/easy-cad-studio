@@ -1,9 +1,10 @@
 /** Inspect the same versioned relationships used by the kinematics service. */
 import { useEffect, useState } from 'react'
-import { ChevronDown, ChevronRight, RotateCcw, X } from 'lucide-react'
+import { Activity, Check, ChevronDown, ChevronRight, LoaderCircle, RotateCcw, Sparkles, X } from 'lucide-react'
 import { fmt, json, type Point, type Part } from '../shared/types'
 import { VernierSlider } from '../shared/PrecisionUI'
 import { JointIcon } from './JointIcon'
+import type { DmuRunOptions, InferredAssembly, MechanismDiagnosis } from './dmuTypes'
 import './assembly.css'
 
 type Link = {
@@ -24,6 +25,8 @@ export type Assembly = {
   grounded: string[]
   joints: Link[]
   constraints: Link[]
+  couplings?: Array<{ kind: string; joint_a: number; joint_b: number; ratio?: number; label?: string }>
+  diagnosis?: MechanismDiagnosis | null
   issues: string[]
   unlinked: string[]
 }
@@ -67,6 +70,10 @@ export function AssemblyPanel({
   active,
   inspect,
   disabled,
+  dmuRunning = false,
+  onRunDmu,
+  onInferDmu,
+  onConfirmRelations,
 }: {
   project: string
   version: string
@@ -76,17 +83,39 @@ export function AssemblyPanel({
   active: Inspection | null
   inspect: (v: Inspection | null) => void
   disabled: boolean
+  dmuRunning?: boolean
+  onRunDmu?: (opts: DmuRunOptions) => void
+  onInferDmu?: () => Promise<InferredAssembly | null>
+  onConfirmRelations?: (payload: {
+    grounded: string[]
+    joints: InferredAssembly['joints']
+    constraints: InferredAssembly['constraints']
+  }) => Promise<boolean>
 }) {
   const [open, setOpen] = useState(true)
   const [value, setValue] = useState(0)
   const [failure, setFailure] = useState('')
   const [computing, setComputing] = useState(false)
+  const [inferring, setInferring] = useState(false)
+  const [inferred, setInferred] = useState<InferredAssembly | null>(null)
+  const [selectedInferred, setSelectedInferred] = useState<Set<number>>(new Set())
+  const [dmuMenuOpen, setDmuMenuOpen] = useState(false)
+  const [optSweep, setOptSweep] = useState(true)
+  const [optEnvelope, setOptEnvelope] = useState(true)
+  const [optDisassembly, setOptDisassembly] = useState(false)
+  const [optDynamics, setOptDynamics] = useState(false)
   const link = active?.link
   const canDrive = link?.kind === 'revolute' || link?.kind === 'slider'
   const angular = link?.kind === 'revolute'
   const units = angular ? '°' : ' mm'
   const range = link?.limits || (angular ? [-90, 90] : [-25, 25])
   const name = (k: string) => parts.find((p) => p.key === k)?.label || k
+
+  useEffect(() => {
+    if (active && active.value !== value) {
+      setValue(active.value)
+    }
+  }, [active?.id, active?.value])
   useEffect(() => {
     if (!active || !canDrive || disabled || value === active.value) {
       setComputing(false)
@@ -149,6 +178,237 @@ export function AssemblyPanel({
       </button>
       {open && (
         <div className="relation-content">
+          {assembly?.diagnosis && assembly.diagnosis.status !== 'empty' && (
+            <div
+              data-dmu-diagnosis=""
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                flexWrap: 'wrap',
+                padding: '4px 8px',
+                borderRadius: 6,
+                fontSize: 11,
+                fontFamily: 'var(--font-mono)',
+                background:
+                  assembly.diagnosis.status === 'conflict'
+                    ? 'rgba(239,68,68,0.16)'
+                    : assembly.diagnosis.status === 'warning'
+                      ? 'rgba(245,158,11,0.16)'
+                      : 'rgba(16,185,129,0.14)',
+                color:
+                  assembly.diagnosis.status === 'conflict'
+                    ? '#f87171'
+                    : assembly.diagnosis.status === 'warning'
+                      ? '#fbbf24'
+                      : '#34d399',
+              }}
+            >
+              <strong>DOF: {assembly.diagnosis.dof}</strong>
+              <span>· 残差 {assembly.diagnosis.zero_residual.toExponential(1)} mm</span>
+              {assembly.diagnosis.over_constrained > 0 && (
+                <span>· 过约束 {assembly.diagnosis.over_constrained}</span>
+              )}
+              {assembly.diagnosis.singularities.length > 0 && (
+                <span>· 死点 {assembly.diagnosis.singularities[0].at_value}{assembly.diagnosis.singularities[0].unit}</span>
+              )}
+            </div>
+          )}
+          {(onInferDmu || onRunDmu) && parts.length >= 2 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
+              {onInferDmu && (
+                <button
+                  type="button"
+                  data-dmu-infer-btn=""
+                  disabled={disabled || inferring}
+                  onClick={() => {
+                    setInferring(true)
+                    void onInferDmu()
+                      .then((res) => {
+                        if (res) {
+                          setInferred(res)
+                          setSelectedInferred(new Set(res.joints.map((_, idx) => idx)))
+                        }
+                      })
+                      .finally(() => setInferring(false))
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    height: 24,
+                    padding: '0 8px',
+                    fontSize: 11,
+                    borderRadius: 5,
+                    background: 'var(--slot)',
+                    border: '1px solid var(--rule-strong)',
+                  }}
+                >
+                  {inferring ? (
+                    <LoaderCircle className="spin" style={{ width: 12, height: 12 }} />
+                  ) : (
+                    <Sparkles style={{ width: 12, height: 12 }} />
+                  )}
+                  自动识别配合
+                </button>
+              )}
+              {onRunDmu && (
+                <button
+                  type="button"
+                  data-dmu-run-trigger=""
+                  disabled={disabled || dmuRunning}
+                  onClick={() => setDmuMenuOpen((v) => !v)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    height: 24,
+                    padding: '0 8px',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    borderRadius: 5,
+                    background: 'var(--accent, #3b82f6)',
+                    color: '#fff',
+                  }}
+                >
+                  {dmuRunning ? (
+                    <LoaderCircle className="spin" style={{ width: 12, height: 12 }} />
+                  ) : (
+                    <Activity style={{ width: 12, height: 12 }} />
+                  )}
+                  运行 DMU ▾
+                </button>
+              )}
+            </div>
+          )}
+          {dmuMenuOpen && onRunDmu && (
+            <div
+              data-dmu-options=""
+              style={{
+                display: 'grid',
+                gap: 5,
+                padding: 8,
+                marginBottom: 6,
+                borderRadius: 6,
+                background: 'var(--slot)',
+                border: '1px solid var(--rule-strong)',
+                fontSize: 11.5,
+              }}
+            >
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <input type="checkbox" checked={optSweep} onChange={(e) => setOptSweep(e.target.checked)} />
+                全行程零漏报间隙谱与二分撞停
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <input type="checkbox" checked={optEnvelope} onChange={(e) => setOptEnvelope(e.target.checked)} />
+                生成全行程扫掠包络体
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <input type="checkbox" checked={optDisassembly} onChange={(e) => setOptDisassembly(e.target.checked)} />
+                DFA 可拆装抽离通道核验
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <input type="checkbox" checked={optDynamics} onChange={(e) => setOptDynamics(e.target.checked)} />
+                Exudyn 驱动扭矩与轴承反力
+              </label>
+              <button
+                type="button"
+                disabled={dmuRunning || (!optSweep && !optDisassembly && !optDynamics)}
+                onClick={() => {
+                  setDmuMenuOpen(false)
+                  onRunDmu({
+                    sweep: optSweep,
+                    find_stop: optSweep,
+                    envelope: optSweep && optEnvelope,
+                    disassembly: optDisassembly,
+                    dynamics: optDynamics ? { rpm: 30 } : null,
+                  })
+                }}
+                style={{
+                  height: 24,
+                  borderRadius: 5,
+                  fontWeight: 600,
+                  background: 'var(--accent, #3b82f6)',
+                  color: '#fff',
+                }}
+              >
+                立即执行受控 DMU
+              </button>
+            </div>
+          )}
+          {inferred && onConfirmRelations && (
+            <div
+              data-dmu-inferred-drawer=""
+              style={{
+                display: 'grid',
+                gap: 6,
+                padding: 8,
+                marginBottom: 6,
+                borderRadius: 6,
+                background: 'var(--slot)',
+                border: '1px solid var(--accent, #3b82f6)',
+                fontSize: 11.5,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <strong>纯 B-Rep 识别候选（{inferred.joints.length} 条）</strong>
+                <button type="button" onClick={() => setInferred(null)}>
+                  <X style={{ width: 12, height: 12 }} />
+                </button>
+              </div>
+              {inferred.grounded.length > 0 && (
+                <div style={{ fontSize: 11, opacity: 0.85 }}>
+                  固定基座：{inferred.grounded.map(name).join('、')}
+                </div>
+              )}
+              {inferred.joints.map((j, idx) => (
+                <label key={idx} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={selectedInferred.has(idx)}
+                    onChange={(e) => {
+                      const next = new Set(selectedInferred)
+                      if (e.target.checked) next.add(idx)
+                      else next.delete(idx)
+                      setSelectedInferred(next)
+                    }}
+                  />
+                  <JointIcon kind={j.kind} />
+                  <span>
+                    {name(j.a)} ↔ {name(j.b)} · {names[j.kind] || j.kind} ({Math.round(j.confidence * 100)}%)
+                  </span>
+                </label>
+              ))}
+              <button
+                type="button"
+                data-dmu-confirm-relations=""
+                onClick={() => {
+                  const chosen = inferred.joints.filter((_, idx) => selectedInferred.has(idx))
+                  void onConfirmRelations({
+                    grounded: inferred.grounded,
+                    joints: chosen,
+                    constraints: inferred.constraints,
+                  }).then((ok) => {
+                    if (ok) setInferred(null)
+                  })
+                }}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 4,
+                  height: 24,
+                  borderRadius: 5,
+                  fontWeight: 600,
+                  background: '#10b981',
+                  color: '#fff',
+                }}
+              >
+                <Check style={{ width: 12, height: 12 }} />
+                确认启用所选配合
+              </button>
+            </div>
+          )}
           {assembly?.issues.map((err, i) => (
             <p className="relation-error" key={i}>
               {err}
