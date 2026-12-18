@@ -89,12 +89,61 @@
   width: 248px;
   padding: 6px;
 }
-.file-menu button {
+.file-menu > button {
   padding: 7px 8px;
   justify-content: flex-start;
   width: 100%;
   font-size: 12px;
   border-radius: var(--r-sm);
+}
+.file-project-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.file-project-switch {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 8px;
+  justify-content: flex-start;
+  font-size: 12px;
+  border-radius: var(--r-sm);
+}
+.file-project-edit,
+.file-rename-btn {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: var(--r-sm);
+  color: var(--muted);
+}
+.file-project-edit:hover:not(:disabled),
+.file-rename-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--slot-hover);
+}
+.file-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+}
+.file-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  font-size: 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--accent);
+  background: var(--base);
+  color: var(--ink);
+}
+.file-rename-error {
+  padding: 2px 8px 4px;
+  font-size: 11px;
+  color: var(--danger);
 }
 .cut-panel,
 .explode {
@@ -310,339 +359,4 @@ footer.statusbar .locked-pill {
 .cube-actions svg {
   height: 10px;
   width: 10px;
-}
-
-/* Translucent Live-Refreshing Engineering Action Timeline Column in Main 3D Stage */
-.hud-timeline {
-  position: absolute;
-  top: 60px;
-  right: calc(var(--right-offset) + 12px);
-  width: 256px;
-  max-height: calc(100dvh - 194px);
-  z-index: 12;
-  pointer-events: none;
-  transition:
-    right 0.2s cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 0.22s ease;
-}
-.hud-timeline.finished:not(:hover) {
-  opacity: 0.8;
-}
-.hud-shell {
-  pointer-events: auto;
-  display: flex;
-  flex-direction: column;
-  max-height: calc(100dvh - 194px);
-  border-radius: var(--r-lg);
-  background: rgba(11, 15, 24, 0.36);
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  box-shadow: 0 10px 28px -14px rgba(0, 0, 0, 0.48);
-  backdrop-filter: blur(8px) saturate(1.16);
-  -webkit-backdrop-filter: blur(8px) saturate(1.16);
-  overflow: hidden;
-  transition:
-    background-color 0.18s ease,
-    border-color 0.18s ease;
-}
-.hud-shell:hover {
-  background: rgba(13, 18, 28, 0.68);
-  border-color: rgba(148, 163, 184, 0.24);
-}
-:root[data-theme='light'] .hud-shell {
-  background: rgba(255, 255, 255, 0.44);
-  border-color: rgba(15, 23, 42, 0.1);
-  box-shadow: 0 10px 28px -14px rgba(15, 23, 42, 0.16);
-}
-:root[data-theme='light'] .hud-shell:hover {
-  background: rgba(255, 255, 255, 0.78);
-  border-color: rgba(15, 23, 42, 0.18);
-}
-
-.hud-head {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 6px 8px 6px 10px;
-  min-height: 31px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--ink);
-}
-.hud-timeline.collapsed .hud-head {
-  border-bottom: 0;
-}
-.hud-head > i {
-  flex: 1;
-}
-.hud-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--accent);
-}
-.hud-dot.pulse {
-  background: #38bdf8;
-  box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.65);
-  animation: hudPulse 1.5s ease-out infinite;
-}
-.hud-dot.ok {
-  background: var(--emerald);
-  box-shadow: 0 0 6px var(--emerald-soft);
-}
-.hud-dot.warn {
-  background: var(--amber);
-}
-@keyframes hudPulse {
-  0% {
-    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.65);
-  }
-  70% {
-    box-shadow: 0 0 0 6px rgba(56, 189, 248, 0);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0);
-  }
-}
-.hud-title {
-  white-space: nowrap;
-  letter-spacing: 0.01em;
-}
-.hud-mini-status {
-  max-width: 100px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 450;
-  color: var(--muted);
-  font-size: 10.5px;
-}
-.hud-clock {
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--muted);
-  padding: 1px 4px;
-}
-.hud-follow {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  height: 20px;
-  padding: 0 6px;
-  border-radius: var(--r-sm);
-  font-size: 10px;
-  font-weight: 600;
-  border: 1px solid rgba(59, 130, 246, 0.32);
-  background: rgba(59, 130, 246, 0.14);
-  color: var(--accent);
-}
-.hud-follow.pinned {
-  border-color: rgba(245, 158, 11, 0.36);
-  background: rgba(245, 158, 11, 0.16);
-  color: var(--amber);
-}
-.hud-follow svg {
-  width: 10.5px;
-  height: 10.5px;
-}
-.hud-icon-btn {
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border-radius: var(--r-sm);
-  color: var(--muted);
-}
-.hud-icon-btn:hover {
-  color: var(--ink);
-  background: rgba(148, 163, 184, 0.14);
-}
-.hud-icon-btn svg {
-  width: 12px;
-  height: 12px;
-}
-
-.hud-list {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 7px 9px 9px;
-  scrollbar-width: thin;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.hud-step {
-  display: flex;
-  align-items: stretch;
-  gap: 7px;
-  opacity: 0.78;
-  transition: opacity 0.18s ease;
-}
-.hud-step.running,
-.hud-step.latest,
-.hud-step:hover {
-  opacity: 1;
-}
-.hud-rail {
-  position: relative;
-  width: 14px;
-  flex: none;
-  display: flex;
-  justify-content: center;
-}
-.hud-step:not(:last-child) .hud-rail::after {
-  content: '';
-  position: absolute;
-  top: 15px;
-  bottom: -6px;
-  width: 1px;
-  background: rgba(148, 163, 184, 0.22);
-}
-.hud-node {
-  margin-top: 3px;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  border: 1px solid rgba(148, 163, 184, 0.3);
-  background: rgba(15, 23, 42, 0.35);
-  color: var(--ink);
-  flex: none;
-}
-:root[data-theme='light'] .hud-node {
-  background: rgba(255, 255, 255, 0.65);
-}
-.hud-node svg {
-  width: 8px;
-  height: 8px;
-  stroke-width: 2.6;
-}
-.hud-node.running {
-  border-color: #38bdf8;
-  background: rgba(56, 189, 248, 0.2);
-  box-shadow: 0 0 8px rgba(56, 189, 248, 0.45);
-  animation: hudPulse 1.5s ease-out infinite;
-}
-.hud-node.done {
-  border-color: rgba(16, 185, 129, 0.48);
-  background: rgba(16, 185, 129, 0.18);
-  color: var(--emerald);
-}
-.hud-node.warn,
-.hud-node.error {
-  border-color: rgba(245, 158, 11, 0.52);
-  background: rgba(245, 158, 11, 0.2);
-  color: var(--amber);
-}
-
-.hud-card {
-  flex: 1;
-  min-width: 0;
-  padding: 3px 6px 5px;
-  border-radius: var(--r-sm);
-  background: rgba(148, 163, 184, 0.05);
-  border: 1px solid transparent;
-  transition:
-    background-color 0.16s ease,
-    border-color 0.16s ease;
-}
-.hud-step.running .hud-card {
-  background: rgba(56, 189, 248, 0.09);
-  border-color: rgba(56, 189, 248, 0.22);
-}
-.hud-row {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
-.hud-kind {
-  display: inline-flex;
-  color: var(--muted);
-  flex: none;
-}
-.hud-step.running .hud-kind {
-  color: #38bdf8;
-}
-.hud-kind svg {
-  width: 11px;
-  height: 11px;
-}
-.hud-step-title {
-  flex: 1;
-  min-width: 0;
-  font-size: 11px;
-  font-weight: 560;
-  color: var(--ink);
-  line-height: 1.35;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.hud-dur {
-  flex: none;
-  font-size: 9.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--muted);
-}
-.hud-detail {
-  margin-top: 2px;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 10px;
-  line-height: 1.42;
-  color: var(--muted);
-  word-break: break-word;
-  animation: hudRefreshFlash 0.38s ease-out;
-}
-@keyframes hudRefreshFlash {
-  0% {
-    color: var(--accent);
-  }
-  100% {
-    color: var(--muted);
-  }
-}
-.hud-parts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 3px;
-  margin-top: 4px;
-}
-.hud-part-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 3.5px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  font-size: 10px;
-  font-weight: 500;
-  color: var(--ink);
-  background: rgba(148, 163, 184, 0.14);
-  border: 1px solid rgba(148, 163, 184, 0.18);
-  max-width: 100%;
-}
-.hud-part-tag span:last-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.hud-part-tag:hover {
-  border-color: var(--amber);
-  background: var(--amber-soft);
-  color: var(--amber);
-}
-.hud-swatch {
-  width: 6px;
-  height: 6px;
-  border-radius: 1.5px;
-  flex: none;
-}
-
-@media (max-width: 900px) {
-  .hud-timeline {
-    display: none;
-  }
 }

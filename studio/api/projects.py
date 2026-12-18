@@ -1,19 +1,25 @@
 """Workbench snapshots, project actions and STEP import."""
 
 import shutil
+import tempfile
 from copy import deepcopy
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from studio.checks import review
 from studio.design.agent import available_engines, default_engine
+from studio.design.memory import list_memories
 from studio.projects import viewer
 from studio.projects import workspace as ws
 from studio.projects.storage import write_json
+from studio.projects.video import export_evolution_video
 
-from .contracts import Action
+from .contracts import Action, VideoExportRequest
 
 router = APIRouter()
 
@@ -21,7 +27,7 @@ router = APIRouter()
 def scene(project):
     preview = ws.job.get("preview") if ws.job else None
     ident = preview["id"] if preview else ws.head(project)
-    report = preview["report"] if preview else ws.read_report(ident)
+    report = ws.apply_appearance(ident, deepcopy(preview["report"])) if preview else ws.read_report(ident)
     return model_snapshot(project, ident, report)
 
 
@@ -91,6 +97,8 @@ def job_snapshot() -> dict | None:
         "thinking": ws.job.get("thinking", ""),
         "thinking_active": bool(ws.job.get("thinking_active", False)),
         "thinking_ms": ws.job.get("thinking_ms", 0),
+        "thinking_entries": list(ws.job.get("thinking_entries") or []),
+        "memory_proposals": list(ws.job.get("memory_proposals") or []),
         "steps": clean_steps,
         "preview_id": preview["id"] if preview else None,
         "preview_complete": bool(preview and (preview.get("report") or {}).get("complete")),
@@ -104,6 +112,7 @@ def state_snapshot() -> dict:
         before_report = ws.read_report(previous) if previous else None
         if project.get("candidates"):
             project["candidates"] = [candidate_summary(c, before_report) for c in project["candidates"]]
+        project["evolution"] = ws.project_evolution(project)
         avail = available_engines()
         engine = ws.data.get("engine")
         if engine not in avail:
@@ -124,6 +133,7 @@ def state_snapshot() -> dict:
             project=project,
             job=job_snapshot(),
             timeline=timeline,
+            memories=list_memories(ws.ROOT, limit=50),
             model=scene(project),
             connected=bool(avail),
             engine=engine,
@@ -150,9 +160,16 @@ def register_import(report, name):
     with ws.lock:
         if ws.job:
             raise HTTPException(409, "请等待当前生成完成")
-        project = ws.blank(name)
+        project = ws.blank(name, custom_name=True)
         project["versions"].append({"id": ident, "name": "原始 STEP"})
         project["current"] = ident
+        ws.append_evolution_step(
+            project,
+            revision=ident,
+            title=f"导入 {name}" if name else "导入原始 STEP",
+            kind="import",
+            report=report,
+        )
         active = uuid4().hex
         ws.data["projects"][active] = project
         ws.data["active"] = active
@@ -173,9 +190,60 @@ async def open_file(request: Request):
     return await run_in_threadpool(register_import, report, title)
 
 
+@router.post("/api/projects/export_video")
+def export_video(req: VideoExportRequest):
+    with ws.lock:
+        project = (ws.data.get("projects") or {}).get(req.project)
+        if project is None:
+            raise HTTPException(404, "找不到指定工程")
+        steps = ws.project_evolution(project)
+        root = ws.ROOT
+    if not steps and not req.frames:
+        raise HTTPException(422, "当前工程没有可导出的演化记录")
+    tmp_dir = Path(tempfile.mkdtemp(prefix="easycad-video-"))
+    out_path = tmp_dir / f"evolution.{req.format}"
+    try:
+        export_evolution_video(
+            root,
+            steps,
+            out_path,
+            fmt=req.format,
+            fps=req.fps,
+            hold_sec=req.hold_sec,
+            width=req.width,
+            height=req.height,
+            frames=req.frames,
+            step_titles=req.step_titles,
+        )
+    except ValueError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise HTTPException(500, f"导出视频失败: {exc}") from exc
+    media_type = "video/mp4" if req.format == "mp4" else "video/webm"
+    return FileResponse(
+        out_path,
+        media_type=media_type,
+        filename=f"EasyCAD-evolution.{req.format}",
+        background=BackgroundTask(shutil.rmtree, str(tmp_dir), ignore_errors=True),
+    )
+
+
 @router.post("/api/{action}")
 def operate(action: str, req: Action):
     with ws.lock:
+        projects = ws.data["projects"]
+        if action == "rename":
+            if req.project not in projects:
+                raise HTTPException(404, "找不到指定工程")
+            clean_title = req.title.strip()
+            if not clean_title:
+                raise HTTPException(422, "工程名称不能为空")
+            projects[req.project]["name"] = clean_title
+            projects[req.project]["custom_name"] = True
+            ws.persist()
+            return
         if ws.job:
             if action == "stop" and req.project == ws.data["active"]:
                 ws.stop.set()
@@ -194,13 +262,16 @@ def operate(action: str, req: Action):
                 ws.persist()
                 return
             raise HTTPException(409, "请先等待或停止当前设计")
-        projects = ws.data["projects"]
         p = ws.current()
         if action == "switch" and req.project in projects:
             ws.data["active"] = req.project
         elif action == "new":
             ident = uuid4().hex
-            projects[ident] = ws.blank(req.title.strip() or f"新设计 {len(projects)}")
+            clean_title = req.title.strip()
+            projects[ident] = ws.blank(
+                clean_title or f"新设计 {len(projects)}",
+                custom_name=bool(clean_title),
+            )
             ws.data["active"] = ident
         elif (
             action == "restore"

@@ -12,6 +12,7 @@ export type Part = {
   key: string
   label: string
   color: string
+  material?: string
   lo: Point
   hi: Point
   volume: number
@@ -34,7 +35,7 @@ export type Surface = {
   minor_radius?: number
 }
 export type Mode = 'auto' | 'vertex' | 'edge' | 'face' | 'solid'
-export type Style = 'edges' | 'shaded' | 'wire'
+export type Style = 'edges' | 'wire'
 export type Section = { axis: 'X' | 'Y' | 'Z'; offset: number; flip: boolean }
 export type Curve = {
   type: string

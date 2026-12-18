@@ -1,5 +1,5 @@
 /** Workbench coordinates the full-bleed 3D stage, floating resizable docks, references and measurement. */
-import { useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Tooltip } from 'radix-ui'
 import { Toaster, toast } from 'sonner'
 import {
@@ -11,6 +11,7 @@ import {
   LoaderCircle,
   Lock,
   MousePointer2,
+  Palette,
   PanelLeftOpen,
   RotateCcw,
   Scan,
@@ -28,9 +29,12 @@ import { MeasurePanel } from '../measurement/measure'
 import {
   identity,
   describe,
+  json,
   reference,
   type Hit,
   type Mode,
+  type Part,
+  type Report,
   type Section,
   type Style,
   type Orientation,
@@ -38,13 +42,20 @@ import {
 import './style.css'
 
 import { AssemblyPanel, type Inspection } from '../assembly/assembly'
-import { ActionTimelineHUD } from '../design/ActionTimelineHUD'
 import { DesignPanel } from '../design/DesignPanel'
+import { EvolutionPlayer, type PlaybackSpeed } from '../design/EvolutionPlayer'
 import { useSession, type Model } from '../design/session'
 import { ModelTree } from '../assembly/ModelTree'
 import { ChecksPanel } from '../checks/ChecksPanel'
 import type { Pair, SelectedIssue } from '../checks/results'
 import { Tool } from '../shared/Tool'
+import { AppearancePanel } from '../viewport/AppearancePanel'
+import type { RenderSettings } from '../viewport/viewport'
+import {
+  captureEvolutionFramesAndExport,
+  nextPlaybackIndex,
+  playbackIntervalMs,
+} from '../viewport/videoExport'
 
 type Fit = Orientation | 'fit' | 'normal' | 'focus'
 const modeName = (mode: Mode) => filters.find((f) => f.value === mode)?.label
@@ -184,14 +195,90 @@ export function Workbench() {
   }
 
   const [priorDraft, showPriorDraft] = useState('')
+  const [renderSettings, setRenderSettings] = useState<RenderSettings>({
+    exposure: 1.08,
+    envIntensity: 0.72,
+    shadows: true,
+  })
+  const [appearanceDismissed, setAppearanceDismissed] = useState('')
+  const [evolutionOpen, setEvolutionOpen] = useState(false)
+  const [playbackIndex, setPlaybackIndex] = useState(0)
+  const [playbackPlaying, setPlaybackPlaying] = useState(false)
+  const [playbackSpeed, setPlaybackSpeed] = useState<PlaybackSpeed>(1)
+  const [playbackModel, setPlaybackModel] = useState<Model | null>(null)
+  const [exportingVideo, setExportingVideo] = useState(false)
+  const [exportProgress, setExportProgress] = useState<{ current: number; total: number } | null>(null)
+  const loadedRevWaiters = useRef<Array<{ rev: string; resolve: () => void }>>([])
+  const modelIdRef = useRef(model.id)
+  modelIdRef.current = model.id
+
+  const evolutionSteps = state?.project.evolution || []
+  const playbackRevision =
+    evolutionOpen && evolutionSteps.length > 0
+      ? evolutionSteps[Math.max(0, Math.min(evolutionSteps.length - 1, playbackIndex))]?.revision || null
+      : null
+
+  useEffect(() => {
+    setEvolutionOpen(false)
+    setPlaybackPlaying(false)
+    setPlaybackModel(null)
+    setPlaybackIndex(0)
+  }, [state?.active])
+
+  const activeProjectName =
+    state?.projects.find((p) => p.id === state.active)?.name || state?.model.name || model.name
+
+  useEffect(() => {
+    if (!playbackRevision || !state) {
+      setPlaybackModel(null)
+      return
+    }
+    let cancelled = false
+    void json<Report & { exchange?: Model['exchange'] }>(
+      '/geometry/' + encodeURIComponent(playbackRevision) + '/report.json',
+    )
+      .then((report) => {
+        if (cancelled) return
+        const rParts = report.parts || []
+        const rRoots = report.roots?.length
+          ? report.roots
+          : rParts.length < 2
+            ? rParts.map((p) => ({ key: p.key, children: [] }))
+            : [{ key: '@root', label: activeProjectName, children: rParts.map((p) => ({ key: p.key, children: [] })) }]
+        setPlaybackModel({
+          id: playbackRevision,
+          name: activeProjectName,
+          parts: rParts,
+          roots: rRoots,
+          assembly: report.assembly,
+          exchange: report.exchange,
+          complete: report.complete ?? true,
+        })
+      })
+      .catch((e) => {
+        if (!cancelled) notifyError((e as Error).message)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [playbackRevision, state?.active, activeProjectName])
+
+  useEffect(() => {
+    if (!evolutionOpen || !playbackPlaying || evolutionSteps.length < 2) return
+    const timer = window.setInterval(() => {
+      setPlaybackIndex((idx) => nextPlaybackIndex(idx, evolutionSteps.length, 1, true))
+    }, playbackIntervalMs(playbackSpeed))
+    return () => window.clearInterval(timer)
+  }, [evolutionOpen, playbackPlaying, playbackSpeed, evolutionSteps.length])
+
   const reviewing = !!state?.before && priorDraft === state.model.id
-  const hasLivePreview = Boolean(state?.job?.preview_id && state?.stable)
-  const target = reviewing
+  const liveTarget = reviewing
     ? state?.before
     : state?.job && !followLive && state?.stable
       ? state.stable
       : state?.model
-  const { host, view, loadedProject } = useViewport({
+  const target = playbackRevision && playbackModel ? playbackModel : liveTarget
+  const { host, view, loadedProject, meshVersion, getMesh } = useViewport({
     model,
     target,
     state,
@@ -232,13 +319,102 @@ export function Workbench() {
     },
   })
 
+  useEffect(() => {
+    if (!model.id) return
+    const remaining: Array<{ rev: string; resolve: () => void }> = []
+    for (const waiter of loadedRevWaiters.current) {
+      if (waiter.rev === model.id) waiter.resolve()
+      else remaining.push(waiter)
+    }
+    loadedRevWaiters.current = remaining
+  }, [model.id, meshVersion])
+
+  function handleChangeRenderSettings(patch: Partial<RenderSettings>) {
+    setRenderSettings((prev) => {
+      const next = { ...prev, ...patch }
+      view.current?.setRenderSettings(patch)
+      return next
+    })
+  }
+
+  async function handleExportRenderImage() {
+    const scene = view.current
+    if (!scene || !parts.length) return
+    try {
+      const { blob, filename } = await scene.exportRenderImage({ dark: theme === 'studio' })
+      const href = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = href
+      link.download = filename
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      setTimeout(() => URL.revokeObjectURL(href), 1000)
+      toast.success(`已导出渲染图：${filename}`)
+    } catch (e) {
+      notifyError((e as Error).message || '导出渲染图失败')
+    }
+  }
+
+  function waitForRevision(rev: string): Promise<void> {
+    if (modelIdRef.current === rev) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timeout)
+        resolve()
+      }
+      const timeout = window.setTimeout(done, 4500)
+      loadedRevWaiters.current.push({ rev, resolve: done })
+    })
+  }
+
+  async function handleExportVideo() {
+    const scene = view.current
+    if (!scene || !state?.active || !evolutionSteps.length || exportingVideo) return
+    setPlaybackPlaying(false)
+    setExportingVideo(true)
+    setExportProgress({ current: 0, total: evolutionSteps.length })
+    try {
+      const result = await captureEvolutionFramesAndExport({
+        project: state.active,
+        steps: evolutionSteps,
+        selectRevision: (rev) => {
+          const idx = evolutionSteps.findIndex((s) => s.revision === rev)
+          if (idx >= 0) setPlaybackIndex(idx)
+        },
+        waitForRevision,
+        exportRenderImage: (opts) => scene.exportRenderImage(opts),
+        dark: theme === 'studio',
+        onProgress: (current, total) => setExportProgress({ current, total }),
+      })
+      toast.success(`已导出演化视频：${result.filename}（${result.frameCount} 帧）`)
+    } catch (e) {
+      notifyError((e as Error).message || '导出视频失败')
+    } finally {
+      setExportingVideo(false)
+      setExportProgress(null)
+    }
+  }
+
+  const singleSelectedLeaf: Part | null =
+    picks.length === 1 && !byKey.get(picks[0].key)?.children.length
+      ? parts.find((p) => p.key === picks[0].key) || null
+      : null
+  const showAppearance =
+    !!singleSelectedLeaf &&
+    !measuring &&
+    !reviewing &&
+    !playbackRevision &&
+    appearanceDismissed !== singleSelectedLeaf.key
+
   const canSend =
     !!state &&
     !reviewing &&
+    !playbackRevision &&
     !loading &&
     (id === state.model.id || id === state.stable?.id) &&
     loadedProject.current === state.active
-  const ready = !!state && !reviewing && !loading && (id || null) === head && model.complete
+  const ready = !!state && !reviewing && !playbackRevision && !loading && (id || null) === head && model.complete
   const showChecks = !!(id && target?.complete && !measuring)
   const checks = target?.id === id ? target.checks : null
   const issue =
@@ -531,26 +707,69 @@ export function Workbench() {
                   <Scan />
                 </Tool>
               )}
+              {singleSelectedLeaf && !reviewing && !playbackRevision && (
+                <Tool
+                  title="编辑零件材质与颜色"
+                  active={showAppearance}
+                  onClick={() =>
+                    setAppearanceDismissed(showAppearance ? singleSelectedLeaf.key : '')
+                  }
+                >
+                  <Palette />
+                </Tool>
+              )}
               <Tool title="清除选择" shortcut="Esc" onClick={clear}>
                 <X />
               </Tool>
             </div>
           )}
-          <ActionTimelineHUD
-            job={state?.job || null}
-            timeline={state?.timeline}
-            parts={parts}
-            followLive={followLive}
-            canToggleFollow={hasLivePreview}
-            onToggleFollow={() => setFollowLive((v) => !v)}
-            onFocusPart={(key) => {
-              inspect(null)
-              setIssue(undefined)
-              setHidden((old) => old.filter((k) => k !== key))
-              setSelected([{ key }])
-              requestAnimationFrame(() => view.current?.fit('focus'))
-            }}
-          />
+          {showAppearance && singleSelectedLeaf && state?.active && id && (
+            <div
+              style={{
+                position: 'absolute',
+                left: 'calc(var(--left-offset, 0px) + 12px)',
+                bottom: 42,
+                zIndex: 15,
+                width: 272,
+                maxWidth: 'calc(100vw - 24px)',
+              }}
+            >
+              <AppearancePanel
+                part={singleSelectedLeaf}
+                project={state.active}
+                version={id}
+                disabled={pending || reviewing || !!playbackRevision}
+                onApplied={(updatedPart) => {
+                  const nextParts = model.parts.map((p) => (p.key === updatedPart.key ? updatedPart : p))
+                  view.current?.syncPartAppearances(nextParts)
+                  setModel((prev) => ({ ...prev, parts: nextParts }))
+                }}
+                onClose={() => setAppearanceDismissed(singleSelectedLeaf.key)}
+                onError={notifyError}
+              />
+            </div>
+          )}
+          {evolutionOpen && evolutionSteps.length > 0 && (
+            <EvolutionPlayer
+              steps={evolutionSteps}
+              activeIndex={playbackIndex}
+              playing={playbackPlaying}
+              speed={playbackSpeed}
+              exporting={exportingVideo}
+              exportProgress={exportProgress}
+              onSelectIndex={(idx) => {
+                setPlaybackPlaying(false)
+                setPlaybackIndex(idx)
+              }}
+              onTogglePlay={() => setPlaybackPlaying((v) => !v)}
+              onChangeSpeed={setPlaybackSpeed}
+              onExportVideo={() => void handleExportVideo()}
+              onExit={() => {
+                setPlaybackPlaying(false)
+                setEvolutionOpen(false)
+              }}
+            />
+          )}
           <ViewCubeOverlay go={go} back={() => view.current?.nav.back()} />
           <footer className="statusbar">
             <span className="status-hints">
@@ -617,6 +836,20 @@ export function Workbench() {
           toggleProjection={() => view.current?.nav.toggle()}
           fit={() => go('fit')}
           openPalette={() => setPalette(true)}
+          renderSettings={renderSettings}
+          onChangeRenderSettings={handleChangeRenderSettings}
+          onExportRenderImage={() => void handleExportRenderImage()}
+          evolutionCount={evolutionSteps.length}
+          evolutionOpen={evolutionOpen}
+          onToggleEvolution={() => {
+            if (evolutionOpen) {
+              setPlaybackPlaying(false)
+              setEvolutionOpen(false)
+            } else if (evolutionSteps.length > 0) {
+              setPlaybackIndex(evolutionSteps.length - 1)
+              setEvolutionOpen(true)
+            }
+          }}
         />
 
         {/* Floating Resizable Left Assembly & Checks Dock */}
@@ -663,6 +896,9 @@ export function Workbench() {
                         {...{
                           roots,
                           parts,
+                          assembly: model.assembly,
+                          getMesh,
+                          meshVersion,
                           expanded,
                           setExpanded,
                           hidden,

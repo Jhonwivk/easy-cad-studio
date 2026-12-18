@@ -1,21 +1,25 @@
 /** Unified single-tier precision CAD command header. */
-import { useRef } from 'react'
+import { useRef, useState } from 'react'
 import {
   Box,
+  Camera,
+  Check,
   ChevronDown,
   CopyPlus,
   Expand,
+  Film,
   FolderOpen,
   Grid3X3,
   Layers,
   Maximize,
   Moon,
   MousePointer2,
+  Pencil,
   Ruler,
   Scissors,
   Search,
+  SlidersHorizontal,
   Sparkles,
-  Square,
   Sun,
   X,
 } from 'lucide-react'
@@ -27,6 +31,7 @@ import { Files } from '../design/Files'
 import type { SessionControl, Model } from '../design/session'
 import type { ExplosionScope } from '../assembly/tree'
 import type { Part, Section, Style } from '../shared/types'
+import type { RenderSettings } from '../viewport/viewport'
 import type { useSelection } from './useSelection'
 
 const actions = [
@@ -34,9 +39,8 @@ const actions = [
   { value: 'measure', label: '测量', icon: <Ruler />, title: '几何测量 (M)' },
 ] as const
 
-const styles = [
+export const VIEWPORT_STYLES = [
   { value: 'edges', label: '带边', icon: <Box /> },
-  { value: 'shaded', label: '着色', icon: <Square /> },
   { value: 'wire', label: '线框', icon: <Grid3X3 /> },
 ] as const
 
@@ -76,6 +80,12 @@ export function Header({
   toggleProjection,
   fit,
   openPalette,
+  renderSettings,
+  onChangeRenderSettings,
+  onExportRenderImage,
+  evolutionCount,
+  evolutionOpen,
+  onToggleEvolution,
 }: {
   model: Model
   session: SessionControl
@@ -107,22 +117,94 @@ export function Header({
   toggleProjection: () => void
   fit: () => void
   openPalette: () => void
+  renderSettings: RenderSettings
+  onChangeRenderSettings: (patch: Partial<RenderSettings>) => void
+  onExportRenderImage: () => void
+  evolutionCount: number
+  evolutionOpen: boolean
+  onToggleEvolution: () => void
 }) {
   const { multi, setMulti, measuring, changeTool, filter, setFilter } = selection
   const input = useRef<HTMLInputElement>(null)
-  const { busy } = session
+  const { busy, state, act } = session
   const id = model.id
+  const [renaming, setRenaming] = useState(false)
+  const [draftName, setDraftName] = useState('')
+
+  async function submitRename() {
+    const clean = draftName.trim()
+    if (!clean || !state?.active) {
+      setRenaming(false)
+      return
+    }
+    const ok = await act('rename', { project: state.active, title: clean })
+    if (ok) setRenaming(false)
+  }
 
   return (
     <header className="topbar chrome-bar" data-menu="">
       <div className="topbar-left">
-        <button className="brand-trigger" title={model.name} onClick={() => choose('file')}>
-          <EasyCadCubeMark />
-          <span className="brand-name">EasyCAD</span>
-          <span className="slash">/</span>
-          <span className="doc-name">{model.name}</span>
-          <ChevronDown />
-        </button>
+        {renaming ? (
+          <form
+            className="brand-trigger"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void submitRename()
+            }}
+          >
+            <EasyCadCubeMark />
+            <input
+              type="text"
+              aria-label="重命名当前工程"
+              autoFocus
+              value={draftName}
+              onChange={(e) => setDraftName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setRenaming(false)
+              }}
+              style={{
+                width: 136,
+                height: 22,
+                padding: '0 6px',
+                fontSize: 12,
+                borderRadius: 4,
+                border: '1px solid var(--accent)',
+                background: 'var(--slot)',
+                color: 'var(--ink)',
+              }}
+            />
+            <button type="submit" title="保存工程名" aria-label="保存工程名">
+              <Check />
+            </button>
+            <button type="button" title="取消重命名" aria-label="取消重命名" onClick={() => setRenaming(false)}>
+              <X />
+            </button>
+          </form>
+        ) : (
+          <>
+            <button className="brand-trigger" title={model.name} onClick={() => choose('file')}>
+              <EasyCadCubeMark />
+              <span className="brand-name">EasyCAD</span>
+              <span className="slash">/</span>
+              <span className="doc-name">{model.name}</span>
+              <ChevronDown />
+            </button>
+            {state?.active && (
+              <Tool
+                title="重命名当前工程"
+                onClick={() => {
+                  setMenu('')
+                  setDraftName(
+                    state.projects.find((p) => p.id === state.active)?.name || model.name || '',
+                  )
+                  setRenaming(true)
+                }}
+              >
+                <Pencil />
+              </Tool>
+            )}
+          </>
+        )}
         {menu === 'file' && (
           <Files
             visibleId={id}
@@ -186,7 +268,7 @@ export function Header({
         )}
         <em />
         <SegmentedPill
-          options={styles}
+          options={VIEWPORT_STYLES}
           ariaLabel="显示样式"
           className="styles"
           value={style}
@@ -209,6 +291,28 @@ export function Header({
         </Tool>
         <Tool title="适应窗口" shortcut="F" className="fit" onClick={fit}>
           <Maximize />
+        </Tool>
+        <Tool
+          title="实时渲染设置"
+          active={menu === 'render'}
+          onClick={() => choose('render')}
+        >
+          <SlidersHorizontal />
+        </Tool>
+        <Tool
+          title="导出渲染图"
+          disabled={!parts.length}
+          onClick={onExportRenderImage}
+        >
+          <Camera />
+        </Tool>
+        <Tool
+          title="演化回放 / 导出视频"
+          disabled={!evolutionCount}
+          active={evolutionOpen}
+          onClick={onToggleEvolution}
+        >
+          <Film />
         </Tool>
 
         {menu === 'section' && cut && (
@@ -255,6 +359,48 @@ export function Header({
                 </button>
               ))}
             </div>
+          </div>
+        )}
+        {menu === 'render' && (
+          <div className="popover" style={{ width: 248, padding: 12, display: 'grid', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <SlidersHorizontal style={{ width: 14, height: 14 }} />
+              <strong style={{ fontSize: 12 }}>实时渲染设置</strong>
+              <i style={{ flex: 1 }} />
+              <Tool title="关闭渲染设置" onClick={() => setMenu('')}>
+                <X />
+              </Tool>
+            </div>
+            <label style={{ display: 'grid', gap: 4, fontSize: 11.5 }}>
+              <span>曝光 ({renderSettings.exposure.toFixed(2)})</span>
+              <input
+                type="range"
+                min={0.4}
+                max={2.2}
+                step={0.05}
+                value={renderSettings.exposure}
+                onChange={(e) => onChangeRenderSettings({ exposure: Number(e.target.value) })}
+              />
+            </label>
+            <label style={{ display: 'grid', gap: 4, fontSize: 11.5 }}>
+              <span>环境反射 ({renderSettings.envIntensity.toFixed(2)})</span>
+              <input
+                type="range"
+                min={0}
+                max={2.5}
+                step={0.05}
+                value={renderSettings.envIntensity}
+                onChange={(e) => onChangeRenderSettings({ envIntensity: Number(e.target.value) })}
+              />
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5 }}>
+              <span>接触阴影</span>
+              <input
+                type="checkbox"
+                checked={renderSettings.shadows}
+                onChange={(e) => onChangeRenderSettings({ shadows: e.target.checked })}
+              />
+            </label>
           </div>
         )}
       </div>
