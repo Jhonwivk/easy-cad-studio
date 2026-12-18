@@ -71,6 +71,8 @@ export type DmuDisassemblyPart = {
   key: string
   grounded: boolean
   extractable: boolean
+  sequence_step?: number | null
+  prerequisite_parts?: string[]
   best_direction: Point | null
   clearance_travel_mm: number | null
   origin: Point
@@ -81,6 +83,7 @@ export type DmuDisassemblyResult = {
   parts: DmuDisassemblyPart[]
   all_extractable: boolean
   trapped_parts: string[]
+  disassembly_sequence?: Array<{ step: number; keys: string[] }>
 }
 
 export type DmuDynamicsPoint = {
@@ -120,10 +123,23 @@ export type DmuDynamicsResult = {
   error?: string
 }
 
+export type DmuProgress = {
+  phase?: string
+  stage?: string
+  joint?: number
+  label?: string
+  value?: number
+  unit?: string
+  samples?: number
+  fraction?: number
+  detail?: string
+}
+
 export type DmuReport = {
-  status: 'done' | 'partial' | 'not_run' | 'error'
+  status: 'done' | 'partial' | 'not_run' | 'running' | 'cancelled' | 'error'
   version?: string
   generated_at?: number
+  progress?: DmuProgress | null
   diagnosis?: MechanismDiagnosis | null
   sweeps?: DmuSweepResult[]
   disassembly?: DmuDisassemblyResult | null

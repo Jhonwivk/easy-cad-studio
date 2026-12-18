@@ -378,3 +378,156 @@ def test_exudyn_closed_loop_four_bar_dynamics_solves_without_redundancy_singular
     assert abs(dyn["peak_torque_nmm"]) > 0.0
     assert dyn["peak_bearing_force_n"] > 0.0
 
+
+def test_clevis_pinless_auto_mating_infers_coaxial_revolute():
+    """Verify pure B-Rep contact graph infers coaxial revolute joint on pinless clevis ears (axial gap 6mm)."""
+    # Clevis bracket with two ears at x in [-26, -16] and [16, 26], bore along X at (0, 0, 20) R=6
+    ear_l = Box(10, 30, 30).moved(Location((-21, 0, 20)))
+    ear_r = Box(10, 30, 30).moved(Location((21, 0, 20)))
+    bridge = Box(52, 30, 10).moved(Location((0, 0, 5)))
+    bore = Cylinder(6, 70).moved(Location((0, 0, 20), (0, 90, 0)))
+    clevis = (bridge + ear_l + ear_r) - bore
+
+    # Central tang with width 20 (x in [-10, 10]) -> 6 mm axial gap on both sides, matching bore R=6
+    tang = Box(20, 60, 24).moved(Location((0, 20, 20))) - Cylinder(6, 30).moved(Location((0, 0, 20), (0, 90, 0)))
+
+    inferred = infer_assembly_relations({"p1": clevis, "p2": tang})
+    assert inferred["grounded"] == ["p1"]
+    rev = [j for j in inferred["joints"] if j["kind"] == "revolute"]
+    assert len(rev) == 1
+    assert np.allclose(rev[0]["origin"], [0.0, 0.0, 20.0], atol=0.5)
+    assert abs(abs(rev[0]["axis"][0]) - 1.0) < 1e-4
+    assert rev[0]["evidence"][0]["kind"] == "coaxial_clevis"
+
+
+def test_disassembly_onion_peel_multi_step_sequence():
+    """Verify onion-peel DFA extracts outer cap in step 1 and previously blocked inner block in step 2."""
+    # Open-top U-pocket base (grounded) holding inner_part, closed on top by removable cap
+    base_outer = Box(60, 60, 40).moved(Location((0, 0, 20)))
+    pocket = Box(36, 36, 32).moved(Location((0, 0, 26)))  # open on +Z only
+    base = base_outer - pocket
+    inner = Box(28, 28, 20).moved(Location((0, 0, 22)))  # blocked on +-X, +-Y, -Z by base, and +Z by cap
+    cap = Box(60, 60, 8).moved(Location((0, 0, 45)))  # 1mm above base top -> extractable +Z in wave 1
+
+    dfa = check_disassembly(
+        {"base": base, "inner": inner, "cap": cap},
+        {"grounded": ["base"]},
+    )
+    assert dfa["all_extractable"] is True
+    assert dfa["trapped_parts"] == []
+    by_key = {p["key"]: p for p in dfa["parts"]}
+    assert by_key["cap"]["sequence_step"] == 1
+    assert by_key["inner"]["sequence_step"] == 2
+    assert "cap" in by_key["inner"]["prerequisite_parts"]
+    assert [w["step"] for w in dfa["disassembly_sequence"]] == [1, 2, 3]
+
+
+def test_sim_sandbox_free_library_channel_runs_custom_exudyn_and_publishes_dmu(tmp_path: Path):
+    """Verify `easycad sim` runs arbitrary Exudyn/NumPy scripts inside SandboxRunner and publishes DMU artifacts."""
+    from studio.design.tools import ToolSession
+
+    ident = "s" * 32
+    model_code = """
+from build123d import Box, Location
+base = Box(60, 40, 10).moved(Location((0, 0, 5)))
+mass = Box(20, 20, 20).moved(Location((0, 0, 30)))
+show("base", base, "基座", material="steel")
+show("mass", mass, "质量块", material="aluminum")
+"""
+    SandboxRunner().run(model_code, tmp_path / ident, Event(), design=True)
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    sim_script = work_dir / "spring_sim.py"
+    sim_script.write_text(
+        """
+import exudyn as exu
+from exudyn.utilities import ObjectGround, NodePoint, ObjectMassPoint, MarkerNodePosition, MarkerBodyPosition, CartesianSpringDamper
+
+SC = exu.SystemContainer()
+mbs = SC.AddSystem()
+o_g = mbs.AddObject(ObjectGround(referencePosition=[0, 0, 0]))
+n_m = mbs.AddNode(NodePoint(referenceCoordinates=[0, 0, 0.1]))
+mbs.AddObject(ObjectMassPoint(physicsMass=2.0, nodeNumber=n_m))
+m0 = mbs.AddMarker(MarkerBodyPosition(bodyNumber=o_g, localPosition=[0, 0, 0]))
+m1 = mbs.AddMarker(MarkerNodePosition(nodeNumber=n_m))
+mbs.AddObject(CartesianSpringDamper(markerNumbers=[m0, m1], stiffness=[0, 0, 1000.0], damping=[0, 0, 10.0], offset=[0, 0, 0.1]))
+mbs.Assemble()
+sim = exu.SimulationSettings()
+sim.solutionSettings.writeSolutionToFile = False
+sim.timeIntegration.endTime = 0.1
+sim.timeIntegration.numberOfSteps = 20
+mbs.SolveDynamic(sim)
+z_end = float(mbs.GetNodeOutput(n_m, exu.OutputVariableType.Position)[2])
+print(f"z_end={z_end:.4f}")
+save_dmu_mesh(SHAPES["mass"], "env-spring.json")
+publish_dmu({"status": "done", "custom_spring_z_m": round(z_end, 5)})
+RESULT = {"z_end_m": round(z_end, 5), "parts": sorted(SHAPES.keys())}
+""",
+        encoding="utf-8",
+    )
+
+    (work_dir / "model.py").write_text(model_code, encoding="utf-8")
+    session = ToolSession(
+        root=tmp_path,
+        work=work_dir,
+        context={"revision": ident},
+        initial_source=model_code,
+        original=None,
+        stop=Event(),
+        progress=lambda *a, **kw: None,
+        initial_revision=ident,
+    )
+    try:
+        out = session.dispatch("sim", {"targets": ["spring_sim.py"]})
+    finally:
+        session.close()
+    assert out["ok"] is True
+    assert out["result"]["parts"] == ["base", "mass"]
+    assert abs(out["result"]["z_end_m"] - 0.1) < 1e-4
+    assert "z_end=" in out["stdout"]
+    assert out["dmu_published"] is True
+    assert "env-spring.json" in out["meshes"]
+    assert (tmp_path / ident / "dmu" / "dmu_report.json").is_file()
+    assert (tmp_path / ident / "dmu" / "env-spring.json").is_file()
+
+
+def test_dmu_cancel_and_running_progress_endpoint(tmp_path: Path, monkeypatch):
+    """Verify GET /api/dmu/report returns live progress while active and POST /api/dmu/cancel trips the event."""
+    monkeypatch.setattr(ws, "ROOT", tmp_path)
+    monkeypatch.setattr(ws, "job", None)
+    monkeypatch.setattr(ws, "active_dmu", {})
+    ws.stop.clear()
+
+    ident = "c" * 32
+    SandboxRunner().run('from build123d import Box\nshow("b", Box(20, 20, 20), "块")\n', tmp_path / ident, Event(), design=True)
+    proj = ws.blank("取消测试", custom_name=True)
+    proj["versions"].append({"id": ident, "name": "v1"})
+    proj["current"] = ident
+    ws.write_json(tmp_path / "state.json", {"active": "pc", "projects": {"pc": proj}})
+
+    with TestClient(server, base_url="http://localhost", headers={"X-EasyCAD": "1"}) as client:
+        r_idle = client.post("/api/dmu/cancel", json={"project": "pc", "version": ident})
+        assert r_idle.status_code == 200
+        assert r_idle.json()["cancelled"] is False
+
+        ev = Event()
+        ws.active_dmu[ident] = {
+            "cancel": ev,
+            "progress": {"phase": "dmu", "stage": "sweep", "samples": 12, "detail": "扫掠中 12 帧"},
+        }
+        try:
+            r_prog = client.get("/api/dmu/report", params={"project": "pc", "version": ident})
+            assert r_prog.status_code == 200
+            body = r_prog.json()
+            assert body["status"] == "running"
+            assert body["progress"]["samples"] == 12
+
+            r_cancel = client.post("/api/dmu/cancel", json={"project": "pc", "version": ident})
+            assert r_cancel.status_code == 200
+            assert r_cancel.json()["cancelled"] is True
+            assert ev.is_set() is True
+        finally:
+            ws.active_dmu.pop(ident, None)
+
+

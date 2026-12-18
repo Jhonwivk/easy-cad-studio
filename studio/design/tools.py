@@ -99,6 +99,16 @@ TOOL_SPECS: dict[str, dict] = {
         "output": "revision, path, views, parts, overlaps_highlighted, width, height, bounds_mm",
         "example": "easycad render --views iso,front,top --overlaps --out check.png",
     },
+    "sim": {
+        "summary": "在隔离沙箱中自由运行自定义工程仿真脚本（直接调用 build123d/OCP/casadi/coal/exudyn/scipy/numpy），并可选通过 publish_dmu() / save_dmu_mesh() 将结果曲线与三维包络挂回工作台展示。",
+        "usage": "easycad sim SCRIPT.py",
+        "args": {
+            "SCRIPT.py": "工作目录内的 Python 脚本文件名（禁止路径穿越）",
+        },
+        "units": "mm / deg / N / N·mm / kg（按脚本约定并在 RESULT 中标明单位与假设）",
+        "output": "revision, stdout, result, dmu_published, meshes",
+        "example": "easycad sim wheel_rate.py",
+    },
     "dmu": {
         "summary": "受控执行工业级 DMU 核验（雅可比 DOF/死点诊断、零漏报扫掠与二分撞停、纯 B-Rep 自动配副、DFA 拆装通道、Exudyn 动力学载荷）。仅在用户明确要求或确认后调用。",
         "usage": "easycad dmu (--diagnose | --verify [--joint N] [--min-gap MM] [--find-stop] [--envelope] | --infer | --disassembly [--part KEY] | --dynamics --joint N [--rpm 60] [--torque 500] [--gravity 0,0,-9806.65])",
@@ -1397,6 +1407,61 @@ class ToolSession:
         res = SandboxRunner().run("", out, self.stop, inspection=(files, {"targets": [], "dmu": dmu_spec}))
         return {"revision": ident, **res}
 
+    def sim(self, *, script: str) -> dict:
+        import shutil
+
+        if not script or "/" in script or "\\" in script or not script.endswith(".py"):
+            raise ValueError("sim 需要工作目录内的普通 .py 脚本名（如 wheel_rate.py）")
+        script_path = self.work / script
+        if script_path.is_symlink() or not script_path.is_file():
+            raise ValueError(f"找不到仿真脚本: {script}")
+        if script_path.stat().st_size > 1_000_000:
+            raise ValueError("仿真脚本过大")
+        code = script_path.read_text(encoding="utf-8")
+        ident, report = self._active_revision(auto_build=True)
+        parts = [p for p in report.get("parts") or [] if p.get("role", "solid") == "solid"]
+        if not parts:
+            raise ValueError("当前版本没有可仿真的实体零件")
+        geo = _geometry_dir(self.root, ident)
+        files = {p["key"]: geo / f"p-{p['key']}.brep" for p in parts}
+        out = Path(self._scratch.name) / f"sim-{uuid4().hex[:10]}"
+        spec = {
+            "targets": [],
+            "sim": {
+                "source": code,
+                "assembly": report.get("assembly") or {},
+                "report": {
+                    "parts": report.get("parts") or [],
+                    "assembly": report.get("assembly"),
+                },
+            },
+        }
+        res = SandboxRunner().run("", out, self.stop, inspection=(files, spec))
+        published = False
+        meshes = list(res.get("meshes") or [])
+        if res.get("dmu_report") or meshes:
+            dmu_dir = self.root / ident / "dmu"
+            dmu_dir.mkdir(parents=True, exist_ok=True)
+            for mname in meshes:
+                src = out / "geometry" / mname
+                if src.is_file():
+                    shutil.copy2(src, dmu_dir / mname)
+            if isinstance(res.get("dmu_report"), dict):
+                rep_doc = dict(res["dmu_report"])
+                rep_doc.setdefault("status", "done")
+                rep_doc["version"] = ident
+                rep_doc["generated_at"] = round(time.time(), 3)
+                write_json(dmu_dir / "dmu_report.json", rep_doc)
+                published = True
+        return {
+            "revision": ident,
+            "script": script,
+            "stdout": res.get("stdout", ""),
+            "result": res.get("result"),
+            "dmu_published": published,
+            "meshes": meshes,
+        }
+
     def dispatch(self, cmd: str, params: dict) -> dict:
         if cmd == "build":
             return {"ok": True, **self.build(force=bool(params.get("force", False)))}
@@ -1456,6 +1521,10 @@ class ToolSession:
                     out=str(params.get("out", "preview.png")),
                 ),
             }
+        if cmd == "sim":
+            targets = params.get("targets") or []
+            script_name = str(params.get("script") or (targets[0] if targets else "")).strip()
+            return {"ok": True, **self.sim(script=script_name)}
         if cmd == "dmu":
             return {
                 "ok": True,

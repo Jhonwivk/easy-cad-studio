@@ -410,12 +410,13 @@ export function Workbench() {
   }, [id, state?.active])
 
   const activeDmu: DmuReport | null = dmuReportLocal?.version === id ? dmuReportLocal : model.dmu || null
+  const isDmuRunning = dmuRunning || activeDmu?.status === 'running'
 
   async function handleRunDmu(opts: DmuRunOptions) {
-    if (!state?.active || !id || dmuRunning) return
+    if (!state?.active || !id || isDmuRunning) return
     setDmuRunning(true)
     try {
-      const res = await json<{ ok: boolean; report: DmuReport }>('/api/dmu/run', {
+      const res = await json<{ ok: boolean; cancelled?: boolean; report?: DmuReport }>('/api/dmu/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
         body: JSON.stringify({
@@ -429,7 +430,9 @@ export function Workbench() {
           dynamics: opts.dynamics ?? null,
         }),
       })
-      if (res.report) {
+      if (res.cancelled) {
+        toast('已停止 DMU 计算')
+      } else if (res.report) {
         setDmuReportLocal(res.report)
         if (res.report.sweeps?.length && model.assembly?.joints.length) {
           const firstSw = res.report.sweeps[0]
@@ -445,6 +448,20 @@ export function Workbench() {
       notifyError((e as Error).message || 'DMU 核验失败')
     } finally {
       setDmuRunning(false)
+    }
+  }
+
+  async function handleCancelDmu() {
+    if (!state?.active || !id) return
+    try {
+      await json('/api/dmu/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
+        body: JSON.stringify({ project: state.active, version: id }),
+      })
+      toast('正在停止 DMU 求解…')
+    } catch (e) {
+      notifyError((e as Error).message || '停止 DMU 失败')
     }
   }
 
@@ -553,13 +570,44 @@ export function Workbench() {
             travel: p.clearance_travel_mm,
           }))
         : null
+    const jointGizmo =
+      inspection &&
+      activeJointIdx >= 0 &&
+      (inspection.link.kind === 'revolute' || inspection.link.kind === 'slider') &&
+      inspection.link.origin &&
+      inspection.link.axis
+        ? {
+            kind: inspection.link.kind as 'revolute' | 'slider',
+            origin: inspection.link.origin,
+            axis: inspection.link.axis,
+            limits:
+              inspection.link.limits ||
+              (inspection.link.kind === 'revolute' ? ([-90, 90] as [number, number]) : ([-25, 25] as [number, number])),
+            value: inspection.value,
+            hardStops: activeSweep?.hard_stops?.map((h) => h.value) || [],
+          }
+        : null
+    const clearanceLabel =
+      closestSample && (closestSample.has_collision || closestSample.min_distance_mm != null)
+        ? {
+            text: closestSample.has_collision
+              ? `干涉 ${closestSample.overlaps[0]?.overlap_mm3?.toFixed(2) ?? ''} mm³`
+              : `d_min = ${closestSample.min_distance_mm!.toFixed(2)} mm`,
+            collision: closestSample.has_collision,
+            point: closestSample.has_collision
+              ? activeSweep?.hard_stops?.[0]?.contact_point_mm || closestSample.nearest_points_mm?.[0]
+              : undefined,
+          }
+        : null
     scene.showDmuOverlay({
       envelopeUrl,
       overlapUrl,
       nearestPoints: closestSample?.nearest_points_mm || null,
+      clearanceLabel,
+      jointGizmo,
       dfaArrows,
     })
-  }, [id, inspection?.id, inspection?.value, activeSweep, activeDmu, dmuEnvelopeVisible, dmuDfaVisible])
+  }, [id, inspection?.id, inspection?.value, activeJointIdx, activeSweep, activeDmu, dmuEnvelopeVisible, dmuDfaVisible])
 
   const singleSelectedLeaf: Part | null =
     picks.length === 1 && !byKey.get(picks[0].key)?.children.length
@@ -942,7 +990,7 @@ export function Workbench() {
                 value={inspection.value}
                 sweep={activeSweep}
                 dynamics={activeDynamics}
-                runningDmu={dmuRunning}
+                runningDmu={isDmuRunning}
                 envelopeVisible={dmuEnvelopeVisible}
                 partLabel={partLabel}
                 onChangeValue={(val) => void jumpToJointPose(activeJointIdx, val)}
@@ -1106,8 +1154,9 @@ export function Workbench() {
                   run={() => void act('geometry/check')}
                   choose={referenceCheck}
                   label={partLabel}
-                  dmuRunning={dmuRunning}
+                  dmuRunning={isDmuRunning}
                   onRunDmu={(opts) => void handleRunDmu(opts)}
+                  onCancelDmu={() => void handleCancelDmu()}
                   onJumpPose={(jIdx, val) => void jumpToJointPose(jIdx, val)}
                   dfaOverlayVisible={dmuDfaVisible}
                   onToggleDfaOverlay={() => setDmuDfaVisible((v) => !v)}
@@ -1168,8 +1217,9 @@ export function Workbench() {
                       }
                     }}
                     disabled={measuring || pending || !model.complete || reviewing}
-                    dmuRunning={dmuRunning}
+                    dmuRunning={isDmuRunning}
                     onRunDmu={(opts) => void handleRunDmu(opts)}
+                    onCancelDmu={() => void handleCancelDmu()}
                     onInferDmu={handleInferDmu}
                     onConfirmRelations={handleConfirmDmuRelations}
                   />
@@ -1300,6 +1350,34 @@ export function Workbench() {
             setPanel(measuring || !panel)
           }}
           onOpenStep={() => document.querySelector<HTMLInputElement>('header input[type="file"]')?.click()}
+          onDmuInfer={parts.length >= 2 && id ? () => void handleInferDmu() : undefined}
+          onDmuSweep={
+            model.assembly?.joints?.length && id
+              ? () => {
+                  setTree(true)
+                  setChecksOpen(true)
+                  void handleRunDmu({ sweep: true, find_stop: true, envelope: true })
+                }
+              : undefined
+          }
+          onDmuDisassembly={
+            parts.length >= 2 && id
+              ? () => {
+                  setTree(true)
+                  setChecksOpen(true)
+                  void handleRunDmu({ sweep: false, disassembly: true })
+                }
+              : undefined
+          }
+          onDmuDynamics={
+            model.assembly?.joints?.length && id
+              ? () => {
+                  setTree(true)
+                  setChecksOpen(true)
+                  void handleRunDmu({ sweep: false, dynamics: { rpm: 30 } })
+                }
+              : undefined
+          }
         />
 
         <Toaster position="bottom-center" theme={theme === 'studio' ? 'dark' : 'light'} richColors closeButton />

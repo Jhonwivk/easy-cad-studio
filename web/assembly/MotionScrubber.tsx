@@ -84,8 +84,27 @@ export function MotionScrubber({
 }: MotionScrubberProps) {
   const [playing, setPlaying] = useState(false)
   const [snapEnabled, setSnapEnabled] = useState(true)
+  const [altHeld, setAltHeld] = useState(false)
   const [showLoadCurve, setShowLoadCurve] = useState(false)
   const [snappedStop, setSnappedStop] = useState<DmuHardStop | null>(null)
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') setAltHeld(true)
+    }
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') setAltHeld(false)
+    }
+    const onBlur = () => setAltHeld(false)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [])
 
   const [lo, hi] = range
   const span = Math.max(1e-6, hi - lo)
@@ -420,9 +439,9 @@ export function MotionScrubber({
             max={hi}
             step={stepSize}
             value={value}
-            onChange={(e) => handleSliderInput(Number(e.target.value), false)}
+            onChange={(e) => handleSliderInput(Number(e.target.value), altHeld)}
             onMouseMove={(e) => {
-              if (e.buttons === 1 && e.altKey) {
+              if (e.buttons === 1 && (e.altKey || altHeld)) {
                 handleSliderInput(Number((e.target as HTMLInputElement).value), true)
               }
             }}
@@ -501,7 +520,7 @@ export function MotionScrubber({
               }}
             >
               <Magnet style={{ width: 11, height: 11 }} />
-              吸附
+              {altHeld ? 'Alt 越界' : '吸附'}
             </button>
             {sweep.envelope_mesh && (
               <button

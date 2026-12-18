@@ -178,3 +178,75 @@ test('AssistantMarkdown renders embedded DMU prompt card and clickable @pose cap
   assert.match(html, /含拆装通道检查/)
   assert.match(html, /含驱动力矩分析/)
 })
+
+test('ChecksPanel renders live DMU progress with cancel button and multi-step DFA sequence', async () => {
+  const resultsMod = await loadTsx('web/checks/results.ts')
+  const { ChecksPanel } = await loadTsx('web/checks/ChecksPanel.tsx', {
+    './results': resultsMod,
+    './checks.css': {},
+  })
+  const noop = () => {}
+
+  const runningHtml = renderToStaticMarkup(
+    React.createElement(ChecksPanel, {
+      model: {
+        id: 'rev1',
+        name: 'test',
+        parts: [{ key: 'a', label: '底座', color: '#888', box: [0, 0, 0, 10, 10, 10], role: 'solid' }],
+        roots: [],
+        complete: true,
+        dmu: {
+          status: 'running',
+          progress: { stage: 'sweep', detail: '扫掠 主摆臂 @ 12.00deg（已采 24 帧）' },
+        },
+      },
+      open: true,
+      toggle: noop,
+      run: noop,
+      choose: noop,
+      label: (k) => k,
+      dmuRunning: true,
+      onCancelDmu: noop,
+    }),
+  )
+  assert.match(runningHtml, /data-dmu-running=""/)
+  assert.match(runningHtml, /已采 24 帧/)
+  assert.match(runningHtml, /data-dmu-cancel=""/)
+  assert.match(runningHtml, /停止 DMU 计算/)
+
+  const seqHtml = renderToStaticMarkup(
+    React.createElement(ChecksPanel, {
+      model: {
+        id: 'rev1',
+        name: 'test',
+        parts: [
+          { key: 'cap', label: '上盖', color: '#888', box: [0, 0, 0, 10, 10, 10], role: 'solid' },
+          { key: 'inner', label: '内芯', color: '#888', box: [0, 0, 0, 10, 10, 10], role: 'solid' },
+        ],
+        roots: [],
+        complete: true,
+        dmu: {
+          status: 'done',
+          sweeps: [],
+          dynamics: [],
+          disassembly: {
+            parts: [],
+            all_extractable: true,
+            trapped_parts: [],
+            disassembly_sequence: [
+              { step: 1, keys: ['cap'] },
+              { step: 2, keys: ['inner'] },
+            ],
+          },
+        },
+      },
+      open: true,
+      toggle: noop,
+      run: noop,
+      choose: noop,
+      label: (k) => (k === 'cap' ? '上盖' : '内芯'),
+    }),
+  )
+  assert.match(seqHtml, /data-dmu-dfa-sequence=""/)
+  assert.match(seqHtml, /① 上盖 → ② 内芯/)
+})

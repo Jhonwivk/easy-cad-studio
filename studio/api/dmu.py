@@ -52,6 +52,12 @@ class DynamicsConfig(BaseModel):
     samples: int = Field(default=17, ge=3, le=61)
 
 
+class DmuCancelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project: str
+    version: str
+
+
 class DmuRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project: str
@@ -129,14 +135,49 @@ def _run_dmu_sync(version: str, report: dict, files: dict[str, Path], req: DmuRu
     }
     dmu_dir = ws.ROOT / version / "dmu"
     dmu_dir.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="easycad-dmu-run-") as tmp:
-        out = Path(tmp) / "run"
-        result = SandboxRunner().run("", out, Event(), inspection=(files, {"targets": [], "dmu": dmu_spec}))
-        geo_out = out / "geometry"
-        if geo_out.is_dir():
-            for child in geo_out.iterdir():
-                if child.is_file() and _DMU_MESH_RE.fullmatch(child.name):
-                    shutil.copy2(child, dmu_dir / child.name)
+    cancel_ev = Event()
+    with ws.lock:
+        if version in ws.active_dmu:
+            raise HTTPException(409, "当前版本已有正在进行的 DMU 任务")
+        ws.active_dmu[version] = {
+            "cancel": cancel_ev,
+            "progress": {"phase": "dmu", "stage": "starting", "detail": "正在启动 DMU 求解…"},
+        }
+    ws.notify("state")
+
+    def on_publish(payload: dict[str, Any]) -> None:
+        if isinstance(payload, dict) and payload.get("phase") == "dmu":
+            with ws.lock:
+                entry = ws.active_dmu.get(version)
+                if entry is not None:
+                    entry["progress"] = dict(payload)
+            ws.notify("state")
+
+    try:
+        with TemporaryDirectory(prefix="easycad-dmu-run-") as tmp:
+            out = Path(tmp) / "run"
+            try:
+                result = SandboxRunner().run(
+                    "",
+                    out,
+                    cancel_ev,
+                    publish=on_publish,
+                    inspection=(files, {"targets": [], "dmu": dmu_spec}),
+                )
+            except RuntimeError:
+                if cancel_ev.is_set():
+                    return {"status": "cancelled", "cancelled": True, "version": version}
+                raise
+            geo_out = out / "geometry"
+            if geo_out.is_dir():
+                for child in geo_out.iterdir():
+                    if child.is_file() and _DMU_MESH_RE.fullmatch(child.name):
+                        shutil.copy2(child, dmu_dir / child.name)
+    finally:
+        with ws.lock:
+            ws.active_dmu.pop(version, None)
+        ws.notify("state")
+
     result["version"] = version
     result["generated_at"] = round(time.time(), 3)
     write_json(dmu_dir / "dmu_report.json", result)
@@ -200,7 +241,20 @@ def dmu_confirm_relations(req: DmuConfirmRelationsRequest):
 async def dmu_run(req: DmuRunRequest):
     _, report, files = _resolve_revision(req.project, req.version)
     result = await run_in_threadpool(_run_dmu_sync, req.version, report, files, req)
+    if result.get("cancelled"):
+        return {"ok": False, "cancelled": True, "version": req.version}
     return {"ok": True, "report": result}
+
+
+@router.post("/api/dmu/cancel")
+def dmu_cancel(req: DmuCancelRequest):
+    _resolve_revision(req.project, req.version)
+    with ws.lock:
+        entry = ws.active_dmu.get(req.version)
+        if entry is not None:
+            entry["cancel"].set()
+            return {"ok": True, "cancelled": True, "version": req.version}
+    return {"ok": True, "cancelled": False, "version": req.version}
 
 
 @router.get("/api/dmu/report")

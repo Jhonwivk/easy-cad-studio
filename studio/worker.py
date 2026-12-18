@@ -17,6 +17,11 @@ def main():
     # Import trusted modules before isolation. A review dependency cannot block
     # a design worker or an imported STEP from opening.
     if Path("../inspect.json").is_file():
+        import casadi  # noqa: F401
+        import coal  # noqa: F401
+        import exudyn  # noqa: F401
+        import exudyn.utilities  # noqa: F401
+
         import studio.assembly.contact_graph  # noqa: F401
         import studio.assembly.disassembly  # noqa: F401
         import studio.assembly.dynamics  # noqa: F401

@@ -6,6 +6,8 @@ envelope mesh export.
 from __future__ import annotations
 
 import json
+import time
+from collections.abc import Callable
 from itertools import combinations
 from math import inf, isfinite
 from pathlib import Path
@@ -274,6 +276,7 @@ def run_swept_dmu(
     envelope: bool = False,
     out_dir: Path | None = None,
     dynamic_targets: list[dict[str, Any]] | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run zero-FN Lipschitz adaptive swept DMU with Coal broadphase + OCCT exact truth + bisection hard-stop."""
     model = KinematicChainModel(assembly, driver_index=joint_index)
@@ -456,6 +459,30 @@ def run_swept_dmu(
     dq_max = max(dq_min, dq_max)
     eps_safe = 0.02  # mm Lipschitz safety floor
 
+    last_progress = [0.0]
+
+    def emit_progress(q_cur: float, count: int, stage: str = "sweep") -> None:
+        if progress_cb is None:
+            return
+        now = time.monotonic()
+        if now - last_progress[0] < 0.25 and stage == "sweep":
+            return
+        last_progress[0] = now
+        frac = max(0.0, min(1.0, (q_cur - lo) / span))
+        progress_cb(
+            {
+                "phase": "dmu",
+                "stage": stage,
+                "joint": joint_index,
+                "label": joint.get("label") or f"#{joint_index}",
+                "value": round(float(q_cur), 3),
+                "unit": unit,
+                "samples": int(count),
+                "fraction": round(frac, 3),
+                "detail": f"扫掠 {joint.get('label') or f'#{joint_index}'} @ {q_cur:.2f}{unit}（已采 {count} 帧）",
+            }
+        )
+
     def march_direction(start_q: float, end_q: float) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         direction = 1.0 if end_q >= start_q else -1.0
         records: list[dict[str, Any]] = []
@@ -475,6 +502,7 @@ def run_swept_dmu(
                 break
             guess = ev["q_free"]
             records.append(ev)
+            emit_progress(q_cur, len(records))
 
             # Detect first transition from clear -> contact/collision for hard-stop bisection
             d_val = ev["min_distance_mm"]
@@ -482,6 +510,7 @@ def run_swept_dmu(
             if find_stop and hard_stop is None and is_contact and prev_ev is not None:
                 prev_d = prev_ev["min_distance_mm"]
                 if not prev_ev["has_collision"] and (prev_d is None or prev_d > 1e-4):
+                    emit_progress(q_cur, len(records), stage="hard_stop")
                     hard_stop = bisect_hard_stop(prev_ev["value"], ev["value"], prev_ev["q_free"])
 
             prev_ev = ev

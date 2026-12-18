@@ -17,6 +17,7 @@ ROOT = PROJECTS
 lock = RLock()
 data = {}
 job = None
+active_dmu: dict[str, dict] = {}
 last_timeline = None
 stop = Event()
 stream_seq = 0
@@ -319,6 +320,14 @@ def apply_assembly_override(ident: str, report: dict | None) -> dict | None:
 def read_dmu_report(ident: str | None) -> dict | None:
     if not ident:
         return None
+    with lock:
+        running = active_dmu.get(ident)
+        if running is not None:
+            return {
+                "status": "running",
+                "version": ident,
+                "progress": dict(running.get("progress") or {}),
+            }
     path = ROOT / ident / "dmu" / "dmu_report.json"
     if not path.is_file():
         return None

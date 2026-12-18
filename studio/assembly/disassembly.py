@@ -129,25 +129,21 @@ def check_disassembly(
     eye4 = np.eye(4)
 
     grounded = set((assembly or {}).get("grounded") or [])
-    results: list[dict[str, Any]] = []
-    trapped: list[str] = []
 
-    for key in targets:
-        others = [k for k in keys if k != key]
-        o_min = np.min([boxes[k][0] for k in others], axis=0)
-        o_max = np.max([boxes[k][1] for k in others], axis=0)
+    def _test_part_against(key: str, active_others: list[str]) -> tuple[list[float] | None, float | None, list[dict[str, Any]]]:
         p_min, p_max = boxes[key]
-        origin = 0.5 * (p_min + p_max)
+        if not active_others:
+            return [0.0, 0.0, 1.0], 0.0, []
+        o_min = np.min([boxes[k][0] for k in active_others], axis=0)
+        o_max = np.max([boxes[k][1] for k in active_others], axis=0)
         dirs = _candidate_directions(key, assembly)
-
         best_dir: list[float] | None = None
         best_travel: float | None = None
         blocked_details: list[dict[str, Any]] = []
 
         for u in dirs:
             escape = _escape_distance(p_min, p_max, o_min, o_max, u)
-            # Adaptive step march along u using Coal broadphase + OCCT boolean truth
-            s = 0.25  # Start just beyond zero to distinguish sliding contact from blocking wall
+            s = 0.25
             min_step = 0.4
             max_step = max(1.5, escape / 24.0)
             blocked_by_key: str | None = None
@@ -159,10 +155,9 @@ def check_disassembly(
                 it += 1
                 pose_p = np.eye(4)
                 pose_p[:3, 3] = u * s
-                # Compute minimum Coal distance across all other parts
                 min_coal_d = float("inf")
                 near_others: list[str] = []
-                for ok in others:
+                for ok in active_others:
                     cd = coal_pair_distance(coal_metas[key], pose_p, coal_metas[ok], eye4)
                     if cd < min_coal_d:
                         min_coal_d = cd
@@ -182,7 +177,6 @@ def check_disassembly(
 
                 if s >= escape:
                     break
-                # Safe step: never jump across a thin wall when Coal distance is small
                 safe_step = max(min_step, min(max_step, 0.5 * max(0.0, min_coal_d - 0.05)))
                 next_s = min(escape, s + safe_step)
                 if next_s <= s + 1e-9:
@@ -202,25 +196,83 @@ def check_disassembly(
                         "blocked_at_mm": blocked_at_mm,
                     }
                 )
+        return best_dir, best_travel, blocked_details
 
-        extractable = best_dir is not None
-        if not extractable:
-            trapped.append(key)
+    # Onion-peel iterative disassembly sequencing: peel directly extractable parts wave by wave
+    remaining = set(keys)
+    extracted_info: dict[str, dict[str, Any]] = {}
+    initial_blockers: dict[str, set[str]] = {}
+    disassembly_sequence: list[dict[str, Any]] = []
+    removed_so_far: list[str] = []
+    step_no = 0
 
-        results.append(
-            {
-                "key": key,
-                "grounded": key in grounded,
-                "extractable": extractable,
-                "best_direction": best_dir,
-                "clearance_travel_mm": best_travel,
+    while True:
+        step_no += 1
+        # Peel non-grounded parts first so grounded base stays as fixture; peel grounded last if requested
+        pool = [k for k in sorted(remaining) if k not in grounded]
+        if not pool:
+            pool = sorted(remaining)
+        if not pool:
+            break
+        wave_keys: list[str] = []
+        wave_data: dict[str, tuple[list[float] | None, float | None, list[dict[str, Any]]]] = {}
+        for k in pool:
+            others = [ok for ok in sorted(remaining) if ok != k]
+            bdir, btravel, bdetails = _test_part_against(k, others)
+            if step_no == 1:
+                initial_blockers[k] = {d["blocker"] for d in bdetails}
+            wave_data[k] = (bdir, btravel, bdetails)
+            if bdir is not None:
+                wave_keys.append(k)
+        if not wave_keys:
+            # Record final trapped state for remaining parts
+            for k in sorted(remaining):
+                if k not in wave_data:
+                    others = [ok for ok in sorted(remaining) if ok != k]
+                    wave_data[k] = _test_part_against(k, others)
+                _, _, bdetails = wave_data[k]
+                p_min, p_max = boxes[k]
+                origin = 0.5 * (p_min + p_max)
+                extracted_info[k] = {
+                    "key": k,
+                    "grounded": k in grounded,
+                    "extractable": False,
+                    "sequence_step": None,
+                    "prerequisite_parts": [],
+                    "best_direction": None,
+                    "clearance_travel_mm": None,
+                    "origin": [round(float(x), 4) for x in origin],
+                    "blocked_by": bdetails[:6],
+                }
+            break
+        disassembly_sequence.append({"step": step_no, "keys": wave_keys})
+        for k in wave_keys:
+            bdir, btravel, _ = wave_data[k]
+            p_min, p_max = boxes[k]
+            origin = 0.5 * (p_min + p_max)
+            prereqs = [r for r in removed_so_far if r in initial_blockers.get(k, set())]
+            extracted_info[k] = {
+                "key": k,
+                "grounded": k in grounded,
+                "extractable": True,
+                "sequence_step": step_no,
+                "prerequisite_parts": prereqs,
+                "best_direction": bdir,
+                "clearance_travel_mm": btravel,
                 "origin": [round(float(x), 4) for x in origin],
-                "blocked_by": [] if extractable else blocked_details[:6],
+                "blocked_by": [],
             }
-        )
+            remaining.discard(k)
+        removed_so_far.extend(wave_keys)
+        if not remaining:
+            break
+
+    results = [extracted_info[k] for k in targets if k in extracted_info]
+    trapped = [r["key"] for r in results if not r["extractable"]]
 
     return {
         "parts": results,
         "all_extractable": len(trapped) == 0,
         "trapped_parts": trapped,
+        "disassembly_sequence": disassembly_sequence,
     }

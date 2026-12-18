@@ -72,6 +72,7 @@ export function AssemblyPanel({
   disabled,
   dmuRunning = false,
   onRunDmu,
+  onCancelDmu,
   onInferDmu,
   onConfirmRelations,
 }: {
@@ -85,6 +86,7 @@ export function AssemblyPanel({
   disabled: boolean
   dmuRunning?: boolean
   onRunDmu?: (opts: DmuRunOptions) => void
+  onCancelDmu?: () => void
   onInferDmu?: () => Promise<InferredAssembly | null>
   onConfirmRelations?: (payload: {
     grounded: string[]
@@ -276,7 +278,30 @@ export function AssemblyPanel({
                   ) : (
                     <Activity style={{ width: 12, height: 12 }} />
                   )}
-                  运行 DMU ▾
+                  {dmuRunning ? 'DMU 求解中…' : '运行 DMU ▾'}
+                </button>
+              )}
+              {dmuRunning && onCancelDmu && (
+                <button
+                  type="button"
+                  data-dmu-cancel-btn=""
+                  onClick={onCancelDmu}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 3,
+                    height: 24,
+                    padding: '0 7px',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    borderRadius: 5,
+                    background: 'rgba(239, 68, 68, 0.18)',
+                    color: '#f87171',
+                    border: '1px solid rgba(239, 68, 68, 0.45)',
+                  }}
+                >
+                  <X style={{ width: 11, height: 11 }} />
+                  停止
                 </button>
               )}
             </div>

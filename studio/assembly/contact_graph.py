@@ -23,7 +23,8 @@ from OCP.TopoDS import TopoDS
 
 _COS_1DEG = float(np.cos(np.radians(1.5)))
 _COS_2DEG = float(np.cos(np.radians(2.5)))
-_AABB_PAD = 2.0  # mm broadphase padding
+_AABB_PAD = 2.0  # mm broadphase padding for direct contacts
+_CLEVIS_AXIAL_GAP_TOL = 18.0  # mm max axial gap for pinless coaxial clevis ear bores
 _COAXIAL_DIST_TOL = 0.2  # mm max axis-to-axis offset
 _RADIAL_BAND_TOL = 0.6  # mm max |r_a - r_b| fit clearance band
 _PLANE_GAP_TOL = 0.3  # mm max opposing plane separation
@@ -194,14 +195,15 @@ def _plane_2d_overlap(pa: dict[str, Any], pb: dict[str, Any]) -> bool:
 
 def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None:
     """Analyze geometric surface contacts between two parts and propose a single best candidate joint."""
-    if not _boxes_near(fa["box"], fb["box"]):
+    if not _boxes_near(fa["box"], fb["box"], pad=_CLEVIS_AXIAL_GAP_TOL):
         return None
 
-    # 1. Coaxial cylinder pairs
+    # 1. Coaxial cylinder pairs (both direct overlapping pin-in-bore and adjacent pinless clevis bores)
     coax_matches: list[dict[str, Any]] = []
+    clevis_matches: list[dict[str, Any]] = []
     for ca in fa["cylinders"]:
         for cb in fb["cylinders"]:
-            if not _boxes_near(ca["box"], cb["box"], pad=1.0):
+            if not _boxes_near(ca["box"], cb["box"], pad=_CLEVIS_AXIAL_GAP_TOL):
                 continue
             dot = abs(float(np.dot(ca["axis"], cb["axis"])))
             if dot < _COS_1DEG:
@@ -217,23 +219,27 @@ def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None
             cb_hi = float(np.dot(cb["center"] - ca["origin"], ca["axis"])) + 0.5 * (cb["z_max"] - cb["z_min"])
             ov_lo = max(ca["z_min"], cb_lo)
             ov_hi = min(ca["z_max"], cb_hi)
-            if ov_hi < ov_lo - 1.5:
+            axial_gap = max(0.0, ov_lo - ov_hi)
+            if axial_gap > _CLEVIS_AXIAL_GAP_TOL:
                 continue
-            mid_z = 0.5 * (max(ca["z_min"], cb_lo) + min(ca["z_max"], cb_hi)) if ov_hi >= ov_lo else 0.5 * (ov_lo + ov_hi)
+            mid_z = 0.5 * (ov_lo + ov_hi)
             origin = ca["origin"] + ca["axis"] * mid_z
-            coax_matches.append(
-                {
-                    "face_a": ca["face_index"],
-                    "face_b": cb["face_index"],
-                    "axis": ca["axis"],
-                    "origin": origin,
-                    "radius_a": ca["radius"],
-                    "radius_b": cb["radius"],
-                    "axis_offset_mm": round(offset, 5),
-                    "radial_gap_mm": round(rad_diff, 5),
-                    "area": min(ca["area"], cb["area"]),
-                }
-            )
+            entry = {
+                "face_a": ca["face_index"],
+                "face_b": cb["face_index"],
+                "axis": ca["axis"],
+                "origin": origin,
+                "radius_a": ca["radius"],
+                "radius_b": cb["radius"],
+                "axis_offset_mm": round(offset, 5),
+                "radial_gap_mm": round(rad_diff, 5),
+                "axial_gap_mm": round(axial_gap, 4),
+                "area": min(ca["area"], cb["area"]),
+            }
+            if axial_gap <= 1.5:
+                coax_matches.append(entry)
+            else:
+                clevis_matches.append(entry)
 
     # Deduplicate distinct coaxial axes (e.g. concentric bolt holes vs single hinge pin)
     distinct_axes: list[dict[str, Any]] = []
@@ -249,49 +255,68 @@ def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None
         if not is_same_axis:
             distinct_axes.append(m)
 
-    # 2. Opposing coplanar plane pairs
+    # Group pinless coaxial clevis ear bores by shared axis (average origins across flanking ears!)
+    clevis_groups: list[dict[str, Any]] = []
+    for m in sorted(clevis_matches, key=lambda x: (x["axial_gap_mm"], -x["area"])):
+        grouped = False
+        for grp in clevis_groups:
+            if (
+                abs(float(np.dot(m["axis"], grp["axis"]))) >= _COS_1DEG
+                and _axis_offset(grp["origin"], grp["axis"], m["origin"]) <= 1.5
+            ):
+                grp["members"].append(m)
+                grouped = True
+                break
+        if not grouped:
+            clevis_groups.append({"axis": m["axis"], "origin": m["origin"], "members": [m]})
+
+    direct_near = _boxes_near(fa["box"], fb["box"], pad=_AABB_PAD)
+
+    # 2. Opposing coplanar plane pairs (only when parts are directly adjacent)
     plane_matches: list[dict[str, Any]] = []
-    for pa in fa["planes"]:
-        for pb in fb["planes"]:
-            if not _boxes_near(pa["box"], pb["box"], pad=0.6):
-                continue
-            dot = float(np.dot(pa["normal"], pb["normal"]))
-            if dot > -_COS_1DEG:
-                continue
-            gap = abs(float(np.dot(pb["center"] - pa["origin"], pa["normal"])))
-            if gap > _PLANE_GAP_TOL:
-                continue
-            if not _plane_2d_overlap(pa, pb):
-                continue
-            plane_matches.append(
-                {
-                    "face_a": pa["face_index"],
-                    "face_b": pb["face_index"],
-                    "normal": pa["normal"],
-                    "origin": 0.5 * (pa["center"] + pb["center"]),
-                    "gap_mm": round(gap, 5),
-                    "area": min(pa["area"], pb["area"]),
-                }
-            )
+    if direct_near:
+        for pa in fa["planes"]:
+            for pb in fb["planes"]:
+                if not _boxes_near(pa["box"], pb["box"], pad=0.6):
+                    continue
+                dot = float(np.dot(pa["normal"], pb["normal"]))
+                if dot > -_COS_1DEG:
+                    continue
+                gap = abs(float(np.dot(pb["center"] - pa["origin"], pa["normal"])))
+                if gap > _PLANE_GAP_TOL:
+                    continue
+                if not _plane_2d_overlap(pa, pb):
+                    continue
+                plane_matches.append(
+                    {
+                        "face_a": pa["face_index"],
+                        "face_b": pb["face_index"],
+                        "normal": pa["normal"],
+                        "origin": 0.5 * (pa["center"] + pb["center"]),
+                        "gap_mm": round(gap, 5),
+                        "area": min(pa["area"], pb["area"]),
+                    }
+                )
 
     # 3. Concentric sphere pairs
     sphere_matches: list[dict[str, Any]] = []
-    for sa in fa["spheres"]:
-        for sb in fb["spheres"]:
-            dist = float(np.linalg.norm(sa["center"] - sb["center"]))
-            if dist > _SPHERE_CENTER_TOL:
-                continue
-            if abs(sa["radius"] - sb["radius"]) > _RADIAL_BAND_TOL:
-                continue
-            sphere_matches.append(
-                {
-                    "face_a": sa["face_index"],
-                    "face_b": sb["face_index"],
-                    "center": 0.5 * (sa["center"] + sb["center"]),
-                    "offset_mm": round(dist, 5),
-                    "area": min(sa["area"], sb["area"]),
-                }
-            )
+    if direct_near:
+        for sa in fa["spheres"]:
+            for sb in fb["spheres"]:
+                dist = float(np.linalg.norm(sa["center"] - sb["center"]))
+                if dist > _SPHERE_CENTER_TOL:
+                    continue
+                if abs(sa["radius"] - sb["radius"]) > _RADIAL_BAND_TOL:
+                    continue
+                sphere_matches.append(
+                    {
+                        "face_a": sa["face_index"],
+                        "face_b": sb["face_index"],
+                        "center": 0.5 * (sa["center"] + sb["center"]),
+                        "offset_mm": round(dist, 5),
+                        "area": min(sa["area"], sb["area"]),
+                    }
+                )
 
     # Classification (pure geometric rules)
     # Case A: Multi-axis coaxial cylinders (bolt-hole pattern / dowel pins) -> rigid
@@ -347,6 +372,32 @@ def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None
             "confidence": 0.82,
             "evidence": [
                 {"kind": "coaxial", "face_a": c["face_a"], "face_b": c["face_b"], "axis_offset_mm": c["axis_offset_mm"], "radial_gap_mm": c["radial_gap_mm"]},
+            ],
+        }
+
+    # Case B2: Pinless coaxial clevis bores (e.g. double-ear suspension clevis + arm bushing bore)
+    if not distinct_axes and len(clevis_groups) == 1:
+        grp = clevis_groups[0]
+        members = grp["members"]
+        avg_origin = np.mean([m["origin"] for m in members], axis=0)
+        return {
+            "a": fa["key"],
+            "b": fb["key"],
+            "kind": "revolute",
+            "label": "转动副 (同轴叉耳孔)",
+            "origin": [round(float(x), 6) for x in avg_origin],
+            "axis": [round(float(x), 6) for x in grp["axis"]],
+            "status": "inferred",
+            "confidence": 0.89 if len(members) >= 2 else 0.84,
+            "evidence": [
+                {
+                    "kind": "coaxial_clevis",
+                    "face_a": m["face_a"],
+                    "face_b": m["face_b"],
+                    "axis_offset_mm": m["axis_offset_mm"],
+                    "axial_gap_mm": m["axial_gap_mm"],
+                }
+                for m in members[:4]
             ],
         }
 

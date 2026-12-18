@@ -460,6 +460,75 @@ def run_inspection():
             shapes[key], boxes[key] = shape, box
         except Exception:
             invalid.append(key)
+    if sim_spec := spec.get("sim"):
+        import contextlib
+        import io
+        import re as _re
+        import shutil as _shutil
+
+        import casadi
+        import coal
+        import exudyn
+        import exudyn.utilities
+        import scipy
+
+        from studio.checks.swept_dmu import _write_mesh_json
+
+        out_dir = Path(".").resolve()
+        mesh_re = _re.compile(r"^(x-dmu|env)-[A-Za-z0-9_-]{1,48}\.json$")
+        published_dmu: dict | None = None
+        saved_meshes: list[str] = []
+
+        def publish_dmu(dmu_report: dict) -> None:
+            nonlocal published_dmu
+            if not isinstance(dmu_report, dict):
+                raise ValueError("publish_dmu 需要字典对象")
+            published_dmu = dict(dmu_report)
+
+        def save_dmu_mesh(shape_obj, name: str, deflection: float = 0.15) -> str:
+            if not mesh_re.fullmatch(name):
+                raise ValueError("DMU 网格名必须匹配 (x-dmu|env)-*.json")
+            raw_obj = shape_obj.wrapped if hasattr(shape_obj, "wrapped") else shape_obj
+            if not _write_mesh_json(raw_obj, out_dir / name, deflection=deflection):
+                raise ValueError(f"无法导出网格 {name}")
+            if name not in saved_meshes:
+                saved_meshes.append(name)
+            return name
+
+        ns: dict = {
+            "__name__": "__easycad_sim__",
+            "SHAPES": shapes,
+            "ASSEMBLY": sim_spec.get("assembly") or {},
+            "REPORT": sim_spec.get("report") or {},
+            "OUT_DIR": out_dir,
+            "publish_dmu": publish_dmu,
+            "save_dmu_mesh": save_dmu_mesh,
+            "np": np,
+            "scipy": scipy,
+            "casadi": casadi,
+            "coal": coal,
+            "exudyn": exudyn,
+        }
+        buf = io.StringIO()
+        try:
+            code_obj = compile(str(sim_spec.get("source") or ""), "sim.py", "exec")
+            with contextlib.redirect_stdout(buf):
+                exec(code_obj, ns)
+        finally:
+            # Prevent Exudyn default solution/ subdir from tripping SandboxRunner regular-file guard
+            _shutil.rmtree(out_dir / "solution", ignore_errors=True)
+        res_val = ns.get("RESULT", ns.get("result"))
+        save(
+            "report.json",
+            {
+                "stdout": buf.getvalue()[-8000:],
+                "result": res_val,
+                "dmu_report": published_dmu,
+                "meshes": saved_meshes,
+                "invalid": invalid,
+            },
+        )
+        return
     if dmu_spec := spec.get("dmu"):
         mode = str(dmu_spec.get("mode") or "run")
         out_dir = Path(".").resolve()
@@ -495,6 +564,15 @@ def run_inspection():
             from studio.checks.swept_dmu import run_swept_dmu
 
             for j_idx in joint_indices:
+                save(
+                    "state.json",
+                    {
+                        "phase": "dmu",
+                        "stage": "sweep",
+                        "joint": j_idx,
+                        "detail": f"正在准备运动副 #{j_idx} 全行程扫掠…",
+                    },
+                )
                 try:
                     sw = run_swept_dmu(
                         shapes,
@@ -505,6 +583,7 @@ def run_inspection():
                         envelope=bool(dmu_spec.get("envelope", False)),
                         out_dir=out_dir,
                         dynamic_targets=dmu_spec.get("dynamic_targets") or [],
+                        progress_cb=lambda p: save("state.json", p),
                     )
                     dmu_out["sweeps"].append(sw)
                 except Exception as exc:
@@ -514,6 +593,14 @@ def run_inspection():
         if dmu_spec.get("disassembly"):
             from studio.assembly.disassembly import check_disassembly
 
+            save(
+                "state.json",
+                {
+                    "phase": "dmu",
+                    "stage": "disassembly",
+                    "detail": "正在计算 DFA 多步可拆装顺序与抽离通道…",
+                },
+            )
             dmu_out["disassembly"] = check_disassembly(
                 shapes,
                 assembly or None,
@@ -525,6 +612,15 @@ def run_inspection():
 
             grav = tuple(float(x) for x in (dyn_cfg.get("gravity_mm_s2") or DEFAULT_GRAVITY_MM_S2))
             for j_idx in joint_indices:
+                save(
+                    "state.json",
+                    {
+                        "phase": "dmu",
+                        "stage": "dynamics",
+                        "joint": j_idx,
+                        "detail": f"正在运行 Exudyn 多体动力学分析（运动副 #{j_idx}）…",
+                    },
+                )
                 try:
                     dyn = run_dynamics(
                         shapes,

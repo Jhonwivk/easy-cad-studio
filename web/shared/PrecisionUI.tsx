@@ -3,13 +3,16 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { Dialog, Slider } from 'radix-ui'
 import { Command } from 'cmdk'
 import {
+  Activity,
   Box,
   Compass,
   FolderOpen,
+  Gauge,
   Grid3X3,
   Layers,
   Maximize,
   Moon,
+  PackageOpen,
   Ruler,
   ScanSearch,
   Scissors,
@@ -208,6 +211,10 @@ export function CommandPalette({
   onToggleGhost,
   onToggleCopilot,
   onOpenStep,
+  onDmuInfer,
+  onDmuSweep,
+  onDmuDisassembly,
+  onDmuDynamics,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -223,6 +230,10 @@ export function CommandPalette({
   onToggleGhost: () => void
   onToggleCopilot: () => void
   onOpenStep: () => void
+  onDmuInfer?: () => void
+  onDmuSweep?: () => void
+  onDmuDisassembly?: () => void
+  onDmuDynamics?: () => void
 }) {
   const run = (fn: () => void) => {
     onOpenChange(false)
@@ -270,6 +281,34 @@ export function CommandPalette({
                   打开本地 STEP 文件
                 </Command.Item>
               </Command.Group>
+              {(onDmuInfer || onDmuSweep || onDmuDisassembly || onDmuDynamics) && (
+                <Command.Group heading="DMU 运动与核验" className="cmd-group">
+                  {onDmuInfer && (
+                    <Command.Item className="cmd-item" onSelect={() => run(onDmuInfer)}>
+                      <Sparkles />
+                      DMU · 纯 B-Rep 自动识别配合
+                    </Command.Item>
+                  )}
+                  {onDmuSweep && (
+                    <Command.Item className="cmd-item" onSelect={() => run(onDmuSweep)}>
+                      <Activity />
+                      DMU · 全行程零漏报间隙扫掠与撞停
+                    </Command.Item>
+                  )}
+                  {onDmuDisassembly && (
+                    <Command.Item className="cmd-item" onSelect={() => run(onDmuDisassembly)}>
+                      <PackageOpen />
+                      DMU · DFA 多步可拆装通道核验
+                    </Command.Item>
+                  )}
+                  {onDmuDynamics && (
+                    <Command.Item className="cmd-item" onSelect={() => run(onDmuDynamics)}>
+                      <Gauge />
+                      DMU · Exudyn 驱动扭矩与轴承反力
+                    </Command.Item>
+                  )}
+                </Command.Group>
+              )}
               <Command.Group heading="视图与显示" className="cmd-group">
                 <Command.Item className="cmd-item" onSelect={() => run(() => goView('fit'))}>
                   <Maximize />

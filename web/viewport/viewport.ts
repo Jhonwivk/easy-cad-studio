@@ -163,6 +163,7 @@ export class Viewport {
   guides = new T.Group()
   dmuOverlay = new T.Group()
   dmuSeq = 0
+  dmuLabel?: { point: Point; text: string; collision: boolean }
   reading?: [Point, Point]
   readingLabel?: string
   overlay = document.createElement('canvas')
@@ -889,57 +890,91 @@ export class Viewport {
     const ctx = this.overlay.getContext('2d')!
     ctx.setTransform(2, 0, 0, 2, 0, 0)
     ctx.clearRect(0, 0, this.width, this.height)
-    if (!this.reading || this.amount > 0.001) return
-    const [p1, p2] = this.reading
-    const [a, b] = this.reading.map((p) => {
-      const v = new T.Vector3(...p).project(this.camera)
-      return [((v.x + 1) * this.width) / 2, ((1 - v.y) * this.height) / 2]
-    })
+    if (this.amount > 0.001) return
     const dark = this.state.dark
-    ctx.lineCap = 'round'
-    ctx.strokeStyle = dark ? 'rgba(12,14,19,0.7)' : 'rgba(255,255,255,0.85)'
-    ctx.lineWidth = 4
-    ctx.beginPath()
-    ctx.moveTo(a[0], a[1])
-    ctx.lineTo(b[0], b[1])
-    ctx.stroke()
-
-    ctx.strokeStyle = dark ? '#60a5fa' : '#1d63dc'
-    ctx.lineWidth = 2
-    ctx.beginPath()
-    ctx.moveTo(a[0], a[1])
-    ctx.lineTo(b[0], b[1])
-    ctx.stroke()
-    for (const [x, y] of [a, b]) {
+    if (this.reading) {
+      const [p1, p2] = this.reading
+      const [a, b] = this.reading.map((p) => {
+        const v = new T.Vector3(...p).project(this.camera)
+        return [((v.x + 1) * this.width) / 2, ((1 - v.y) * this.height) / 2]
+      })
+      ctx.lineCap = 'round'
+      ctx.strokeStyle = dark ? 'rgba(12,14,19,0.7)' : 'rgba(255,255,255,0.85)'
+      ctx.lineWidth = 4
       ctx.beginPath()
-      ctx.fillStyle = dark ? '#11141b' : '#ffffff'
-      ctx.arc(x, y, 4.5, 0, 2 * Math.PI)
+      ctx.moveTo(a[0], a[1])
+      ctx.lineTo(b[0], b[1])
+      ctx.stroke()
+
+      ctx.strokeStyle = dark ? '#60a5fa' : '#1d63dc'
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.moveTo(a[0], a[1])
+      ctx.lineTo(b[0], b[1])
+      ctx.stroke()
+      for (const [x, y] of [a, b]) {
+        ctx.beginPath()
+        ctx.fillStyle = dark ? '#11141b' : '#ffffff'
+        ctx.arc(x, y, 4.5, 0, 2 * Math.PI)
+        ctx.fill()
+        ctx.stroke()
+      }
+
+      // Crisp on-canvas floating monospace dimension pill at midpoint
+      const dist = Math.hypot(p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2])
+      const text = this.readingLabel || Number(dist.toFixed(2)) + ' mm'
+      const mx = (a[0] + b[0]) / 2
+      const my = (a[1] + b[1]) / 2 - 14
+      ctx.font = '600 11.5px ui-monospace, SFMono-Regular, Menlo, monospace'
+      const tw = ctx.measureText(text).width
+      const pw = tw + 14
+      const ph = 22
+      const rx = mx - pw / 2
+      const ry = my - ph / 2
+      ctx.fillStyle = dark ? 'rgba(18, 21, 28, 0.92)' : 'rgba(255, 255, 255, 0.95)'
+      ctx.strokeStyle = dark ? '#3b82f6' : '#1d63dc'
+      ctx.lineWidth = 1.25
+      ctx.beginPath()
+      ctx.roundRect(rx, ry, pw, ph, 5)
       ctx.fill()
       ctx.stroke()
+      ctx.fillStyle = dark ? '#eef1f6' : '#111622'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(text, mx, my + 0.5)
     }
-
-    // Crisp on-canvas floating monospace dimension pill at midpoint
-    const dist = Math.hypot(p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2])
-    const text = this.readingLabel || Number(dist.toFixed(2)) + ' mm'
-    const mx = (a[0] + b[0]) / 2
-    const my = (a[1] + b[1]) / 2 - 14
-    ctx.font = '600 11.5px ui-monospace, SFMono-Regular, Menlo, monospace'
-    const tw = ctx.measureText(text).width
-    const pw = tw + 14
-    const ph = 22
-    const rx = mx - pw / 2
-    const ry = my - ph / 2
-    ctx.fillStyle = dark ? 'rgba(18, 21, 28, 0.92)' : 'rgba(255, 255, 255, 0.95)'
-    ctx.strokeStyle = dark ? '#3b82f6' : '#1d63dc'
-    ctx.lineWidth = 1.25
-    ctx.beginPath()
-    ctx.roundRect(rx, ry, pw, ph, 5)
-    ctx.fill()
-    ctx.stroke()
-    ctx.fillStyle = dark ? '#eef1f6' : '#111622'
-    ctx.textAlign = 'center'
-    ctx.textBaseline = 'middle'
-    ctx.fillText(text, mx, my + 0.5)
+    if (this.dmuLabel) {
+      const v = new T.Vector3(...this.dmuLabel.point).project(this.camera)
+      if (v.z >= -1 && v.z <= 1) {
+        const mx = ((v.x + 1) * this.width) / 2
+        const my = ((1 - v.y) * this.height) / 2 - 18
+        const text = this.dmuLabel.text
+        ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace'
+        const tw = ctx.measureText(text).width
+        const pw = tw + 14
+        const ph = 21
+        const rx = Math.max(8, Math.min(this.width - pw - 8, mx - pw / 2))
+        const ry = Math.max(8, Math.min(this.height - ph - 8, my - ph / 2))
+        const isCol = this.dmuLabel.collision
+        ctx.fillStyle = isCol
+          ? dark
+            ? 'rgba(69, 10, 10, 0.92)'
+            : 'rgba(254, 226, 226, 0.96)'
+          : dark
+            ? 'rgba(14, 24, 34, 0.92)'
+            : 'rgba(240, 249, 255, 0.96)'
+        ctx.strokeStyle = isCol ? '#ef4444' : '#22d3ee'
+        ctx.lineWidth = 1.25
+        ctx.beginPath()
+        ctx.roundRect(rx, ry, pw, ph, 999)
+        ctx.fill()
+        ctx.stroke()
+        ctx.fillStyle = isCol ? (dark ? '#fecaca' : '#991b1b') : dark ? '#cffafe' : '#0e7490'
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(text, rx + pw / 2, ry + ph / 2 + 0.5)
+      }
+    }
   }
   draw = () => {
     if (this.frame) return
@@ -1004,6 +1039,7 @@ export class Viewport {
   }
   clearDmuOverlay() {
     this.dmuSeq++
+    this.dmuLabel = undefined
     for (const child of [...this.dmuOverlay.children]) {
       this.dmuOverlay.remove(child)
       if (child instanceof T.Mesh || child instanceof T.Line || child instanceof T.LineSegments) {
@@ -1019,19 +1055,190 @@ export class Viewport {
     envelopeUrl?: string | null
     overlapUrl?: string | null
     nearestPoints?: [Point, Point] | null
+    clearanceLabel?: { text: string; collision?: boolean; point?: Point } | null
+    jointGizmo?: {
+      kind: 'revolute' | 'slider'
+      origin: Point
+      axis: Point
+      limits: [number, number]
+      value: number
+      hardStops?: number[]
+    } | null
     dfaArrows?: Array<{ origin: Point; direction?: Point | null; extractable: boolean; travel?: number | null }> | null
   }) {
     this.clearDmuOverlay()
     const seq = this.dmuSeq
-    const { envelopeUrl, overlapUrl, nearestPoints, dfaArrows } = opts
+    const { envelopeUrl, overlapUrl, nearestPoints, clearanceLabel, jointGizmo, dfaArrows } = opts
     const scaleRef = Math.max(10, this.nav.pose.scale || 80)
+
+    if (jointGizmo) {
+      const origin = new T.Vector3(...jointGizmo.origin)
+      const axis = new T.Vector3(...jointGizmo.axis)
+      if (axis.lengthSq() > 1e-8) {
+        axis.normalize()
+        const ref = Math.abs(axis.z) < 0.9 ? new T.Vector3(0, 0, 1) : new T.Vector3(1, 0, 0)
+        const u = new T.Vector3().crossVectors(axis, ref).normalize()
+        const v = new T.Vector3().crossVectors(axis, u).normalize()
+        const [lo, hi] = jointGizmo.limits
+
+        if (jointGizmo.kind === 'revolute') {
+          const rad = Math.max(12, Math.min(scaleRef * 0.24, 65))
+          // Rotation axis stub
+          const stubPts = [
+            origin.clone().addScaledVector(axis, -rad * 0.45),
+            origin.clone().addScaledVector(axis, rad * 0.45),
+          ]
+          const stubLine = new T.Line(
+            new T.BufferGeometry().setFromPoints(stubPts),
+            new T.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.75, depthTest: false }),
+          )
+          stubLine.renderOrder = 21
+          this.dmuOverlay.add(stubLine)
+
+          // Semi-transparent protractor sector fan over [lo, hi]
+          const steps = Math.max(16, Math.min(72, Math.ceil(Math.abs(hi - lo) / 4)))
+          const fanPositions: number[] = []
+          const rimPoints: T.Vector3[] = []
+          const arcPoint = (deg: number, r: number) => {
+            const radAng = (deg * Math.PI) / 180
+            return origin
+              .clone()
+              .addScaledVector(u, Math.cos(radAng) * r)
+              .addScaledVector(v, Math.sin(radAng) * r)
+          }
+          for (let i = 0; i <= steps; i++) {
+            const a = lo + ((hi - lo) * i) / steps
+            rimPoints.push(arcPoint(a, rad))
+          }
+          for (let i = 0; i < steps; i++) {
+            const pA = rimPoints[i]
+            const pB = rimPoints[i + 1]
+            fanPositions.push(origin.x, origin.y, origin.z, pA.x, pA.y, pA.z, pB.x, pB.y, pB.z)
+          }
+          const fanGeo = new T.BufferGeometry()
+          fanGeo.setAttribute('position', new T.Float32BufferAttribute(fanPositions, 3))
+          const fanMesh = new T.Mesh(
+            fanGeo,
+            new T.MeshBasicMaterial({
+              color: 0x38bdf8,
+              transparent: true,
+              opacity: 0.14,
+              side: T.DoubleSide,
+              depthTest: false,
+              depthWrite: false,
+            }),
+          )
+          fanMesh.renderOrder = 20
+          this.dmuOverlay.add(fanMesh)
+
+          const rimLine = new T.Line(
+            new T.BufferGeometry().setFromPoints(rimPoints),
+            new T.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85, depthTest: false }),
+          )
+          rimLine.renderOrder = 22
+          this.dmuOverlay.add(rimLine)
+
+          // Graduated tick marks (every 15 deg + endpoints)
+          const tickSegs: number[] = []
+          const firstTick = Math.ceil(lo / 15) * 15
+          for (let deg = firstTick; deg <= hi; deg += 15) {
+            const pIn = arcPoint(deg, rad * (deg === 0 ? 0.72 : 0.86))
+            const pOut = arcPoint(deg, rad)
+            tickSegs.push(pIn.x, pIn.y, pIn.z, pOut.x, pOut.y, pOut.z)
+          }
+          if (tickSegs.length) {
+            const tickGeo = new T.BufferGeometry()
+            tickGeo.setAttribute('position', new T.Float32BufferAttribute(tickSegs, 3))
+            const ticks = new T.LineSegments(
+              tickGeo,
+              new T.LineBasicMaterial({ color: 0x93c5fd, transparent: true, opacity: 0.72, depthTest: false }),
+            )
+            ticks.renderOrder = 22
+            this.dmuOverlay.add(ticks)
+          }
+
+          // Hard-stop radial markers
+          for (const hs of jointGizmo.hardStops || []) {
+            const stopLine = new T.Line(
+              new T.BufferGeometry().setFromPoints([origin.clone(), arcPoint(hs, rad * 1.06)]),
+              new T.LineBasicMaterial({ color: 0x22d3ee, depthTest: false }),
+            )
+            stopLine.renderOrder = 24
+            this.dmuOverlay.add(stopLine)
+          }
+
+          // Current angle pointer needle
+          const needleEnd = arcPoint(jointGizmo.value, rad * 1.08)
+          const needle = new T.Line(
+            new T.BufferGeometry().setFromPoints([origin.clone(), needleEnd]),
+            new T.LineBasicMaterial({ color: 0xf59e0b, depthTest: false }),
+          )
+          needle.renderOrder = 25
+          this.dmuOverlay.add(needle)
+          const tip = new T.Mesh(
+            new T.SphereGeometry(Math.max(0.8, rad * 0.055), 10, 10),
+            new T.MeshBasicMaterial({ color: 0xf59e0b, depthTest: false }),
+          )
+          tip.position.copy(needleEnd)
+          tip.renderOrder = 26
+          this.dmuOverlay.add(tip)
+        } else {
+          // Linear slider rail along axis
+          const pLo = origin.clone().addScaledVector(axis, lo)
+          const pHi = origin.clone().addScaledVector(axis, hi)
+          const rail = new T.Line(
+            new T.BufferGeometry().setFromPoints([pLo, pHi]),
+            new T.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.9, depthTest: false }),
+          )
+          rail.renderOrder = 22
+          this.dmuOverlay.add(rail)
+          const tickR = Math.max(2.0, scaleRef * 0.03)
+          const endSegs: number[] = []
+          for (const endVal of [lo, 0, hi]) {
+            if (endVal < lo || endVal > hi) continue
+            const c = origin.clone().addScaledVector(axis, endVal)
+            const a = c.clone().addScaledVector(u, -tickR)
+            const b = c.clone().addScaledVector(u, tickR)
+            endSegs.push(a.x, a.y, a.z, b.x, b.y, b.z)
+          }
+          if (endSegs.length) {
+            const g = new T.BufferGeometry()
+            g.setAttribute('position', new T.Float32BufferAttribute(endSegs, 3))
+            const ticks = new T.LineSegments(
+              g,
+              new T.LineBasicMaterial({ color: 0x93c5fd, transparent: true, opacity: 0.8, depthTest: false }),
+            )
+            ticks.renderOrder = 22
+            this.dmuOverlay.add(ticks)
+          }
+          for (const hs of jointGizmo.hardStops || []) {
+            const hsPt = origin.clone().addScaledVector(axis, hs)
+            const m = new T.Mesh(
+              new T.SphereGeometry(Math.max(0.9, scaleRef * 0.015), 10, 10),
+              new T.MeshBasicMaterial({ color: 0x22d3ee, depthTest: false }),
+            )
+            m.position.copy(hsPt)
+            m.renderOrder = 24
+            this.dmuOverlay.add(m)
+          }
+          const curPt = origin.clone().addScaledVector(axis, jointGizmo.value)
+          const bead = new T.Mesh(
+            new T.SphereGeometry(Math.max(1.1, scaleRef * 0.018), 12, 12),
+            new T.MeshBasicMaterial({ color: 0xf59e0b, depthTest: false }),
+          )
+          bead.position.copy(curPt)
+          bead.renderOrder = 26
+          this.dmuOverlay.add(bead)
+        }
+      }
+    }
 
     if (nearestPoints) {
       const [p1, p2] = nearestPoints
       const pts = [new T.Vector3(...p1), new T.Vector3(...p2)]
       const lineGeo = new T.BufferGeometry().setFromPoints(pts)
       const lineMat = new T.LineDashedMaterial({
-        color: 0x22d3ee,
+        color: clearanceLabel?.collision ? 0xef4444 : 0x22d3ee,
         dashSize: 2.0,
         gapSize: 1.0,
         depthTest: false,
@@ -1045,11 +1252,26 @@ export class Viewport {
       for (const pt of pts) {
         const bead = new T.Mesh(
           new T.SphereGeometry(beadRadius, 12, 12),
-          new T.MeshBasicMaterial({ color: 0x22d3ee, depthTest: false }),
+          new T.MeshBasicMaterial({ color: clearanceLabel?.collision ? 0xef4444 : 0x22d3ee, depthTest: false }),
         )
         bead.position.copy(pt)
         bead.renderOrder = 26
         this.dmuOverlay.add(bead)
+      }
+    }
+
+    if (clearanceLabel) {
+      const pt: Point | null =
+        clearanceLabel.point ||
+        (nearestPoints
+          ? [
+              (nearestPoints[0][0] + nearestPoints[1][0]) / 2,
+              (nearestPoints[0][1] + nearestPoints[1][1]) / 2,
+              (nearestPoints[0][2] + nearestPoints[1][2]) / 2,
+            ]
+          : null)
+      if (pt) {
+        this.dmuLabel = { point: pt, text: clearanceLabel.text, collision: !!clearanceLabel.collision }
       }
     }
 

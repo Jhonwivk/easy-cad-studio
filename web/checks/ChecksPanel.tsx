@@ -15,6 +15,7 @@ export function ChecksPanel({
   active,
   dmuRunning = false,
   onRunDmu,
+  onCancelDmu,
   onJumpPose,
   onToggleDfaOverlay,
   dfaOverlayVisible = false,
@@ -28,6 +29,7 @@ export function ChecksPanel({
   active?: Pair
   dmuRunning?: boolean
   onRunDmu?: (opts: DmuRunOptions) => void
+  onCancelDmu?: () => void
   onJumpPose?: (jointIndex: number, value: number) => void
   onToggleDfaOverlay?: () => void
   dfaOverlayVisible?: boolean
@@ -191,7 +193,19 @@ export function ChecksPanel({
             model.parts.length > 1 && <p>未定义装配关系</p>
           )}
           <h4>动态与行程 (DMU)</h4>
-          {!dmu || dmu.status === 'not_run' ? (
+          {dmu?.status === 'running' || dmuRunning ? (
+            <div data-dmu-running="" style={{ display: 'grid', gap: 6 }}>
+              <p role="status" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <LoaderCircle className="spin" style={{ width: 13, height: 13, flexShrink: 0 }} />
+                <span>{dmu?.progress?.detail || '正在运行受控 DMU 求解…'}</span>
+              </p>
+              {onCancelDmu && (
+                <button type="button" className="run-check" data-dmu-cancel="" onClick={onCancelDmu}>
+                  停止 DMU 计算
+                </button>
+              )}
+            </div>
+          ) : !dmu || dmu.status === 'not_run' || dmu.status === 'cancelled' ? (
             <div data-dmu-not-run="">
               <p>未执行动态核验（按需由工程师主动触发）。</p>
               {onRunDmu && (
@@ -208,8 +222,8 @@ export function ChecksPanel({
                     })
                   }
                 >
-                  {dmuRunning ? <LoaderCircle className="spin" /> : <Activity />}
-                  {dmuRunning ? '正在运行自动 DMU…' : '运行自动 DMU'}
+                  <Activity />
+                  运行自动 DMU
                 </button>
               )}
             </div>
@@ -255,6 +269,14 @@ export function ChecksPanel({
                       ? '全部零件具备无碰撞抽离通道'
                       : `${dmu.disassembly.trapped_parts.length} 件被锁死（${dmu.disassembly.trapped_parts.map(label).join('、')}）`}
                   </div>
+                  {!!dmu.disassembly.disassembly_sequence?.length && (
+                    <div data-dmu-dfa-sequence="" style={{ fontSize: 11, opacity: 0.9 }}>
+                      拆解顺序：
+                      {dmu.disassembly.disassembly_sequence
+                        .map((w) => `①②③④⑤⑥⑦⑧⑨⑩`[w.step - 1] ? `${`①②③④⑤⑥⑦⑧⑨⑩`[w.step - 1]} ${w.keys.map(label).join('+')}` : `S${w.step} ${w.keys.map(label).join('+')}`)
+                        .join(' → ')}
+                    </div>
+                  )}
                   {onToggleDfaOverlay && (
                     <button type="button" className="run-check" onClick={onToggleDfaOverlay}>
                       {dfaOverlayVisible ? '隐藏拆装箭头' : '三维显示拆装通道'}
