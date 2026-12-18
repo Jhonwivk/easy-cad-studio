@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from threading import Event
 
+from studio.design.memory import list_memories
 from studio.design.tools import ToolSession, install_cli
 from studio.projects.storage import BASE, write_json
 
@@ -43,7 +44,8 @@ def default_engine() -> str:
 
 GUIDE = """你在 EasyCAD 内与工程师协作，使用中文简短交流。纯问答和澄清可直接答复，无需改模型；目标不明或关键条件冲突时先问。
 context.json 与附图（如有）记录当前版本、装配树、选中对象、静态检查及视角；单位 mm，Z 向上，索引仅本版有效，保留无关件与零件标识。
-建模请直接编辑 model.py（Python 3.12、build123d、OCP、numpy 等），通过 show("key", shape, "名称", "#91a3b2") 发布实体；装配连接和可实测要求可声明 ASSEMBLY / CHECKS。
+建模请直接编辑 model.py（Python 3.12、build123d、OCP、numpy 等），通过 show("key", shape, "名称", "#91a3b2", material="aluminum") 发布实体（运行 easycad help materials 查看全部工程材质预设，可自动为零件匹配合适材质）；装配连接和可实测要求可声明 ASSEMBLY / CHECKS。
+遇到建模或几何问题时，可用 easycad memory search / list 查阅已保存的建模经验；解决问题后，若总结出可复用的经验，请调用 easycad memory propose --title ... --problem ... --solution ... 向用户询问是否形成记忆（未经用户确认不会写入持久化记忆）。
 请勿直接用 python 运行 model.py，使用内置命令 easycad 同步构建与核验（运行 easycad help 查看命令、参数与格式）。只在任务目录内工作，标明未验证假设，未测项目不要声称通过，由用户决定是否采用。
 """
 
@@ -77,7 +79,13 @@ def run_design(
         if work.is_relative_to(product) or product.is_relative_to(work):
             raise RuntimeError("设计工作目录必须与应用程序分离")
         model = work / "model.py"
-        write_json(work / "context.json", context)
+        memories = context.get("memories")
+        if memories is None:
+            memories = list_memories(root, limit=20)
+        context_doc = dict(context)
+        if memories:
+            context_doc["memories"] = memories
+        write_json(work / "context.json", context_doc)
         if source:
             model.write_text(source)
         baseline = context.get("input_revision")
@@ -121,6 +129,24 @@ def run_design(
                 + json.dumps(context["ledger"][-10:], ensure_ascii=False)
                 + "\n"
             )
+        if memories:
+            mem_summary = [
+                {
+                    "id": m.get("id"),
+                    "title": m.get("title"),
+                    "problem": m.get("problem"),
+                    "solution": m.get("solution"),
+                    "tags": m.get("tags", []),
+                }
+                for m in memories[:15]
+                if isinstance(m, dict)
+            ]
+            if mem_summary:
+                intro += (
+                    "\n已确认的建模经验记忆（遇到相关问题时优先参考，也可用 easycad memory search 检索）："
+                    + json.dumps(mem_summary, ensure_ascii=False)
+                    + "\n"
+                )
         if reference:
             intro += "reference.jpg 是用户提供的外形参考。未给比例时不可从图中认定精确尺寸。"
             if viewport:
@@ -267,13 +293,68 @@ def run_design(
             if proc.stdin is not None:
                 proc.stdin.write(full_prompt.encode())
                 proc.stdin.close()
+            attempt = int(context.get("_attempt") or 0)
             stream_chunks: list[str] = []
-            think_chunks: list[str] = []
+            think_entries: dict[str, str] = {}
+            think_seqs: dict[str, int] = {}
+            think_order: list[str] = []
+            think_seq_counter = attempt * 1000
             think_started: float | None = None
             thinking_ms = 0
             agy_think_seq = 0
             agy_active_think_id: str | None = None
+            agy_active_entry_id: str | None = None
+            gemini_think_seq = 0
+            gemini_need_new_think = True
+            codex_think_seq = 0
+            codex_active_iid: str | None = None
             raw_errors: list[str] = []
+
+            def _emit_thinking(
+                entry_id: str,
+                text: str,
+                *,
+                active: bool,
+                title: str | None = None,
+                duration_ms: int | None = None,
+                status: str | None = None,
+                step: dict | None = None,
+            ) -> None:
+                nonlocal think_seq_counter
+                if entry_id not in think_seqs:
+                    think_seq_counter += 1
+                    think_seqs[entry_id] = think_seq_counter
+                    think_order.append(entry_id)
+                clean_text = text[-24000:]
+                think_entries[entry_id] = clean_text
+                joined = "\n\n".join(
+                    v for k in think_order if (v := think_entries.get(k, "").strip())
+                )[-24000:]
+                entry_payload: dict = {
+                    "id": entry_id,
+                    "text": clean_text,
+                    "active": active,
+                    "seq": think_seqs[entry_id],
+                }
+                if title:
+                    entry_payload["title"] = title
+                if duration_ms is not None:
+                    entry_payload["duration_ms"] = duration_ms
+                kwargs: dict = {
+                    "thinking": joined,
+                    "thinking_active": active,
+                    "thinking_ms": thinking_ms,
+                    "thinking_entry": entry_payload,
+                }
+                if status is not None:
+                    kwargs["status"] = status
+                if step is not None:
+                    kwargs["step"] = step
+                progress(**kwargs)
+
+            def _close_thinking(entry_id: str | None) -> None:
+                if entry_id and entry_id in think_entries and think_entries[entry_id].strip():
+                    _emit_thinking(entry_id, think_entries[entry_id], active=False)
             engine_label = {"agy": "Antigravity", "gemini": "Gemini", "codex": "Codex"}.get(engine, engine)
             progress(
                 status=f"正在连接 {engine_label} 引擎",
@@ -361,11 +442,16 @@ def run_design(
                             elif "think" in step_type:
                                 if think_started is None:
                                     think_started = time.monotonic()
+                                target_tid = agy_active_think_id or f"think-{step_idx}"
+                                entry_id = f"t{attempt}-{target_tid}"
+                                agy_active_entry_id = entry_id
+                                prev_text = think_entries.get(entry_id, "")
                                 if isinstance(delta, str) and delta:
-                                    think_chunks.append(delta)
+                                    entry_text = (prev_text + delta)[-24000:]
                                 elif isinstance(upd.get("text"), str) and upd.get("text"):
-                                    think_chunks = [upd["text"]]
-                                thinking_text = "".join(think_chunks)[-24000:]
+                                    entry_text = upd["text"][-24000:]
+                                else:
+                                    entry_text = prev_text
                                 if isinstance(dur_s, (int, float)) and dur_s > 0:
                                     thinking_ms = max(thinking_ms, int(dur_s * 1000))
                                 elif think_started is not None:
@@ -373,19 +459,23 @@ def run_design(
                                 snippet = next(
                                     (
                                         ln.strip(" -#*>\t`")
-                                        for ln in reversed(thinking_text.splitlines())
+                                        for ln in reversed(entry_text.splitlines())
                                         if ln.strip()
                                     ),
                                     "",
                                 )[:46]
-                                target_tid = agy_active_think_id or f"think-{step_idx}"
                                 if is_step_done:
                                     agy_active_think_id = None
-                                progress(
+                                    agy_active_entry_id = None
+                                _emit_thinking(
+                                    entry_id,
+                                    entry_text,
+                                    active=not is_step_done,
+                                    title="推演设计方案",
+                                    duration_ms=int(dur_s * 1000)
+                                    if is_step_done and isinstance(dur_s, (int, float))
+                                    else None,
                                     status="正在推演设计方案" if not is_step_done else "正在规划建模动作",
-                                    thinking=thinking_text,
-                                    thinking_active=not is_step_done,
-                                    thinking_ms=thinking_ms,
                                     step={
                                         "id": target_tid,
                                         "kind": "think",
@@ -399,6 +489,8 @@ def run_design(
                                 )
                             elif step_type and "tool" in step_type:
                                 stream_chunks.clear()
+                                _close_thinking(agy_active_entry_id)
+                                agy_active_entry_id = None
                                 if agy_active_think_id is not None:
                                     progress(
                                         step={
@@ -477,6 +569,8 @@ def run_design(
                                         },
                                     )
                             elif isinstance(delta, str) and delta:
+                                _close_thinking(agy_active_entry_id)
+                                agy_active_entry_id = None
                                 if agy_active_think_id is not None:
                                     progress(
                                         step={
@@ -545,16 +639,20 @@ def run_design(
                                 think_started = time.monotonic()
                             tchunk = str(event.get("content") or event.get("text") or "")
                             if tchunk:
-                                think_chunks.append(tchunk)
-                                thinking_text = "".join(think_chunks)[-24000:]
+                                if gemini_need_new_think:
+                                    gemini_think_seq += 1
+                                    gemini_need_new_think = False
+                                entry_id = f"t{attempt}-gemini-think-{gemini_think_seq}"
+                                entry_text = (think_entries.get(entry_id, "") + tchunk)[-24000:]
                                 thinking_ms = int((time.monotonic() - think_started) * 1000)
-                                progress(
+                                _emit_thinking(
+                                    entry_id,
+                                    entry_text,
+                                    active=True,
+                                    title="推演设计方案",
                                     status="正在推演设计方案",
-                                    thinking=thinking_text,
-                                    thinking_active=True,
-                                    thinking_ms=thinking_ms,
                                     step={
-                                        "id": "think-0",
+                                        "id": entry_id,
                                         "kind": "think",
                                         "title": "推演设计方案",
                                         "detail": tchunk.strip()[:46],
@@ -562,6 +660,9 @@ def run_design(
                                     },
                                 )
                         elif etype == "message" and event.get("role") == "assistant":
+                            if not gemini_need_new_think and gemini_think_seq > 0:
+                                _close_thinking(f"t{attempt}-gemini-think-{gemini_think_seq}")
+                                gemini_need_new_think = True
                             chunk = str(event.get("content", ""))
                             if event.get("delta"):
                                 stream_chunks.append(chunk)
@@ -576,6 +677,9 @@ def run_design(
                                     thinking_active=False,
                                 )
                         elif etype == "tool_use":
+                            if not gemini_need_new_think and gemini_think_seq > 0:
+                                _close_thinking(f"t{attempt}-gemini-think-{gemini_think_seq}")
+                                gemini_need_new_think = True
                             stream_chunks.clear()
                             progress(thinking_active=False)
                         elif etype == "result" and event.get("status") == "error":
@@ -587,42 +691,55 @@ def run_design(
                     else:
                         item = event.get("item", {})
                         itype = item.get("type")
-                        iid = item.get("id") or "0"
+                        raw_iid = item.get("id")
                         if itype == "reasoning":
                             if think_started is None:
                                 think_started = time.monotonic()
+                            if raw_iid:
+                                iid = str(raw_iid)
+                            else:
+                                if codex_active_iid is None:
+                                    codex_think_seq += 1
+                                    codex_active_iid = f"seq-{codex_think_seq}"
+                                iid = codex_active_iid
                             rtext = str(item.get("text") or "")
                             is_done = etype == "item.completed"
                             if rtext:
-                                think_chunks = [rtext]
+                                entry_id = f"t{attempt}-think-{iid}"
                                 thinking_ms = int((time.monotonic() - think_started) * 1000)
-                                progress(
+                                _emit_thinking(
+                                    entry_id,
+                                    rtext,
+                                    active=not is_done,
+                                    title="推演设计方案",
                                     status="正在推演设计方案",
-                                    thinking=rtext[-24000:],
-                                    thinking_active=not is_done,
-                                    thinking_ms=thinking_ms,
                                     step={
-                                        "id": f"think-{iid}",
+                                        "id": entry_id,
                                         "kind": "think",
                                         "title": "推演设计方案",
                                         "detail": rtext.strip().splitlines()[-1][:46] if rtext.strip() else "",
                                         "state": "done" if is_done else "running",
                                     },
                                 )
-                        elif itype == "file_change":
-                            progress(
-                                thinking_active=False,
-                                status="正在编写建模代码",
-                                step={
-                                    "id": f"file-{iid}",
-                                    "kind": "code",
-                                    "title": "更新建模脚本 model.py",
-                                    "state": "done" if etype == "item.completed" else "running",
-                                },
-                            )
-                        elif etype == "item.completed" and itype == "agent_message":
-                            answer = item.get("text", "")
-                            progress(note=answer[-32000:], thinking_active=False)
+                            if is_done:
+                                codex_active_iid = None
+                        else:
+                            codex_active_iid = None
+                            iid = str(raw_iid or "0")
+                            if itype == "file_change":
+                                progress(
+                                    thinking_active=False,
+                                    status="正在编写建模代码",
+                                    step={
+                                        "id": f"file-{iid}",
+                                        "kind": "code",
+                                        "title": "更新建模脚本 model.py",
+                                        "state": "done" if etype == "item.completed" else "running",
+                                    },
+                                )
+                            elif etype == "item.completed" and itype == "agent_message":
+                                answer = item.get("text", "")
+                                progress(note=answer[-32000:], thinking_active=False)
                         if etype == "turn.failed":
                             failure = event.get("error", {}).get("message", "")
                 handled = session.poll()

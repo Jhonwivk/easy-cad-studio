@@ -6,16 +6,17 @@ import time
 from threading import Thread
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from studio.checks import review
 from studio.design.agent import available_engines, default_engine, digest, resolve_engine_bin
 from studio.design.conversation import design
+from studio.design.memory import delete_memory, list_memories, save_memory, search_memories
 from studio.design.selection import screenshot, selected_relation, selection
 from studio.projects import workspace as ws
 
-from .contracts import Brief, Design, EngineSelect, LockParts
+from .contracts import Brief, Design, EngineSelect, LockParts, MemoryConfirm, MemoryDelete, MemoryDismiss
 from .projects import job_snapshot, state_snapshot
 
 router = APIRouter()
@@ -104,6 +105,90 @@ def select_engine(req: EngineSelect):
         return {"ok": True, "engine": req.engine}
 
 
+@router.get("/api/design/memories")
+def get_memories(query: str = "", limit: int = Query(default=20, ge=1, le=200)):
+    items = search_memories(ws.ROOT, query, limit=limit) if query.strip() else list_memories(ws.ROOT, limit=limit)
+    return {"items": items}
+
+
+@router.post("/api/design/memory/confirm")
+def confirm_memory(req: MemoryConfirm):
+    with ws.lock:
+        if req.project != ws.data.get("active"):
+            raise HTTPException(409, "当前工程已切换，请刷新再试")
+        project = ws.current()
+        messages = project.get("messages") or []
+        if req.message_index >= len(messages):
+            raise HTTPException(404, "未找到对应消息")
+        msg = messages[req.message_index]
+        proposals = msg.get("memory_proposals") or []
+        proposal = next(
+            (p for p in proposals if isinstance(p, dict) and p.get("id") == req.proposal_id),
+            None,
+        )
+        if proposal is None:
+            raise HTTPException(404, "未找到待确认的记忆建议")
+        if proposal.get("status") != "pending":
+            raise HTTPException(409, "该记忆建议已处理")
+        title = (req.title if req.title is not None else str(proposal.get("title") or "")).strip()
+        problem = (req.problem if req.problem is not None else str(proposal.get("problem") or "")).strip()
+        solution = (req.solution if req.solution is not None else str(proposal.get("solution") or "")).strip()
+        tags = req.tags if req.tags is not None else proposal.get("tags")
+        try:
+            item = save_memory(
+                ws.ROOT,
+                title=title,
+                problem=problem,
+                solution=solution,
+                tags=tags,
+                project_id=req.project,
+                project_name=project.get("name"),
+                source_version=msg.get("version"),
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        proposal["status"] = "confirmed"
+        proposal["memory_id"] = item["id"]
+        proposal["title"] = item["title"]
+        proposal["problem"] = item["problem"]
+        proposal["solution"] = item["solution"]
+        proposal["tags"] = item["tags"]
+        ws.persist()
+        return {"ok": True, "memory": item}
+
+
+@router.post("/api/design/memory/dismiss")
+def dismiss_memory(req: MemoryDismiss):
+    with ws.lock:
+        if req.project != ws.data.get("active"):
+            raise HTTPException(409, "当前工程已切换，请刷新再试")
+        project = ws.current()
+        messages = project.get("messages") or []
+        if req.message_index >= len(messages):
+            raise HTTPException(404, "未找到对应消息")
+        msg = messages[req.message_index]
+        proposals = msg.get("memory_proposals") or []
+        proposal = next(
+            (p for p in proposals if isinstance(p, dict) and p.get("id") == req.proposal_id),
+            None,
+        )
+        if proposal is None:
+            raise HTTPException(404, "未找到待确认的记忆建议")
+        if proposal.get("status") != "pending":
+            raise HTTPException(409, "该记忆建议已处理")
+        proposal["status"] = "dismissed"
+        ws.persist()
+        return {"ok": True}
+
+
+@router.post("/api/design/memory/delete")
+def remove_memory(req: MemoryDelete):
+    with ws.lock:
+        delete_memory(ws.ROOT, req.id)
+        ws.notify("state")
+        return {"ok": True}
+
+
 @router.post("/api/design/send")
 def send(req: Design):
     with ws.lock:
@@ -182,6 +267,7 @@ def send(req: Design):
             issue=issue,
             recent=project["messages"][-16:],
             ledger=project.get("ledger", [])[-16:],
+            memories=list_memories(ws.ROOT, limit=20),
             continuing=list(ws.job["instructions"]) if ws.job else [],
             preview_complete=bool(preview and report["complete"]),
             has_reference=bool(reference),

@@ -22,6 +22,8 @@ import numpy as np
 
 from studio.assembly.relations import drive as solve_drive
 from studio.checks.review import prepare_targets
+from studio.design.memory import list_memories, search_memories
+from studio.geometry.materials import MATERIAL_PRESET_LIST
 from studio.geometry.measure import angle_between, axis_distance, enclosed_area, minimum_distance
 from studio.geometry.render import DEFAULT_VIEWS, VIEWS, render_views
 from studio.geometry.runner import SandboxRunner
@@ -97,6 +99,22 @@ TOOL_SPECS: dict[str, dict] = {
         "output": "revision, path, views, parts, overlaps_highlighted, width, height, bounds_mm",
         "example": "easycad render --views iso,front,top --overlaps --out check.png",
     },
+    "memory": {
+        "summary": "查阅已确认的建模经验记忆，或在遇到并解决问题后向用户发起新增记忆确认请求（未经确认不自动写入）。",
+        "usage": "easycad memory (list [--limit N] | search [QUERY ...] [--query TEXT] [--limit N] | propose --title TEXT --problem TEXT --solution TEXT [--tags a,b])",
+        "args": {
+            "list": "列出已确认保存的建模经验记忆",
+            "search": "按关键词检索相关建模经验记忆",
+            "propose": "总结问题与解决经验，向用户提交待确认的记忆提案（仅在用户确认后持久化）",
+            "--title": "propose 时的简短标题",
+            "--problem": "propose 时遇到的问题描述",
+            "--solution": "propose 时的有效解决方法",
+            "--tags": "propose 时的逗号分隔标签（可选）",
+        },
+        "units": "无",
+        "output": "list/search 返回 items；propose 返回 status='pending' 的 proposal",
+        "example": "easycad memory search fillet",
+    },
     "help": {
         "summary": "列出全部可用命令，或查看指定命令的参数、单位与示例。",
         "usage": "easycad help [COMMAND]",
@@ -109,13 +127,28 @@ TOOL_SPECS: dict[str, dict] = {
 
 HELP_TOPICS: dict[str, dict] = {
     "model": {
-        "summary": "model.py 编写与实体发布约定（show / group / result / build / input.step）。",
+        "summary": "model.py 编写与实体发布约定（show / material / group / result / build / input.step）。",
         "details": (
-            '通过 show("key", shape, "名称", "#91a3b2") 发布实体，每次调用与保存 model.py 都会实时增量推送到工作台三维视口预览。'
+            '通过 show("key", shape, "名称", "#91a3b2", material="aluminum") 发布实体，每次调用与保存 model.py 都会实时增量推送到工作台三维视口预览。'
             '复杂多件模型可先保存关键基准件供工程师边看边审，再继续细化其余特征。'
+            '可按工程特性指定内置材质预设 material（运行 easycad help materials 查看全部 14 种预设），未显式传 color 时自动采用预设颜色。'
             '需要子装配时加 group="名称" 或 group=["上层","下层"]；参考包络面/片体可传 role="reference"。'
             "key 须唯一且以英文字母开头。也可赋值 result 或定义 build() 返回实体或字典。已导入 STEP 的项目目录下有 input.step 可直接复用。"
         ),
+    },
+    "materials": {
+        "summary": "内置工程材质预设库及 show(..., material=...) 用法。",
+        "presets": [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "category": p["category"],
+                "color": p["color"],
+                "density": p["density"],
+            }
+            for p in MATERIAL_PRESET_LIST
+        ],
+        "notes": '在 show("key", shape, "名称", material="brass") 中传入预设 ID；未传 color 时自动采用预设颜色，显式传 color 可覆盖颜色。',
     },
     "assembly": {
         "summary": "model.py 顶层 ASSEMBLY 运动副与装配约束声明格式。",
@@ -1212,6 +1245,54 @@ class ToolSession:
         )
         return {"revision": ident, **info}
 
+    def memory(
+        self,
+        *,
+        action: str,
+        query: str = "",
+        limit: int = 20,
+        title: str = "",
+        problem: str = "",
+        solution: str = "",
+        tags: str | list[str] | None = None,
+    ) -> dict:
+        act = action.strip().lower()
+        lim = max(1, min(int(limit), 100))
+        if act == "list":
+            items = list_memories(self.root, limit=lim)
+            return {"action": "list", "items": items}
+        if act == "search":
+            items = search_memories(self.root, query, limit=lim)
+            return {"action": "search", "query": query, "items": items}
+        if act == "propose":
+            clean_title = title.strip()
+            clean_problem = problem.strip()
+            clean_solution = solution.strip()
+            if not clean_title or not clean_problem or not clean_solution:
+                raise ValueError("memory propose 需要非空的 --title、--problem 与 --solution")
+            if isinstance(tags, str):
+                clean_tags = [t.strip() for t in tags.split(",") if t.strip()]
+            elif isinstance(tags, list):
+                clean_tags = [str(t).strip() for t in tags if str(t).strip()]
+            else:
+                clean_tags = []
+            proposal = {
+                "id": f"memprop-{uuid4().hex[:10]}",
+                "title": clean_title[:120],
+                "problem": clean_problem[:2000],
+                "solution": clean_solution[:2000],
+                "tags": clean_tags[:12],
+                "status": "pending",
+            }
+            self.progress(memory_proposal=proposal)
+            return {
+                "action": "propose",
+                "proposal": proposal,
+                "saved": False,
+                "note": "已向用户发起保存记忆确认请求，未经用户确认不会写入持久化记忆。",
+            }
+        raise ValueError(f"未知 memory 子命令: {action}（支持 list | search | propose）")
+
     def dispatch(self, cmd: str, params: dict) -> dict:
         if cmd == "build":
             return {"ok": True, **self.build(force=bool(params.get("force", False)))}
@@ -1271,6 +1352,24 @@ class ToolSession:
                     out=str(params.get("out", "preview.png")),
                 ),
             }
+        if cmd == "memory":
+            targets = params.get("targets") or []
+            if not targets:
+                raise ValueError("memory 需要子命令: list | search | propose")
+            sub = str(targets[0]).strip().lower()
+            query = str(params.get("query") or " ".join(str(t) for t in targets[1:])).strip()
+            return {
+                "ok": True,
+                **self.memory(
+                    action=sub,
+                    query=query,
+                    limit=int(params.get("limit", 20)),
+                    title=str(params.get("title") or ""),
+                    problem=str(params.get("problem") or ""),
+                    solution=str(params.get("solution") or ""),
+                    tags=params.get("tags"),
+                ),
+            }
         raise ValueError(f"未知命令: {cmd}")
 
     def poll(self) -> bool:
@@ -1296,7 +1395,18 @@ class ToolSession:
                 response = self.dispatch(cmd, params)
                 encoded = json.dumps(response, ensure_ascii=False, allow_nan=False)
             except Exception as exc:
-                encoded = json.dumps({"ok": False, "error": str(exc)[-1200:]}, ensure_ascii=False)
+                err_payload: dict = {"ok": False, "error": str(exc)[-1200:]}
+                if cmd in ("build", "check"):
+                    try:
+                        related = search_memories(self.root, str(exc), limit=3)
+                    except Exception:
+                        related = []
+                    if related:
+                        err_payload["related_memories"] = related
+                    err_payload["memory_hint"] = (
+                        "可运行 easycad memory search 查阅已保存经验；解决问题后可运行 easycad memory propose 向用户询问是否形成记忆。"
+                    )
+                encoded = json.dumps(err_payload, ensure_ascii=False)
             finally:
                 try:
                     entry.unlink()

@@ -27,26 +27,53 @@ def design(project, request):
 
     def progress(**updates):
         step = updates.pop("step", None)
+        thinking_entry = updates.pop("thinking_entry", None)
+        memory_proposal = updates.pop("memory_proposal", None)
         has_preview = "preview" in updates
         with ws.lock:
             if not ws.stop.is_set() and ws.job is not None:
                 if step is not None:
                     ws.upsert_job_step(step)
+                if thinking_entry is not None:
+                    ws.upsert_job_thinking(thinking_entry)
+                if memory_proposal is not None and isinstance(memory_proposal, dict):
+                    proposals = ws.job.setdefault("memory_proposals", [])
+                    pid = memory_proposal.get("id")
+                    if not pid or all(p.get("id") != pid for p in proposals):
+                        proposals.append(dict(memory_proposal))
+                if has_preview:
+                    preview = updates.get("preview")
+                    if isinstance(preview, dict) and preview.get("id"):
+                        rep = preview.get("report") if isinstance(preview.get("report"), dict) else None
+                        if rep and rep.get("complete") is True:
+                            turn_revs = ws.job.setdefault("turn_revisions", [])
+                            if all(r.get("revision") != preview["id"] for r in turn_revs):
+                                turn_revs.append(
+                                    {
+                                        "revision": preview["id"],
+                                        "title": str(updates.get("status") or "阶段建模"),
+                                        "report": rep,
+                                    }
+                                )
                 if updates:
                     ws.job.update(updates)
         ws.notify("state" if has_preview else "job")
 
+    attempt = 0
     while True:
         prompt, context, source, photo = request
+        run_context = {**context, "_attempt": attempt}
         try:
-            reply, ident = run_design(ws.ROOT, prompt, context, source, photo, ws.stop, progress)
+            reply, ident = run_design(ws.ROOT, prompt, run_context, source, photo, ws.stop, progress)
             role = "ai"
         except Exception as exc:
             role, reply, ident = "error", str(exc), None
         with ws.lock:
             if ws.job["follow"] is not None:
+                attempt += 1
                 request = ws.job["follow"]
                 ws.stop.clear()
+                ws.finalize_job_thinking()
                 ws.upsert_job_step(
                     {
                         "id": f"steer-{uuid4().hex[:8]}",
@@ -63,15 +90,24 @@ def design(project, request):
                     if ws.job["preview"]
                     else "正按补充要求继续设计",
                     note="",
-                    thinking="",
                     thinking_active=False,
                     follow=None,
                 )
                 ws.notify("state")
                 continue
+            ws.finalize_job_thinking()
             baseline = project["current"]
             final_thinking = (ws.job.get("thinking") or "").strip()
             final_thinking_ms = ws.job.get("thinking_ms") or 0
+            final_thinking_entries = [
+                dict(e)
+                for e in (ws.job.get("thinking_entries") or [])
+                if isinstance(e, dict) and str(e.get("text") or "").strip()
+            ]
+            final_proposals = [
+                dict(p) for p in (ws.job.get("memory_proposals") or []) if isinstance(p, dict)
+            ]
+            turn_revs = list(ws.job.get("turn_revisions") or [])
             final_steps = _clean_steps(ws.job.get("steps"))
             started_at = ws.job.get("started_at") or time.time()
             elapsed_ms = max(1, int((time.time() - started_at) * 1000))
@@ -86,13 +122,37 @@ def design(project, request):
                 while len(candidates) > 8:
                     project.setdefault("previous_drafts", []).append(candidates.pop(0))
                 project["draft"] = draft
-                if not baseline and not project["versions"]:
+                if not baseline and not project["versions"] and not project.get("custom_name"):
                     project["name"] = ws.job["origin"][:30]
+                prev_evo_rev = baseline
+                for item in turn_revs:
+                    rev = item.get("revision")
+                    if rev and rev != ident:
+                        ws.append_evolution_step(
+                            project,
+                            revision=rev,
+                            title=str(item.get("title") or "阶段建模"),
+                            kind="build",
+                            report=item.get("report"),
+                            parent_revision=prev_evo_rev,
+                        )
+                        prev_evo_rev = rev
+                ws.append_evolution_step(
+                    project,
+                    revision=ident,
+                    title=prompt.strip()[:80] or "候选方案",
+                    kind="candidate",
+                    parent_revision=prev_evo_rev,
+                )
             msg = dict(role=role, text=reply, version=ident or baseline)
             if role == "ai":
                 if final_thinking:
                     msg["thinking"] = final_thinking
                     msg["thinking_ms"] = final_thinking_ms
+                if final_thinking_entries:
+                    msg["thinking_entries"] = final_thinking_entries
+                if final_proposals:
+                    msg["memory_proposals"] = final_proposals
                 if final_steps:
                     msg["steps"] = final_steps
                     msg["elapsed_ms"] = elapsed_ms

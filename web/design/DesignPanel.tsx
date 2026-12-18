@@ -3,6 +3,7 @@ import { pairReading, summary, type Pair } from '../checks/results'
 import { useState, useEffect, useRef } from 'react'
 import {
   ArrowUp,
+  BookMarked,
   ImagePlus,
   Box,
   Check,
@@ -16,11 +17,12 @@ import {
   Undo2,
   X,
 } from 'lucide-react'
-import { type Hit, fmt, surfaceName } from '../shared/types'
+import { type Hit, fmt, json, surfaceName } from '../shared/types'
 import { HitIcon } from '../shared/inspect'
 import { ProjectBrief, Review, readReference } from './review'
 import { AssistantMarkdown } from './AssistantMarkdown'
-import { ThinkingBlock } from './ThinkingBlock'
+import { ThinkingStream } from './ThinkingBlock'
+import { MemoryPanel, MemoryProposalList, type MemoryConfirmEdits } from './MemoryPanel'
 import './design.css'
 
 import type { SessionControl } from './session'
@@ -80,7 +82,7 @@ export function DesignPanel({
   send: (text: string, includeView: boolean, attachment: string) => Promise<boolean>
   ready: boolean
 }) {
-  const { state, act, busy, pending } = session
+  const { state, act, busy, pending, running } = session
   const { project, job, model, connected } = state!
   const engineNames = { agy: 'Antigravity', codex: 'Codex', gemini: 'Gemini' } as const
   const engine = state!.engine || 'agy'
@@ -90,6 +92,8 @@ export function DesignPanel({
   const [text, setText] = useState('')
   const [view, setView] = useState(true)
   const [editing, setEditing] = useState(false)
+  const [memoryOpen, setMemoryOpen] = useState(false)
+  const [memoryBusy, setMemoryBusy] = useState(false)
   const [attachment, attach] = useState('')
   const [imageError, setImageError] = useState('')
   const [reading, read] = useState(false)
@@ -132,8 +136,42 @@ export function DesignPanel({
     if (!el) return
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120
     if (nearBottom) el.scrollTop = el.scrollHeight
-  }, [lines.length, job?.status, job?.note, job?.thinking, status])
+  }, [lines.length, job?.status, job?.note, job?.thinking, job?.thinking_entries?.length, status])
   const disabled = lostPick || pending || reading || editing || !!job?.changing || !connected || !canSend
+  async function postMemoryAction(route: string, payload: Record<string, unknown>) {
+    setMemoryBusy(true)
+    try {
+      if (!running) {
+        await act(route, payload)
+      } else {
+        await json('/api/' + route, {
+          method: 'POST',
+          headers: { 'X-EasyCAD': '1', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ project: state!.active, ...payload }),
+        })
+      }
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+  async function confirmProposal(messageIndex: number, proposalId: string, edits?: MemoryConfirmEdits) {
+    await postMemoryAction('design/memory/confirm', {
+      project: state!.active,
+      message_index: messageIndex,
+      proposal_id: proposalId,
+      ...(edits || {}),
+    })
+  }
+  async function dismissProposal(messageIndex: number, proposalId: string) {
+    await postMemoryAction('design/memory/dismiss', {
+      project: state!.active,
+      message_index: messageIndex,
+      proposal_id: proposalId,
+    })
+  }
+  async function deleteMemoryItem(id: string) {
+    await postMemoryAction('design/memory/delete', { id })
+  }
   async function submit() {
     if (disabled || !text.trim()) return
     if (await send(text, view, attachment)) {
@@ -147,6 +185,20 @@ export function DesignPanel({
         <Sparkles />
         设计助手
         <i />
+        <button
+          type="button"
+          className={'memory-trigger' + (memoryOpen ? ' open' : '')}
+          title="查看或检索建模经验记忆"
+          aria-label="建模经验记忆"
+          aria-expanded={memoryOpen}
+          onClick={() => setMemoryOpen((v) => !v)}
+        >
+          <BookMarked />
+          <span>记忆</span>
+          {(state!.memories?.length ?? 0) > 0 && (
+            <span className="memory-trigger-count">{state!.memories!.length}</span>
+          )}
+        </button>
         {nextEngine ? (
           <button
             className={connected ? 'engine available' : 'engine'}
@@ -168,6 +220,12 @@ export function DesignPanel({
           <PanelRightClose />
         </button>
       </div>
+      <MemoryPanel
+        open={memoryOpen}
+        onClose={() => setMemoryOpen(false)}
+        memories={state!.memories || []}
+        onDelete={deleteMemoryItem}
+      />
       <ProjectBrief
         value={project.brief || ''}
         disabled={pending}
@@ -223,13 +281,27 @@ export function DesignPanel({
               </button>
             ))}
             {line.issue && <div className="cited">检查引用 · {pairReading(line.issue)}</div>}
-            {line.role === 'ai' && line.thinking && (
-              <ThinkingBlock text={line.thinking} durationMs={line.thinking_ms} hasReply />
+            {line.role === 'ai' && (line.thinking_entries?.length || line.thinking) && (
+              <ThinkingStream
+                entries={line.thinking_entries}
+                fallbackText={line.thinking}
+                fallbackDurationMs={line.thinking_ms}
+                hasReply
+              />
             )}
             {line.role === 'ai' ? (
               <AssistantMarkdown text={line.text} parts={model.parts} onFocusPart={choosePart} />
             ) : (
               line.text
+            )}
+            {line.role === 'ai' && !!line.memory_proposals?.length && (
+              <MemoryProposalList
+                proposals={line.memory_proposals}
+                interactive
+                busy={memoryBusy || pending}
+                onConfirm={(proposalId, edits) => confirmProposal(i, proposalId, edits)}
+                onDismiss={(proposalId) => dismissProposal(i, proposalId)}
+              />
             )}
             {line.role === 'error' && (
               <button
@@ -257,16 +329,20 @@ export function DesignPanel({
               <LoaderCircle className="spin" />
               <span>{job.status}</span>
             </div>
-            <ThinkingBlock
-              text={job.thinking}
-              active={Boolean(job.thinking_active)}
+            <ThinkingStream
+              entries={job.thinking_entries}
+              fallbackText={job.thinking}
+              fallbackActive={Boolean(job.thinking_active)}
+              fallbackDurationMs={job.thinking_ms}
               hasReply={Boolean(job.note)}
-              durationMs={job.thinking_ms}
             />
             {job.note && (
               <div className="job-note">
                 <AssistantMarkdown text={job.note} parts={model.parts} onFocusPart={choosePart} />
               </div>
+            )}
+            {!!job.memory_proposals?.length && (
+              <MemoryProposalList proposals={job.memory_proposals} interactive={false} />
             )}
           </div>
         )}

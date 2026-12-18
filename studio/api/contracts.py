@@ -78,3 +78,42 @@ class MeasureRequest(Action):
 class Drive(Action):
     index: int = Field(ge=0)
     value: FiniteFloat
+
+
+class MemoryConfirm(BaseModel):
+    project: str
+    message_index: int = Field(ge=0)
+    proposal_id: str = Field(min_length=1)
+    title: str | None = None
+    problem: str | None = None
+    solution: str | None = None
+    tags: list[str] | None = None
+
+
+class MemoryDismiss(BaseModel):
+    project: str
+    message_index: int = Field(ge=0)
+    proposal_id: str = Field(min_length=1)
+
+
+class MemoryDelete(BaseModel):
+    id: str = Field(min_length=1)
+
+
+class AppearanceUpdate(BaseModel):
+    project: str
+    version: str
+    key: str
+    material: str | None = None
+    color: str | None = None
+
+
+class VideoExportRequest(BaseModel):
+    project: str
+    format: Literal["mp4", "webm"] = "mp4"
+    fps: int = Field(default=24, ge=1, le=60)
+    hold_sec: float = Field(default=1.0, ge=0.2, le=5.0)
+    width: int = Field(default=1280, ge=320, le=1920)
+    height: int = Field(default=720, ge=240, le=1080)
+    frames: list[str] | None = None
+    step_titles: list[str] | None = None

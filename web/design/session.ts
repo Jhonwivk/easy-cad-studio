@@ -36,6 +36,50 @@ export type ActionStep = {
   parts?: string[]
 }
 
+export type ThinkingEntry = {
+  id: string
+  title?: string
+  text: string
+  active?: boolean
+  duration_ms?: number
+  seq: number
+}
+
+export type MemoryItem = {
+  id: string
+  title: string
+  problem: string
+  solution: string
+  tags: string[]
+  project_id?: string | null
+  project_name?: string | null
+  source_version?: string | null
+  created_at: number
+  updated_at: number
+}
+
+export type MemoryProposal = {
+  id: string
+  title: string
+  problem: string
+  solution: string
+  tags: string[]
+  status: 'pending' | 'confirmed' | 'dismissed'
+  memory_id?: string | null
+}
+
+export type EvolutionStep = {
+  id: string
+  seq: number
+  revision: string
+  title: string
+  kind: 'import' | 'preview' | 'build' | 'candidate' | 'accepted'
+  parts_count: number
+  labels: string[]
+  timestamp: number
+  parent_revision?: string | null
+}
+
 export type JobState = {
   id: string
   changing: boolean
@@ -45,17 +89,11 @@ export type JobState = {
   thinking?: string
   thinking_active?: boolean
   thinking_ms?: number
+  thinking_entries?: ThinkingEntry[]
+  memory_proposals?: MemoryProposal[]
   steps?: ActionStep[]
   preview_id?: string | null
   preview_complete?: boolean
-}
-
-export type TimelineSnapshot = {
-  project?: string
-  version?: string | null
-  steps: ActionStep[]
-  elapsed_ms?: number
-  status?: 'done' | 'error' | 'stopped'
 }
 
 export type Line = {
@@ -64,6 +102,8 @@ export type Line = {
   version?: string | null
   thinking?: string
   thinking_ms?: number
+  thinking_entries?: ThinkingEntry[]
+  memory_proposals?: MemoryProposal[]
   steps?: ActionStep[]
   elapsed_ms?: number
   supplement?: boolean
@@ -81,11 +121,12 @@ export type Session = {
     versions: Revision[]
     draft: Revision | null
     candidates?: Candidate[]
+    evolution?: EvolutionStep[]
     messages: Line[]
   }
   projects: Revision[]
+  memories?: MemoryItem[]
   job: JobState | null
-  timeline?: TimelineSnapshot | null
   before?: Model | null
   stable?: Model | null
   model: Model
@@ -96,6 +137,7 @@ export type Session = {
 
 const CONCURRENT_ROUTES = new Set([
   'stop',
+  'rename',
   'design/send',
   'design/lock',
   'design/brief',
