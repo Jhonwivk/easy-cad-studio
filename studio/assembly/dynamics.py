@@ -100,6 +100,7 @@ def _solve_exudyn_pose_loads(
     mass_props: dict[str, dict[str, Any]],
     gravity_m_s2: np.ndarray,
     external_torque_nm: float = 0.0,
+    loop_joints: set[int] | None = None,
 ) -> dict[str, Any]:
     """Build an Exudyn multi-body DAE system at the given pose and solve exact static equilibrium loads."""
     exu.config.suppressWarnings = True
@@ -109,6 +110,7 @@ def _solve_exudyn_pose_loads(
     o_ground = mbs.CreateGround(referencePosition=[0.0, 0.0, 0.0])
     grounds = set(assembly.get("grounded") or [])
     joints = assembly.get("joints") or []
+    loop_set = loop_joints or set()
 
     # Create rigid bodies for every active non-grounded part at its current pose
     body_ids: dict[str, int] = {}
@@ -133,7 +135,9 @@ def _solve_exudyn_pose_loads(
             gravity=gravity_m_s2.tolist(),
         )
 
-    # Create Exudyn joints in the posed world frame; lock the driver DOF to read exact driving torque/force
+    # Create Exudyn joints in the posed world frame; lock the driver DOF to read exact driving torque/force.
+    # For closed-loop cut joints, relax redundant out-of-plane constraints (in local frame where Z = joint axis)
+    # so planar 4-bar / SLA suspension loops have a full-rank KKT Jacobian without changing physical load paths.
     joint_obj_ids: dict[int, tuple[int, np.ndarray]] = {}
     eye4 = np.eye(4)
 
@@ -155,9 +159,15 @@ def _solve_exudyn_pose_loads(
 
         kind = j["kind"]
         is_driver = idx == driver_index
+        is_loop_cut = idx in loop_set and not is_driver
         if is_driver or kind == "rigid":
             # Lock all 6 axes (local Z aligned with joint axis) so TorqueLocal[2] / ForceLocal[2] is exact drive load
             constrained = [1, 1, 1, 1, 1, 1]
+        elif is_loop_cut and kind == "revolute":
+            # In-plane pin closure (local X & Y translations perpendicular to revolute axis Z) eliminates 3 redundant 3D constraints
+            constrained = [1, 1, 0, 0, 0, 0]
+        elif is_loop_cut and kind == "slider":
+            constrained = [1, 1, 0, 0, 0, 1]
         elif kind == "revolute":
             constrained = [1, 1, 1, 1, 1, 0]
         elif kind == "slider":
@@ -294,6 +304,7 @@ def run_dynamics(
             mass_props,
             gravity_m_s2,
             external_torque_nm=ext_torque_nm,
+            loop_joints=set(model.loop_joints),
         )
         # Power estimate at constant operating RPM: P = |tau| * |omega|
         power_w = abs(loads["drive_torque_nm"]) * abs(omega_rad_s) if joint["kind"] == "revolute" else 0.0

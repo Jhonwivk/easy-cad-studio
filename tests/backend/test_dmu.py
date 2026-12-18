@@ -346,3 +346,35 @@ show("arm", arm, "摆臂")
         r_mesh = client.get(f"/api/dmu/mesh/{ident}/{env_mesh}")
         assert r_mesh.status_code == 200
         assert len(r_mesh.json()["vertices"]) > 0
+
+
+def test_exudyn_closed_loop_four_bar_dynamics_solves_without_redundancy_singularity(tmp_path: Path):
+    """Verify closed-loop planar 4-bar (double-wishbone topology) solves cleanly in Exudyn without singular KKT."""
+    base = Box(20, 40, 120).moved(Location((0, -20, 50)))
+    lower = Box(20, 100, 12).moved(Location((0, 50, 0)))
+    upper = Box(20, 80, 12).moved(Location((0, 60, 80)))
+    knuckle = Box(20, 16, 80).moved(Location((0, 100, 40)))
+    asm = evaluate(
+        {
+            "grounded": ["base"],
+            "joints": [
+                {"a": "base", "b": "lower", "kind": "revolute", "origin": [0, 0, 0], "axis": [1, 0, 0], "limits": [-15, 15]},
+                {"a": "lower", "b": "knuckle", "kind": "revolute", "origin": [0, 100, 0], "axis": [1, 0, 0]},
+                {"a": "knuckle", "b": "upper", "kind": "revolute", "origin": [0, 100, 80], "axis": [1, 0, 0]},
+                {"a": "base", "b": "upper", "kind": "revolute", "origin": [0, 20, 80], "axis": [1, 0, 0]},
+            ],
+        },
+        [{"key": k} for k in ("base", "lower", "upper", "knuckle")],
+        tmp_path,
+    )
+    assert not asm["issues"]
+    dyn = run_dynamics(
+        {"base": base, "lower": lower, "upper": upper, "knuckle": knuckle},
+        asm,
+        0,
+        samples=7,
+    )
+    assert len(dyn["curve"]) == 7
+    assert abs(dyn["peak_torque_nmm"]) > 0.0
+    assert dyn["peak_bearing_force_n"] > 0.0
+
