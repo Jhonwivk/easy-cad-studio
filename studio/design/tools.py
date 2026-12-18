@@ -99,6 +99,28 @@ TOOL_SPECS: dict[str, dict] = {
         "output": "revision, path, views, parts, overlaps_highlighted, width, height, bounds_mm",
         "example": "easycad render --views iso,front,top --overlaps --out check.png",
     },
+    "dmu": {
+        "summary": "受控执行工业级 DMU 核验（雅可比 DOF/死点诊断、零漏报扫掠与二分撞停、纯 B-Rep 自动配副、DFA 拆装通道、Exudyn 动力学载荷）。仅在用户明确要求或确认后调用。",
+        "usage": "easycad dmu (--diagnose | --verify [--joint N] [--min-gap MM] [--find-stop] [--envelope] | --infer | --disassembly [--part KEY] | --dynamics --joint N [--rpm 60] [--torque 500] [--gravity 0,0,-9806.65])",
+        "args": {
+            "--diagnose": "秒级运行解析雅可比 SVD 自由度、过约束、闭链残差与死点诊断",
+            "--verify": "执行 Coal 凹网格粗筛 + Lipschitz 自适应防漏检扫掠与二分精确撞停",
+            "--joint": "可选；ASSEMBLY.joints 中的 0-based 运动副序号",
+            "--min-gap": "可选；目标最小动态间隙 (mm)",
+            "--find-stop": "开启二分法精确物理撞停搜索",
+            "--envelope": "生成运动件全行程扫掠参考包络网格",
+            "--infer": "基于纯 B-Rep 几何接触图推断外部 STEP 的候选配合关系",
+            "--disassembly": "执行 DFA 无碰撞拆装抽离通道核验",
+            "--part": "可选；仅核验指定零件的拆装通道",
+            "--dynamics": "运行 Exudyn 多体动力学计算驱动扭矩与轴承支反力",
+            "--rpm": "可选；稳态转速 (RPM)",
+            "--torque": "可选；外加负载扭矩 (N·mm)",
+            "--gravity": "可选；重力加速度向量 mm/s²，默认 0,0,-9806.65",
+        },
+        "units": "角度 deg，位移/间隙 mm，体积 mm³，力 N，力矩 N·mm，功率 W",
+        "output": "diagnosis / sweeps / inferred / disassembly / dynamics 结构化真值证据",
+        "example": "easycad dmu --verify --joint 0 --find-stop --envelope",
+    },
     "memory": {
         "summary": "查阅已确认的建模经验记忆，或在遇到并解决问题后向用户发起新增记忆确认请求（未经确认不自动写入）。",
         "usage": "easycad memory (list [--limit N] | search [QUERY ...] [--query TEXT] [--limit N] | propose --title TEXT --problem TEXT --solution TEXT [--tags a,b])",
@@ -262,7 +284,18 @@ def parse_args(argv):
     positionals = []
     while i < len(rest):
         tok = rest[i]
-        if tok in ("--force", "--overlaps", "--sweep"):
+        if tok in (
+            "--force",
+            "--overlaps",
+            "--sweep",
+            "--diagnose",
+            "--verify",
+            "--find-stop",
+            "--envelope",
+            "--infer",
+            "--disassembly",
+            "--dynamics",
+        ):
             params[tok[2:]] = True
             i += 1
         elif tok.startswith("--") and "=" in tok:
@@ -1293,6 +1326,77 @@ class ToolSession:
             }
         raise ValueError(f"未知 memory 子命令: {action}（支持 list | search | propose）")
 
+    def dmu(
+        self,
+        *,
+        diagnose: bool = False,
+        verify: bool = False,
+        infer: bool = False,
+        disassembly: bool = False,
+        dynamics: bool = False,
+        joint: int | None = None,
+        min_gap: float = 0.0,
+        find_stop: bool = True,
+        envelope: bool = False,
+        part: str | None = None,
+        rpm: float = 0.0,
+        torque: float = 0.0,
+        gravity: str | None = None,
+    ) -> dict:
+        if not any((diagnose, verify, infer, disassembly, dynamics)):
+            raise ValueError("easycad dmu 需要至少一个模式参数: --diagnose | --verify | --infer | --disassembly | --dynamics")
+        ident, report = self._active_revision(auto_build=True)
+        assembly = report.get("assembly") or {}
+        if diagnose and not any((verify, infer, disassembly, dynamics)):
+            from studio.assembly.solver import diagnose_assembly
+
+            diag = diagnose_assembly(assembly)
+            return {"revision": ident, "diagnosis": diag}
+
+        parts = [p for p in report.get("parts") or [] if p.get("role", "solid") == "solid"]
+        if not parts:
+            raise ValueError("当前版本没有可分析的实体零件")
+        geo = _geometry_dir(self.root, ident)
+        files = {p["key"]: geo / f"p-{p['key']}.brep" for p in parts}
+        out = Path(self._scratch.name) / f"dmu-{uuid4().hex[:10]}"
+
+        if infer:
+            res = SandboxRunner().run("", out, self.stop, inspection=(files, {"targets": [], "dmu": {"mode": "infer"}}))
+            return {"revision": ident, "inferred": res}
+
+        grav_vec = (0.0, 0.0, -9806.65)
+        if gravity:
+            toks = [float(x.strip()) for x in str(gravity).split(",") if x.strip()]
+            if len(toks) != 3:
+                raise ValueError("--gravity 格式应为 gx,gy,gz (mm/s²)")
+            grav_vec = (toks[0], toks[1], toks[2])
+
+        dyn_cfg = (
+            {
+                "rpm": float(rpm),
+                "external_torque_nmm": float(torque),
+                "gravity_mm_s2": list(grav_vec),
+                "samples": 17,
+            }
+            if dynamics
+            else None
+        )
+        dmu_spec = {
+            "mode": "run",
+            "assembly": assembly,
+            "joint": int(joint) if joint is not None else None,
+            "sweep": bool(verify),
+            "find_stop": bool(find_stop),
+            "envelope": bool(envelope),
+            "disassembly": bool(disassembly),
+            "part_keys": [part] if part else None,
+            "min_gap_mm": float(min_gap),
+            "parts_meta": report.get("parts") or [],
+            "dynamics": dyn_cfg,
+        }
+        res = SandboxRunner().run("", out, self.stop, inspection=(files, {"targets": [], "dmu": dmu_spec}))
+        return {"revision": ident, **res}
+
     def dispatch(self, cmd: str, params: dict) -> dict:
         if cmd == "build":
             return {"ok": True, **self.build(force=bool(params.get("force", False)))}
@@ -1350,6 +1454,25 @@ class ToolSession:
                     parts=params.get("parts"),
                     overlaps=bool(params.get("overlaps", False)),
                     out=str(params.get("out", "preview.png")),
+                ),
+            }
+        if cmd == "dmu":
+            return {
+                "ok": True,
+                **self.dmu(
+                    diagnose=bool(params.get("diagnose", False)),
+                    verify=bool(params.get("verify", False)),
+                    infer=bool(params.get("infer", False)),
+                    disassembly=bool(params.get("disassembly", False)),
+                    dynamics=bool(params.get("dynamics", False)),
+                    joint=int(params["joint"]) if "joint" in params else None,
+                    min_gap=float(params.get("min-gap", 0.0)),
+                    find_stop=bool(params.get("find-stop", True)),
+                    envelope=bool(params.get("envelope", False)),
+                    part=params.get("part"),
+                    rpm=float(params.get("rpm", 0.0)),
+                    torque=float(params.get("torque", 0.0)),
+                    gravity=params.get("gravity"),
                 ),
             }
         if cmd == "memory":

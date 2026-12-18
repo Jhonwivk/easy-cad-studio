@@ -17,6 +17,11 @@ def main():
     # Import trusted modules before isolation. A review dependency cannot block
     # a design worker or an imported STEP from opening.
     if Path("../inspect.json").is_file():
+        import studio.assembly.contact_graph  # noqa: F401
+        import studio.assembly.disassembly  # noqa: F401
+        import studio.assembly.dynamics  # noqa: F401
+        import studio.assembly.solver  # noqa: F401
+        import studio.checks.swept_dmu  # noqa: F401
         from studio.checks.interference import run_inspection as run
     else:
         from studio.geometry.build import build

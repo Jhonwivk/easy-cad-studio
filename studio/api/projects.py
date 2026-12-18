@@ -41,6 +41,7 @@ def model_snapshot(project, ident, report):
         roots=ws.model_tree(report, project["name"]),
         assembly=report.get("assembly"),
         checks=review.read(ws.ROOT / ident) if report["complete"] else None,
+        dmu=ws.read_dmu_report(ident) if report["complete"] else None,
         exchange=report.get("exchange"),
         complete=report["complete"],
     )

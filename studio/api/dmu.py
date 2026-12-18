@@ -1,0 +1,226 @@
+"""Controlled deterministic DMU endpoints: B-Rep auto-mating, confirmation, swept DMU, DFA & Exudyn."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
+from starlette.concurrency import run_in_threadpool
+
+from studio.assembly import relations
+from studio.geometry.runner import SandboxRunner
+from studio.projects import workspace as ws
+from studio.projects.artifacts import mesh_path
+from studio.projects.storage import write_json
+
+router = APIRouter()
+
+_DMU_MESH_RE = re.compile(r"^(x-dmu|env)-[A-Za-z0-9_-]{1,48}\.json$")
+_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,79}$")
+
+
+class DmuInferRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project: str
+    version: str
+
+
+class DmuConfirmRelationsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project: str
+    version: str
+    grounded: list[str] = Field(default_factory=list)
+    joints: list[dict[str, Any]] = Field(default_factory=list)
+    constraints: list[dict[str, Any]] = Field(default_factory=list)
+    couplings: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class DynamicsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rpm: FiniteFloat = Field(default=0.0, ge=0.0, le=50000.0)
+    external_torque_nmm: FiniteFloat = 0.0
+    gravity_mm_s2: tuple[FiniteFloat, FiniteFloat, FiniteFloat] = (0.0, 0.0, -9806.65)
+    densities: dict[str, FiniteFloat] | None = None
+    samples: int = Field(default=17, ge=3, le=61)
+
+
+class DmuRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project: str
+    version: str
+    joint: int | None = Field(default=None, ge=0)
+    sweep: bool = True
+    find_stop: bool = True
+    envelope: bool = False
+    disassembly: bool = False
+    part_keys: list[str] | None = None
+    dynamics: DynamicsConfig | None = None
+    min_gap_mm: FiniteFloat = Field(default=0.0, ge=0.0)
+
+
+def _resolve_revision(project_id: str, version: str) -> tuple[dict, dict, dict[str, Path]]:
+    with ws.lock:
+        project = (ws.data.get("projects") or {}).get(project_id)
+        if project is None:
+            raise HTTPException(404, "找不到指定工程")
+        if version not in ws.valid_project_versions(project):
+            raise HTTPException(409, "版本不属于当前工程，请刷新后再试")
+        report = ws.read_report(version)
+    if not report:
+        raise HTTPException(404, "找不到指定版本的几何报告")
+    solid_parts = [p for p in report.get("parts") or [] if p.get("role", "solid") == "solid"]
+    if not solid_parts:
+        raise HTTPException(422, "当前版本没有可分析的实体零件")
+    files: dict[str, Path] = {}
+    for p in solid_parts:
+        key = p["key"]
+        if not _KEY_RE.fullmatch(key):
+            raise HTTPException(422, f"非法零件标识: {key}")
+        brep = mesh_path(version, f"p-{key}.json").with_suffix(".brep")
+        if not brep.is_file():
+            geo_brep = ws.ROOT / version / "geometry" / f"p-{key}.brep"
+            if geo_brep.is_file():
+                brep = geo_brep
+            else:
+                raise HTTPException(422, f"零件 {key} 缺少精确 B-Rep 文件")
+        files[key] = brep
+    return project, report, files
+
+
+def _run_infer_sync(version: str, files: dict[str, Path]) -> dict[str, Any]:
+    with TemporaryDirectory(prefix="easycad-dmu-infer-") as tmp:
+        out = Path(tmp) / "infer"
+        spec = {"targets": [], "dmu": {"mode": "infer"}}
+        return SandboxRunner().run("", out, Event(), inspection=(files, spec))
+
+
+def _run_dmu_sync(version: str, report: dict, files: dict[str, Path], req: DmuRunRequest) -> dict[str, Any]:
+    assembly = report.get("assembly") or {}
+    if (req.sweep or req.dynamics is not None) and (not assembly or not assembly.get("joints")):
+        if not req.disassembly:
+            raise HTTPException(422, "当前版本未定义运动副，请先自动识别或声明配合关系")
+
+    dynamic_targets = [
+        t
+        for t in (report.get("requirements") or [])
+        if isinstance(t, dict) and t.get("kind") in ("dynamic_gap", "stroke", "hard_stop")
+    ]
+    dmu_spec: dict[str, Any] = {
+        "mode": "run",
+        "assembly": assembly,
+        "joint": req.joint,
+        "sweep": req.sweep,
+        "find_stop": req.find_stop,
+        "envelope": req.envelope,
+        "disassembly": req.disassembly,
+        "part_keys": req.part_keys,
+        "min_gap_mm": float(req.min_gap_mm),
+        "dynamic_targets": dynamic_targets,
+        "parts_meta": report.get("parts") or [],
+        "dynamics": req.dynamics.model_dump(mode="json") if req.dynamics is not None else None,
+    }
+    dmu_dir = ws.ROOT / version / "dmu"
+    dmu_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="easycad-dmu-run-") as tmp:
+        out = Path(tmp) / "run"
+        result = SandboxRunner().run("", out, Event(), inspection=(files, {"targets": [], "dmu": dmu_spec}))
+        geo_out = out / "geometry"
+        if geo_out.is_dir():
+            for child in geo_out.iterdir():
+                if child.is_file() and _DMU_MESH_RE.fullmatch(child.name):
+                    shutil.copy2(child, dmu_dir / child.name)
+    result["version"] = version
+    result["generated_at"] = round(time.time(), 3)
+    write_json(dmu_dir / "dmu_report.json", result)
+    ws.notify("state")
+    return result
+
+
+@router.post("/api/dmu/infer")
+async def dmu_infer(req: DmuInferRequest):
+    _, _, files = _resolve_revision(req.project, req.version)
+    inferred = await run_in_threadpool(_run_infer_sync, req.version, files)
+    return {"ok": True, "version": req.version, "inferred": inferred}
+
+
+@router.post("/api/dmu/confirm_relations")
+def dmu_confirm_relations(req: DmuConfirmRelationsRequest):
+    _, report, _ = _resolve_revision(req.project, req.version)
+    # Strip inference-only keys before strict Pydantic evaluation in relations.evaluate
+    clean_joints = []
+    for j in req.joints:
+        item = {
+            k: v
+            for k, v in j.items()
+            if k in ("a", "b", "label", "kind", "origin", "axis", "limits") and v is not None
+        }
+        item["status"] = "confirmed"
+        clean_joints.append(item)
+    clean_constraints = [
+        {
+            k: v
+            for k, v in m.items()
+            if k in ("a", "b", "label", "kind", "face_a", "face_b", "value") and v is not None
+        }
+        for m in req.constraints
+    ]
+    raw_def = {
+        "grounded": list(req.grounded),
+        "joints": clean_joints,
+        "constraints": clean_constraints,
+        "couplings": list(req.couplings),
+    }
+    geo_dir = ws.ROOT / req.version / "picking-v2"
+    if not geo_dir.is_dir():
+        geo_dir = ws.ROOT / req.version / "geometry"
+    evaluated = relations.evaluate(raw_def, report.get("parts") or [], geo_dir)
+    if evaluated.get("issues"):
+        raise HTTPException(422, "；".join(evaluated["issues"]))
+
+    dmu_dir = ws.ROOT / req.version / "dmu"
+    dmu_dir.mkdir(parents=True, exist_ok=True)
+    write_json(dmu_dir / "assembly_override.json", evaluated)
+    # Clear stale dmu_report.json when relations change
+    old_rep = dmu_dir / "dmu_report.json"
+    if old_rep.is_file():
+        old_rep.unlink()
+    ws.notify("state")
+    return {"ok": True, "version": req.version, "assembly": evaluated}
+
+
+@router.post("/api/dmu/run")
+async def dmu_run(req: DmuRunRequest):
+    _, report, files = _resolve_revision(req.project, req.version)
+    result = await run_in_threadpool(_run_dmu_sync, req.version, report, files, req)
+    return {"ok": True, "report": result}
+
+
+@router.get("/api/dmu/report")
+def dmu_report(project: str, version: str):
+    _resolve_revision(project, version)
+    rep = ws.read_dmu_report(version)
+    if rep is None:
+        return {"status": "not_run", "version": version}
+    return rep
+
+
+@router.get("/api/dmu/mesh/{ident}/{name}")
+def dmu_mesh(ident: str, name: str):
+    if not _DMU_MESH_RE.fullmatch(name):
+        raise HTTPException(404, "无效 DMU 网格文件名")
+    with ws.lock:
+        valid = any(ident in ws.valid_project_versions(p) for p in (ws.data.get("projects") or {}).values())
+    if not valid:
+        raise HTTPException(404, "找不到指定版本")
+    target = ws.ROOT / ident / "dmu" / name
+    if not target.is_file() or target.is_symlink():
+        raise HTTPException(404, "找不到 DMU 网格")
+    return FileResponse(target, media_type="application/json", headers={"Cache-Control": "no-store"})

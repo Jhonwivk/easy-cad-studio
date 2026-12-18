@@ -6,7 +6,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from studio.api import design, geometry, projects
+from studio.api import design, dmu, geometry, projects
 from studio.projects.storage import BASE
 from studio.projects.workspace import lifespan
 
@@ -28,6 +28,6 @@ async def local(request: Request, call_next):
     return response
 
 
-for router in (design.router, geometry.router, projects.router):
+for router in (design.router, dmu.router, geometry.router, projects.router):
     app.include_router(router)
 app.mount("/", StaticFiles(directory=BASE / "dist", html=True, check_dir=False), name="web")

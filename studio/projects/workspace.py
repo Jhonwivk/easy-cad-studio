@@ -298,11 +298,42 @@ def apply_appearance(ident: str, report: dict | None) -> dict | None:
     return out
 
 
+def apply_assembly_override(ident: str, report: dict | None) -> dict | None:
+    """Overlay user-confirmed DMU relations from dmu/assembly_override.json without mutating geometry/report.json."""
+    if not ident or not report or not isinstance(report, dict):
+        return report
+    path = ROOT / ident / "dmu" / "assembly_override.json"
+    if not path.is_file():
+        return report
+    try:
+        assembly = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return report
+    if not isinstance(assembly, dict):
+        return report
+    out = dict(report)
+    out["assembly"] = assembly
+    return out
+
+
+def read_dmu_report(ident: str | None) -> dict | None:
+    if not ident:
+        return None
+    path = ROOT / ident / "dmu" / "dmu_report.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+
+
 def read_report(ident):
     if not ident:
         return None
     report = json.loads((ROOT / ident / "geometry/report.json").read_bytes())
-    return apply_appearance(ident, report)
+    report = apply_appearance(ident, report)
+    return apply_assembly_override(ident, report)
 
 
 def _resolve_project(project_or_id: dict | str | None) -> dict | None:

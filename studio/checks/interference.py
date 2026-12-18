@@ -460,6 +460,92 @@ def run_inspection():
             shapes[key], boxes[key] = shape, box
         except Exception:
             invalid.append(key)
+    if dmu_spec := spec.get("dmu"):
+        mode = str(dmu_spec.get("mode") or "run")
+        out_dir = Path(".").resolve()
+        if mode == "infer":
+            from studio.assembly.contact_graph import infer_assembly_relations
+
+            result = infer_assembly_relations(shapes)
+            result["invalid"] = invalid
+            save("report.json", result)
+            return
+
+        from studio.assembly.solver import diagnose_assembly
+
+        assembly = dmu_spec.get("assembly") or {}
+        dmu_out: dict = {
+            "status": "done",
+            "invalid": invalid,
+            "diagnosis": diagnose_assembly(assembly) if assembly else None,
+            "sweeps": [],
+            "disassembly": None,
+            "dynamics": [],
+        }
+        joints = assembly.get("joints") or []
+        req_joint = dmu_spec.get("joint")
+        if req_joint is not None:
+            joint_indices = [int(req_joint)]
+        else:
+            joint_indices = [
+                i for i, j in enumerate(joints) if j.get("kind") in ("revolute", "slider")
+            ]
+
+        if dmu_spec.get("sweep") and assembly and joint_indices:
+            from studio.checks.swept_dmu import run_swept_dmu
+
+            for j_idx in joint_indices:
+                try:
+                    sw = run_swept_dmu(
+                        shapes,
+                        assembly,
+                        j_idx,
+                        min_gap_mm=float(dmu_spec.get("min_gap_mm") or 0.0),
+                        find_stop=bool(dmu_spec.get("find_stop", True)),
+                        envelope=bool(dmu_spec.get("envelope", False)),
+                        out_dir=out_dir,
+                        dynamic_targets=dmu_spec.get("dynamic_targets") or [],
+                    )
+                    dmu_out["sweeps"].append(sw)
+                except Exception as exc:
+                    dmu_out["sweeps"].append({"joint": j_idx, "error": str(exc)[:240]})
+                    dmu_out["status"] = "partial"
+
+        if dmu_spec.get("disassembly"):
+            from studio.assembly.disassembly import check_disassembly
+
+            dmu_out["disassembly"] = check_disassembly(
+                shapes,
+                assembly or None,
+                part_keys=dmu_spec.get("part_keys"),
+            )
+
+        if (dyn_cfg := dmu_spec.get("dynamics")) and assembly and joint_indices:
+            from studio.assembly.dynamics import DEFAULT_GRAVITY_MM_S2, run_dynamics
+
+            grav = tuple(float(x) for x in (dyn_cfg.get("gravity_mm_s2") or DEFAULT_GRAVITY_MM_S2))
+            for j_idx in joint_indices:
+                try:
+                    dyn = run_dynamics(
+                        shapes,
+                        assembly,
+                        j_idx,
+                        parts_meta=dmu_spec.get("parts_meta") or [],
+                        density_overrides=dyn_cfg.get("densities"),
+                        gravity_mm_s2=(grav[0], grav[1], grav[2]),
+                        rpm=float(dyn_cfg.get("rpm") or 0.0),
+                        external_torque_nmm=float(dyn_cfg.get("external_torque_nmm") or 0.0),
+                        samples=int(dyn_cfg.get("samples") or 17),
+                    )
+                    dmu_out["dynamics"].append(dyn)
+                except Exception as exc:
+                    dmu_out["dynamics"].append({"joint": j_idx, "error": str(exc)[:240]})
+                    dmu_out["status"] = "partial"
+
+        if invalid:
+            dmu_out["status"] = "partial"
+        save("report.json", dmu_out)
+        return
     if sweep_spec := spec.get("sweep"):
         result = sweep_interference(
             shapes,
