@@ -443,8 +443,8 @@ class AssemblyBuilder:
 
     def place(
         self,
-        part_def: PartDef,
-        key: str,
+        part_def: PartDef | str,
+        key: str | PartDef,
         label: str | None = None,
         *,
         group: str | list[str] | tuple[str, ...] | None = None,
@@ -455,8 +455,10 @@ class AssemblyBuilder:
         role: str | None = None,
         allow_interference_with: list[str] | tuple[str, ...] | None = None,
     ) -> str:
+        if isinstance(part_def, str) and isinstance(key, PartDef):
+            part_def, key = key, part_def
         if not isinstance(part_def, PartDef):
-            raise TypeError("place() 的第一个参数必须是 define_part() 返回的 PartDef")
+            raise TypeError("place() 需要传入 define_part() 返回的 PartDef 和实例标识 key")
         if not isinstance(key, str) or not _VALID_KEY.fullmatch(key) or key in self.instances:
             raise ValueError(f"实例标识需唯一且为合法英文标识: {key}")
         if mirror is not None:

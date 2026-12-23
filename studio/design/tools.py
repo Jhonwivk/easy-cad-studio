@@ -54,6 +54,16 @@ TOOL_SPECS: dict[str, dict] = {
         "output": "revision, status, total, excluded, tested, unknown, invalid, overlaps, targets, recheck",
         "example": "easycad check",
     },
+    "contacts": {
+        "summary": "基于 OCCT 解析曲面与 NURBS 拟合扫描装配几何接触图，并分析指定零件的邻件、接口、共享定义实例与运动影响范围。",
+        "usage": "easycad contacts [--part KEY]",
+        "args": {
+            "--part": "可选；指定零件 key 时返回该零件的几何邻件、声明配合、共享 part_def 同族实例与受影响运动副",
+        },
+        "units": "mm / deg",
+        "output": "revision, grounded, inferred_joints, 或 part 级修改影响分析",
+        "example": "easycad contacts --part l_control_arm",
+    },
     "inspect": {
         "summary": "读取零件拓扑与精确几何参数（面/边/实体索引、法向、轴线、直径、面积、边长、包围盒）。",
         "usage": "easycad inspect [--part KEY] [--kind summary|faces|edges|solids] [--limit N]",
@@ -534,6 +544,8 @@ class ToolSession:
         self._last_report: dict | None = None
         self._last_check_rev: str | None = None
         self._last_check: dict | None = None
+        self._last_contacts_rev: str | None = None
+        self._last_contacts: dict | None = None
         self._step_seq = 0
         self._live_lock = Lock()
         self._live_thread: Thread | None = None
@@ -749,6 +761,8 @@ class ToolSession:
                 self._last_report = report
                 self._last_check_rev = None
                 self._last_check = None
+                self._last_contacts_rev = None
+                self._last_contacts = None
                 ex = report.get("exchange") or {}
                 self.progress(
                     status="已完成几何构建",
@@ -772,6 +786,8 @@ class ToolSession:
         self._last_report = None
         self._last_check_rev = None
         self._last_check = None
+        self._last_contacts_rev = None
+        self._last_contacts = None
 
         ident = uuid4().hex
         step_id = self._next_step_id("build")
@@ -1021,6 +1037,121 @@ class ToolSession:
             },
         )
         return result
+
+    def contacts(self, *, part: str | None = None) -> dict:
+        """Scan geometric contacts and report part-level edit impact (neighbors, mates, shared part_def)."""
+        ident, report = self._active_revision(auto_build=True)
+        parts_list = list(report.get("parts") or [])
+        parts_map = {p["key"]: p for p in parts_list}
+        if part and part not in parts_map:
+            raise ValueError(f"找不到零件 {part}；可用零件: {', '.join(parts_map)}")
+
+        if self._last_contacts_rev != ident or self._last_contacts is None:
+            solid_parts = [p for p in parts_list if p.get("role", "solid") in ("solid", "flexible")]
+            geo = _geometry_dir(self.root, ident)
+            files = {p["key"]: geo / f"p-{p['key']}.brep" for p in solid_parts}
+            if files:
+                out = Path(self._scratch.name) / f"contacts-{uuid4().hex[:10]}"
+                inferred = SandboxRunner().run(
+                    "",
+                    out,
+                    self.stop,
+                    inspection=(files, {"targets": [], "dmu": {"mode": "infer"}}),
+                )
+            else:
+                inferred = {"grounded": [], "joints": [], "constraints": [], "summary": {"parts": 0, "contacts": 0}}
+            self._last_contacts_rev = ident
+            self._last_contacts = inferred
+        else:
+            inferred = self._last_contacts
+
+        inferred_joints = list(inferred.get("joints") or [])
+        assembly = report.get("assembly") or {}
+        declared_joints = list(assembly.get("joints") or [])
+        declared_constraints = list(assembly.get("constraints") or [])
+        mate_specs = list(report.get("mate_specs") or [])
+
+        # Group shared part_def definitions across instances
+        def_groups: dict[str, list[str]] = {}
+        for p in parts_list:
+            pdef = p.get("part_def")
+            if pdef:
+                def_groups.setdefault(str(pdef), []).append(p["key"])
+
+        if not part:
+            self.progress(
+                step={
+                    "id": self._next_step_id("contacts"),
+                    "kind": "inspect",
+                    "title": "扫描装配几何接触图",
+                    "detail": f"{len(parts_list)} 件 · 识别 {len(inferred_joints)} 处几何接触",
+                    "state": "done",
+                }
+            )
+            return {
+                "revision": ident,
+                "grounded": inferred.get("grounded") or [],
+                "inferred_joints": inferred_joints,
+                "summary": inferred.get("summary") or {},
+                "shared_definitions": {k: v for k, v in def_groups.items() if len(v) > 1},
+            }
+
+        meta = parts_map[part]
+        pdef = meta.get("part_def")
+        siblings = [k for k in def_groups.get(str(pdef), []) if k != part] if pdef else []
+        geo_contacts = []
+        for j in inferred_joints:
+            if j.get("a") == part or j.get("b") == part:
+                other = j["b"] if j["a"] == part else j["a"]
+                geo_contacts.append(
+                    {
+                        "neighbor": other,
+                        "kind": j.get("kind"),
+                        "label": j.get("label"),
+                        "confidence": j.get("confidence"),
+                        "source": j.get("source", "inferred"),
+                        "fit_type": j.get("fit_type", "contact"),
+                        "origin": j.get("origin"),
+                        "axis": j.get("axis"),
+                        "evidence": j.get("evidence") or [],
+                    }
+                )
+        rel_joints = [
+            {"index": i, **j}
+            for i, j in enumerate(declared_joints)
+            if j.get("a") == part or j.get("b") == part
+        ]
+        rel_constraints = [
+            c for c in declared_constraints if c.get("a") == part or c.get("b") == part
+        ]
+        rel_mates = [m for m in mate_specs if m.get("a") == part or m.get("b") == part]
+        direct_neighbors = sorted(
+            {
+                *(c["neighbor"] for c in geo_contacts),
+                *(j["b"] if j["a"] == part else j["a"] for j in rel_joints),
+                *(c["b"] if c["a"] == part else c["a"] for c in rel_constraints),
+            }
+        )
+        self.progress(
+            step={
+                "id": self._next_step_id("contacts"),
+                "kind": "inspect",
+                "title": f"分析零件装配影响 ({meta.get('label') or part})",
+                "detail": f"{len(direct_neighbors)} 邻件 · {len(rel_joints)} 运动副 · {len(siblings)} 共享实例",
+                "parts": [part, *direct_neighbors[:3]],
+                "state": "done",
+            }
+        )
+        return {
+            "revision": ident,
+            "part": _part_summary(meta),
+            "shared_part_def_siblings": siblings,
+            "declared_joints": rel_joints,
+            "declared_constraints": rel_constraints,
+            "mate_specs": rel_mates,
+            "geometric_contacts": geo_contacts,
+            "direct_neighbors": direct_neighbors,
+        }
 
     def inspect(self, *, part: str | None = None, kind: str = "summary", limit: int = 40) -> dict:
         ident, report = self._active_revision(auto_build=True)
@@ -1619,6 +1750,8 @@ class ToolSession:
             return {"ok": True, **self.build(force=bool(params.get("force", False)))}
         if cmd == "check":
             return {"ok": True, **self.check(force=bool(params.get("force", False)))}
+        if cmd == "contacts":
+            return {"ok": True, **self.contacts(part=params.get("part"))}
         if cmd == "inspect":
             return {
                 "ok": True,

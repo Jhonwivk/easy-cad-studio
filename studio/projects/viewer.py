@@ -3,6 +3,7 @@
 import json
 import re
 import shutil
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
@@ -78,19 +79,94 @@ def example():
     return doc
 
 
+_EXT_STEP_REF = re.compile(r"['\"]([^'\"]+\.(?:step|stp))['\"]", re.IGNORECASE)
+
+
+def _scan_missing_step_refs(entry_path: Path, available_names: set[str]) -> list[str]:
+    """Find external STEP file references mentioned in AP214/AP242 DOCUMENT_FILE entries that are absent."""
+    try:
+        raw = entry_path.read_bytes()[:4_000_000].decode("latin-1", errors="ignore")
+    except OSError:
+        return []
+    missing: list[str] = []
+    seen: set[str] = set()
+    entry_name = entry_path.name.lower()
+    for match in _EXT_STEP_REF.finditer(raw):
+        ref = Path(match.group(1)).name
+        ref_low = ref.lower()
+        if ref_low == entry_name or ref_low in available_names or ref_low in seen:
+            continue
+        seen.add(ref_low)
+        missing.append(ref)
+    return missing
+
+
+def read_step_package(zip_path: Path, ident: str):
+    """Safely extract a multi-file STEP .zip package, select entry assembly, and parse via read_step."""
+    with TemporaryDirectory(prefix="easycad-pkg-") as temp:
+        extract_root = Path(temp).resolve()
+        step_files: list[Path] = []
+        total_bytes = 0
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    rel = Path(info.filename)
+                    if rel.is_absolute() or ".." in rel.parts or rel.name.startswith(".") or "__MACOSX" in rel.parts:
+                        continue
+                    total_bytes += info.file_size
+                    if total_bytes > 240 * 1024 * 1024:
+                        raise HTTPException(413, "解压后的 STEP 装配包超过 240 MB 限制")
+                    dest = (extract_root / rel).resolve()
+                    if not dest.is_relative_to(extract_root):
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src, dest.open("wb") as out:
+                        shutil.copyfileobj(src, out)
+                    if dest.suffix.lower() in (".step", ".stp"):
+                        with dest.open("rb") as fh:
+                            if b"ISO-10303-21" in fh.read(4096).upper():
+                                step_files.append(dest)
+        except zipfile.BadZipFile as exc:
+            raise HTTPException(422, "无法解压 ZIP 装配包，请检查文件是否损坏") from exc
+
+        if not step_files:
+            raise HTTPException(422, "ZIP 装配包内未找到有效的 STEP / STP 文件")
+
+        # Prefer shallowest directory depth, then largest file size as top-level assembly candidate
+        step_files.sort(key=lambda p: (len(p.relative_to(extract_root).parts), -p.stat().st_size, p.name))
+        entry = step_files[0]
+        avail_names = {p.name.lower() for p in step_files}
+        missing = _scan_missing_step_refs(entry, avail_names)
+
+        doc = read_step(entry, ident)
+        doc["package_info"] = {
+            "entry_file": str(entry.relative_to(extract_root)),
+            "step_files": [str(p.relative_to(extract_root)) for p in step_files],
+            "missing_references": missing,
+        }
+        return doc
+
+
 @app.post("/api/view/open")
 async def load(request: Request):
     with TemporaryDirectory() as temp:
-        path = Path(temp) / "source.step"
+        path = Path(temp) / "source.upload"
         with path.open("wb") as file:
             async for block in request.stream():
                 if file.tell() + len(block) > 160 * 1024 * 1024:
-                    raise HTTPException(413, "当前支持 160 MB 以内的 STEP 文件")
+                    raise HTTPException(413, "当前支持 160 MB 以内的 STEP 或 ZIP 装配包")
                 file.write(block)
         with path.open("rb") as file:
-            if b"ISO-10303-21" not in file.read(4096).upper():
-                raise HTTPException(422, "请打开有效的 STEP 或 STP 文件")
-        return await run_in_threadpool(read_step, path, uuid4().hex)
+            head = file.read(4096)
+        if head.startswith(b"PK\x03\x04"):
+            return await run_in_threadpool(read_step_package, path, uuid4().hex)
+        if b"ISO-10303-21" not in head.upper():
+            raise HTTPException(422, "请打开有效的 STEP / STP 文件或 ZIP 装配包")
+        step_path = Path(temp) / "source.step"
+        path.rename(step_path)
+        return await run_in_threadpool(read_step, step_path, uuid4().hex)
 
 
 class Reference(BaseModel):

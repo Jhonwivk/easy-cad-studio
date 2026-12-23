@@ -143,10 +143,40 @@ def show(
     return shape
 
 
+def _rigid_invariant_signature(part) -> tuple | None:
+    """Rigid-motion-invariant geometric signature for grouping identical repeated STEP instances."""
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    bodies = part.solids()
+    if not bodies:
+        return None
+    vprops = GProp_GProps()
+    BRepGProp.VolumeProperties_s(part.wrapped, vprops)
+    vol = abs(float(vprops.Mass()))
+    try:
+        moments = sorted(round(float(m), 1) for m in vprops.PrincipalProperties().Moments())
+    except Exception:
+        moments = [0.0, 0.0, 0.0]
+    sprops = GProp_GProps()
+    BRepGProp.SurfaceProperties_s(part.wrapped, sprops)
+    area = abs(float(sprops.Mass()))
+    return (
+        len(bodies),
+        len(part.faces()),
+        len(part.edges()),
+        round(vol, 2),
+        round(area, 2),
+        tuple(moments),
+    )
+
+
 def open_viewer_step():
     from build123d import Location
 
     root = read_named_step("../view.step")
+    def_sig_map: dict[tuple, str] = {}
+    def_counts: dict[str, int] = {}
 
     def visit(node, parent, address):
         if node.children:
@@ -170,21 +200,30 @@ def open_viewer_step():
         diameters = mesh(part, f"p-{key}.json")
         box = part.bounding_box()
         bodies = part.solids()
-        parts.append(
-            dict(
-                key=key,
-                label=node.label or f"零件 {len(parts) + 1}",
-                color=color,
-                material=DEFAULT_MATERIAL_ID,
-                role="solid" if bodies else "reference",
-                lo=list(box.min),
-                hi=list(box.max),
-                solids=len(bodies),
-                volume=sum(abs(b.volume) for b in bodies),
-                diameters=diameters,
-                fingerprint=part_fingerprint(part),
-            )
+        sig = _rigid_invariant_signature(part)
+        part_def_id = None
+        if sig is not None:
+            part_def_id = def_sig_map.get(sig)
+            if part_def_id is None:
+                part_def_id = f"def_{len(def_sig_map) + 1}"
+                def_sig_map[sig] = part_def_id
+            def_counts[part_def_id] = def_counts.get(part_def_id, 0) + 1
+        entry = dict(
+            key=key,
+            label=node.label or f"零件 {len(parts) + 1}",
+            color=color,
+            material=DEFAULT_MATERIAL_ID,
+            role="solid" if bodies else "reference",
+            lo=list(box.min),
+            hi=list(box.max),
+            solids=len(bodies),
+            volume=sum(abs(b.volume) for b in bodies),
+            diameters=diameters,
+            fingerprint=part_fingerprint(part),
         )
+        if part_def_id is not None:
+            entry["part_def"] = part_def_id
+        parts.append(entry)
         return dict(key=key, children=[])
 
     # import_step adds a synthetic wrapper for independent roots. Preserve
@@ -192,6 +231,10 @@ def open_viewer_step():
     tree = visit(root, Location(), "node1")
     if not tree:
         raise ValueError("文件中没有可显示的面或实体")
+    for p in parts:
+        pdef = p.get("part_def")
+        if pdef:
+            p["instance_count"] = def_counts.get(pdef, 1)
     roots = [tree]
     if root.children:
         from OCP.STEPControl import STEPControl_Reader

@@ -15,7 +15,14 @@ from OCP.Bnd import Bnd_Box
 from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepGProp import BRepGProp
-from OCP.GeomAbs import GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere
+from OCP.GeomAbs import (
+    GeomAbs_BSplineSurface,
+    GeomAbs_Cone,
+    GeomAbs_Cylinder,
+    GeomAbs_Plane,
+    GeomAbs_Sphere,
+)
+from OCP.gp import gp_Pnt, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
 from OCP.TopExp import TopExp_Explorer
@@ -26,7 +33,9 @@ _COS_2DEG = float(np.cos(np.radians(2.5)))
 _AABB_PAD = 2.0  # mm broadphase padding for direct contacts
 _CLEVIS_AXIAL_GAP_TOL = 18.0  # mm max axial gap for pinless coaxial clevis ear bores
 _COAXIAL_DIST_TOL = 0.2  # mm max axis-to-axis offset
-_RADIAL_BAND_TOL = 0.6  # mm max |r_a - r_b| fit clearance band
+_RADIAL_BAND_TOL = 0.6  # mm max |r_a - r_b| direct contact fit band
+_AIR_GAP_RADIAL_TOL = 1.2  # mm max |r_a - r_b| air-gap coaxial tolerance
+_CONE_ANGLE_TOL_RAD = float(np.radians(1.8))
 _PLANE_GAP_TOL = 0.3  # mm max opposing plane separation
 _SPHERE_CENTER_TOL = 0.25  # mm max concentric sphere center offset
 
@@ -75,11 +84,151 @@ def _aabb_corners(b: tuple[float, ...]) -> np.ndarray:
     return np.array([[x, y, z] for x in xs for y in ys for z in zs], dtype=np.float64)
 
 
+def _canonicalize_bspline(
+    face,
+    adaptor: BRepAdaptor_Surface,
+    face_idx: int,
+    fbox: tuple[float, ...],
+    area: float,
+    corners: np.ndarray,
+) -> tuple[str, dict[str, Any]] | None:
+    """Attempt analytical plane, sphere, or cylinder fitting on a NURBS B-spline face."""
+    u0, u1 = float(adaptor.FirstUParameter()), float(adaptor.LastUParameter())
+    v0, v1 = float(adaptor.FirstVParameter()), float(adaptor.LastVParameter())
+    if not np.isfinite([u0, u1, v0, v1]).all() or abs(u1 - u0) < 1e-7 or abs(v1 - v0) < 1e-7:
+        return None
+    us = np.linspace(u0 + 0.08 * (u1 - u0), u1 - 0.08 * (u1 - u0), 5)
+    vs = np.linspace(v0 + 0.08 * (v1 - v0), v1 - 0.08 * (v1 - v0), 5)
+    pts: list[np.ndarray] = []
+    normals: list[np.ndarray] = []
+    flipped = face.Orientation() == TopAbs_REVERSED
+    for u in us:
+        for v in vs:
+            p = gp_Pnt()
+            d1u = gp_Vec()
+            d1v = gp_Vec()
+            try:
+                adaptor.D1(float(u), float(v), p, d1u, d1v)
+            except Exception:
+                continue
+            pts.append(np.array([p.X(), p.Y(), p.Z()], dtype=np.float64))
+            n_vec = np.cross(
+                np.array([d1u.X(), d1u.Y(), d1u.Z()], dtype=np.float64),
+                np.array([d1v.X(), d1v.Y(), d1v.Z()], dtype=np.float64),
+            )
+            n_unit = _unit(n_vec)
+            if n_unit is not None:
+                normals.append(-n_unit if flipped else n_unit)
+    if len(pts) < 9:
+        return None
+    P = np.asarray(pts, dtype=np.float64)
+    mean_p = np.mean(P, axis=0)
+    centered = P - mean_p
+
+    # 1. Plane fit via SVD
+    _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    normal = _unit(vt[-1])
+    if normal is not None:
+        plane_err = float(np.max(np.abs(centered @ normal)))
+        if plane_err < 0.02:
+            if normals:
+                avg_n = np.mean(np.asarray(normals, dtype=np.float64), axis=0)
+                if float(np.dot(avg_n, normal)) < 0:
+                    normal = -normal
+            return (
+                "plane",
+                {
+                    "face_index": face_idx,
+                    "origin": mean_p,
+                    "normal": normal,
+                    "center": np.array(
+                        [0.5 * (fbox[0] + fbox[3]), 0.5 * (fbox[1] + fbox[4]), 0.5 * (fbox[2] + fbox[5])],
+                        dtype=np.float64,
+                    ),
+                    "area": area,
+                    "box": fbox,
+                    "corners": corners,
+                    "canonicalized": True,
+                },
+            )
+
+    # 2. Cylinder fit via normal PCA (all cylinder normals are perpendicular to axis)
+    if len(normals) >= 9:
+        N = np.asarray(normals, dtype=np.float64)
+        _, svals_n, vt_n = np.linalg.svd(N, full_matrices=False)
+        axis = _unit(vt_n[-1])
+        # Require normals to be nearly perpendicular to axis AND span a non-degenerate arc around axis
+        if axis is not None and float(np.max(np.abs(N @ axis))) < 0.03 and svals_n[1] > 0.35:
+            ref = np.zeros(3)
+            ref[int(np.argmin(np.abs(axis)))] = 1.0
+            e1 = _unit(np.cross(axis, ref))
+            if e1 is not None:
+                e2 = np.cross(axis, e1)
+                uv = np.column_stack([centered @ e1, centered @ e2])
+                A = np.column_stack([2.0 * uv[:, 0], 2.0 * uv[:, 1], np.ones(len(uv))])
+                rhs = uv[:, 0] ** 2 + uv[:, 1] ** 2
+                try:
+                    sol, *_ = np.linalg.lstsq(A, rhs, rcond=None)
+                    cu, cv, d = float(sol[0]), float(sol[1]), float(sol[2])
+                    r2 = d + cu * cu + cv * cv
+                    if r2 > 0.04:
+                        radius = float(np.sqrt(r2))
+                        dists = np.hypot(uv[:, 0] - cu, uv[:, 1] - cv)
+                        rad_err = float(np.max(np.abs(dists - radius)))
+                        if 0.25 <= radius <= 5000.0 and rad_err < 0.03:
+                            origin = mean_p + cu * e1 + cv * e2
+                            proj = (corners - origin) @ axis
+                            return (
+                                "cylinder",
+                                {
+                                    "face_index": face_idx,
+                                    "origin": origin,
+                                    "axis": axis,
+                                    "radius": radius,
+                                    "z_min": float(np.min(proj)),
+                                    "z_max": float(np.max(proj)),
+                                    "center": origin + axis * (0.5 * float(np.min(proj) + np.max(proj))),
+                                    "area": area,
+                                    "box": fbox,
+                                    "canonicalized": True,
+                                },
+                            )
+                except np.linalg.LinAlgError:
+                    pass
+
+    # 3. Sphere fit via algebraic least squares
+    A_s = np.column_stack([2.0 * centered, np.ones(len(centered))])
+    rhs_s = np.sum(centered**2, axis=1)
+    try:
+        sol_s, *_ = np.linalg.lstsq(A_s, rhs_s, rcond=None)
+        c_local = sol_s[:3]
+        r2_s = float(sol_s[3] + np.dot(c_local, c_local))
+        if r2_s > 0.25:
+            radius_s = float(np.sqrt(r2_s))
+            err_s = float(np.max(np.abs(np.linalg.norm(centered - c_local, axis=1) - radius_s)))
+            if 0.5 <= radius_s <= 5000.0 and err_s < 0.03:
+                return (
+                    "sphere",
+                    {
+                        "face_index": face_idx,
+                        "center": mean_p + c_local,
+                        "radius": radius_s,
+                        "area": area,
+                        "box": fbox,
+                        "canonicalized": True,
+                    },
+                )
+    except np.linalg.LinAlgError:
+        pass
+    return None
+
+
 def _extract_part_features(key: str, raw_shape) -> dict[str, Any]:
-    """Extract canonical B-Rep cylinder, plane, and sphere face descriptors from a TopoDS_Shape."""
+    """Extract canonical B-Rep cylinder, cone, plane, sphere (and NURBS-fitted) descriptors."""
     part_box = _box_tuple(raw_shape)
     vol = _solid_volume(raw_shape)
     cylinders: list[dict[str, Any]] = []
+    cones: list[dict[str, Any]] = []
     planes: list[dict[str, Any]] = []
     spheres: list[dict[str, Any]] = []
 
@@ -108,6 +257,30 @@ def _extract_part_features(key: str, raw_shape) -> dict[str, Any]:
                         "z_min": float(np.min(proj)),
                         "z_max": float(np.max(proj)),
                         "center": origin + axis * (0.5 * float(np.min(proj) + np.max(proj))),
+                        "area": area,
+                        "box": fbox,
+                    }
+                )
+        elif stype == GeomAbs_Cone and area > 1e-3:
+            cone = adaptor.Cone()
+            axis = _unit(np.asarray(cone.Axis().Direction().Coord(), dtype=np.float64))
+            if axis is not None:
+                origin = np.asarray(cone.Location().Coord(), dtype=np.float64)
+                proj = (corners - origin) @ axis
+                z_min, z_max = float(np.min(proj)), float(np.max(proj))
+                semi = abs(float(cone.SemiAngle()))
+                ref_r = float(cone.RefRadius())
+                r_mid = max(0.0, ref_r + 0.5 * (z_min + z_max) * float(np.tan(float(cone.SemiAngle()))))
+                cones.append(
+                    {
+                        "face_index": face_idx,
+                        "origin": origin,
+                        "axis": axis,
+                        "semi_angle": semi,
+                        "radius": r_mid,
+                        "z_min": z_min,
+                        "z_max": z_max,
+                        "center": origin + axis * (0.5 * (z_min + z_max)),
                         "area": area,
                         "box": fbox,
                     }
@@ -146,6 +319,16 @@ def _extract_part_features(key: str, raw_shape) -> dict[str, Any]:
                     "box": fbox,
                 }
             )
+        elif stype == GeomAbs_BSplineSurface and area > 1e-3:
+            fitted = _canonicalize_bspline(face, adaptor, face_idx, fbox, area, corners)
+            if fitted is not None:
+                fkind, fdata = fitted
+                if fkind == "cylinder":
+                    cylinders.append(fdata)
+                elif fkind == "plane":
+                    planes.append(fdata)
+                elif fkind == "sphere":
+                    spheres.append(fdata)
         face_idx += 1
         exp.Next()
 
@@ -162,6 +345,7 @@ def _extract_part_features(key: str, raw_shape) -> dict[str, Any]:
         "volume": vol,
         "downward_area": downward_area,
         "cylinders": cylinders,
+        "cones": cones,
         "planes": planes,
         "spheres": spheres,
     }
@@ -212,8 +396,9 @@ def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None
             if offset > _COAXIAL_DIST_TOL:
                 continue
             rad_diff = abs(ca["radius"] - cb["radius"])
-            if rad_diff > _RADIAL_BAND_TOL:
+            if rad_diff > _AIR_GAP_RADIAL_TOL:
                 continue
+            fit_type = "contact" if rad_diff <= _RADIAL_BAND_TOL else "air_gap"
             # Project cb's axial span onto ca's axis
             cb_lo = float(np.dot(cb["center"] - ca["origin"], ca["axis"])) - 0.5 * (cb["z_max"] - cb["z_min"])
             cb_hi = float(np.dot(cb["center"] - ca["origin"], ca["axis"])) + 0.5 * (cb["z_max"] - cb["z_min"])
@@ -234,12 +419,50 @@ def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None
                 "axis_offset_mm": round(offset, 5),
                 "radial_gap_mm": round(rad_diff, 5),
                 "axial_gap_mm": round(axial_gap, 4),
+                "fit_type": fit_type,
                 "area": min(ca["area"], cb["area"]),
             }
             if axial_gap <= 1.5:
                 coax_matches.append(entry)
-            else:
+            elif fit_type == "contact":
                 clevis_matches.append(entry)
+
+    # 1b. Coaxial cone pairs (taper seats / countersinks / bearing tapers)
+    cone_matches: list[dict[str, Any]] = []
+    for ca in fa.get("cones") or []:
+        for cb in fb.get("cones") or []:
+            if not _boxes_near(ca["box"], cb["box"], pad=_AABB_PAD):
+                continue
+            if abs(float(np.dot(ca["axis"], cb["axis"]))) < _COS_1DEG:
+                continue
+            offset = _axis_offset(ca["origin"], ca["axis"], cb["origin"])
+            if offset > _COAXIAL_DIST_TOL:
+                continue
+            if abs(ca["semi_angle"] - cb["semi_angle"]) > _CONE_ANGLE_TOL_RAD:
+                continue
+            rad_diff = abs(ca["radius"] - cb["radius"])
+            if rad_diff > _AIR_GAP_RADIAL_TOL:
+                continue
+            cb_lo = float(np.dot(cb["center"] - ca["origin"], ca["axis"])) - 0.5 * (cb["z_max"] - cb["z_min"])
+            cb_hi = float(np.dot(cb["center"] - ca["origin"], ca["axis"])) + 0.5 * (cb["z_max"] - cb["z_min"])
+            ov_lo = max(ca["z_min"], cb_lo)
+            ov_hi = min(ca["z_max"], cb_hi)
+            if ov_lo - ov_hi > 1.5:
+                continue
+            origin = ca["origin"] + ca["axis"] * (0.5 * (ov_lo + ov_hi))
+            cone_matches.append(
+                {
+                    "face_a": ca["face_index"],
+                    "face_b": cb["face_index"],
+                    "axis": ca["axis"],
+                    "origin": origin,
+                    "axis_offset_mm": round(offset, 5),
+                    "radial_gap_mm": round(rad_diff, 5),
+                    "semi_angle_deg": round(float(np.degrees(ca["semi_angle"])), 3),
+                    "fit_type": "contact" if rad_diff <= _RADIAL_BAND_TOL else "air_gap",
+                    "area": min(ca["area"], cb["area"]),
+                }
+            )
 
     # Deduplicate distinct coaxial axes (e.g. concentric bolt holes vs single hinge pin)
     distinct_axes: list[dict[str, Any]] = []
@@ -341,6 +564,7 @@ def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None
     # Case B: Single coaxial cylinder axis
     if len(distinct_axes) == 1:
         c = distinct_axes[0]
+        is_air = c.get("fit_type") == "air_gap"
         # Check for axial thrust plane (normal parallel to cylinder axis)
         axial_planes = [
             p for p in plane_matches if abs(float(np.dot(p["normal"], c["axis"]))) >= _COS_2DEG
@@ -351,11 +575,13 @@ def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None
                 "a": fa["key"],
                 "b": fb["key"],
                 "kind": "revolute",
-                "label": "转动副 (同轴+端面)",
+                "label": "转动副 (同轴+端面)" if not is_air else "转动副 (间隙同轴+端面)",
                 "origin": [round(float(x), 6) for x in c["origin"]],
                 "axis": [round(float(x), 6) for x in c["axis"]],
                 "status": "inferred",
-                "confidence": 0.91,
+                "source": "inferred",
+                "fit_type": c.get("fit_type", "contact"),
+                "confidence": 0.78 if is_air else 0.91,
                 "evidence": [
                     {"kind": "coaxial", "face_a": c["face_a"], "face_b": c["face_b"], "axis_offset_mm": c["axis_offset_mm"], "radial_gap_mm": c["radial_gap_mm"]},
                     {"kind": "coincident", "face_a": top_p["face_a"], "face_b": top_p["face_b"], "gap_mm": top_p["gap_mm"]},
@@ -365,13 +591,42 @@ def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None
             "a": fa["key"],
             "b": fb["key"],
             "kind": "cylindrical",
-            "label": "圆柱副 (纯同轴)",
+            "label": "圆柱副 (纯同轴)" if not is_air else "圆柱副 (间隙同轴)",
             "origin": [round(float(x), 6) for x in c["origin"]],
             "axis": [round(float(x), 6) for x in c["axis"]],
             "status": "inferred",
-            "confidence": 0.82,
+            "source": "inferred",
+            "fit_type": c.get("fit_type", "contact"),
+            "confidence": 0.72 if is_air else 0.82,
             "evidence": [
                 {"kind": "coaxial", "face_a": c["face_a"], "face_b": c["face_b"], "axis_offset_mm": c["axis_offset_mm"], "radial_gap_mm": c["radial_gap_mm"]},
+            ],
+        }
+
+    # Case B1b: Coaxial cone taper seat -> revolute (taper locks axial translation)
+    if cone_matches:
+        cm = max(cone_matches, key=lambda x: x["area"])
+        is_air = cm.get("fit_type") == "air_gap"
+        return {
+            "a": fa["key"],
+            "b": fb["key"],
+            "kind": "revolute",
+            "label": "转动副 (锥面同轴定位)",
+            "origin": [round(float(x), 6) for x in cm["origin"]],
+            "axis": [round(float(x), 6) for x in cm["axis"]],
+            "status": "inferred",
+            "source": "inferred",
+            "fit_type": cm.get("fit_type", "contact"),
+            "confidence": 0.76 if is_air else 0.88,
+            "evidence": [
+                {
+                    "kind": "coaxial_cone",
+                    "face_a": cm["face_a"],
+                    "face_b": cm["face_b"],
+                    "axis_offset_mm": cm["axis_offset_mm"],
+                    "radial_gap_mm": cm["radial_gap_mm"],
+                    "semi_angle_deg": cm["semi_angle_deg"],
+                }
             ],
         }
 
@@ -499,6 +754,8 @@ def infer_assembly_relations(shapes: dict[str, Any]) -> dict[str, Any]:
     for ka, kb in combinations(keys, 2):
         cand = _match_pair(features[ka], features[kb])
         if cand is not None:
+            cand.setdefault("source", "inferred")
+            cand.setdefault("fit_type", "contact")
             # Orient edge so grounded part is parent `a` when involved
             if cand["b"] in grounded and cand["a"] not in grounded:
                 cand["a"], cand["b"] = cand["b"], cand["a"]
