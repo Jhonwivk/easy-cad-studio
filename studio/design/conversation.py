@@ -169,12 +169,20 @@ def design(project, request):
             ws.persist()
             if ident:
                 current_report = ws.read_report(ident)
-                prev_report = ws.read_report(baseline) if baseline else None
+                # Unadopted first drafts have no adopted baseline; compare against the revision the user edited
+                prev_rev = baseline or context.get("revision") or ""
+                if prev_rev == ident:
+                    prev_rev = ""
+                try:
+                    prev_report = ws.read_report(prev_rev) if prev_rev else None
+                except Exception:
+                    prev_report = None
                 _, _, baseline_fps = review.prepare_targets(
                     current_report,
                     locked=project.get("locked", []),
                     baseline_report=prev_report,
-                    baseline_dir=(ws.ROOT / baseline) if baseline else None,
+                    baseline_dir=(ws.ROOT / prev_rev) if prev_rev else None,
+                    locked_fingerprints=project.get("locked_fingerprints"),
                 )
                 review.schedule(
                     ws.ROOT,
@@ -185,5 +193,6 @@ def design(project, request):
                     baseline_fingerprints=baseline_fps,
                     flexible_parts=project.get("flexible_parts", []),
                     exempt_overlaps=project.get("exempt_overlaps", []),
+                    baseline_report=prev_report,
                 )
             return

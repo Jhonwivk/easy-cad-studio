@@ -9,7 +9,7 @@ import json
 import time
 from collections.abc import Callable
 from itertools import combinations
-from math import inf, isfinite
+from math import ceil, inf, isfinite
 from pathlib import Path
 from typing import Any
 
@@ -272,6 +272,7 @@ def run_swept_dmu(
     *,
     limits_override: tuple[float, float] | None = None,
     min_gap_mm: float = 0.0,
+    max_step: float | None = None,
     find_stop: bool = True,
     envelope: bool = False,
     out_dir: Path | None = None,
@@ -322,11 +323,59 @@ def run_swept_dmu(
         k for k in keys if k in probe_poses and float(np.max(np.abs(probe_poses[k] - np.eye(4)))) > 1e-6
     )
 
+    # Fast 21-pose kinematic swept-AABB pre-scan to prune disjoint cross-station pairs (e.g. 7,000 -> ~350 pairs)
+    eye4 = np.eye(4)
+    if len(moving_pairs) > 48:
+        scan_qs = np.linspace(lo, hi, 21).tolist()
+        swept_min = {k: np.full(3, inf, dtype=np.float64) for k in keys}
+        swept_max = {k: np.full(3, -inf, dtype=np.float64) for k in keys}
+        scan_guess: np.ndarray | None = None
+        valid_scans = 0
+        for sq in scan_qs:
+            try:
+                ssol = model.solve(float(sq), initial_guess=scan_guess, ignore_limits=ignore_limits)
+                scan_guess = ssol["q_free"]
+                valid_scans += 1
+            except ValueError:
+                continue
+            sposes = ssol["poses"]
+            for k in keys:
+                pk = sposes.get(k, eye4)
+                wc = pk[:3, :3] @ part_centers[k] + pk[:3, 3]
+                sr = part_sphere_r[k]
+                swept_min[k] = np.minimum(swept_min[k], wc - sr)
+                swept_max[k] = np.maximum(swept_max[k], wc + sr)
+        if valid_scans >= 5:
+            prune_pad = MESH_SAFETY_MARGIN + max(8.0, float(min_gap_mm)) + 2.0
+            kept_pairs: list[tuple[str, str]] = []
+            scored_swept: list[tuple[float, str, str]] = []
+            for a, b in moving_pairs:
+                gap_vec = np.maximum(0.0, np.maximum(swept_min[a] - swept_max[b], swept_min[b] - swept_max[a]))
+                box_gap = float(np.linalg.norm(gap_vec))
+                if box_gap <= prune_pad:
+                    kept_pairs.append((a, b))
+                else:
+                    scored_swept.append((box_gap, a, b))
+            if len(kept_pairs) < 8 and scored_swept:
+                scored_swept.sort(key=lambda it: it[0])
+                kept_pairs.extend((a, b) for _, a, b in scored_swept[: 8 - len(kept_pairs)])
+            moving_pairs = kept_pairs
+
+    # Identify guided cluster pairs linked directly by a slider/revolute joint so constant lateral guide clearance
+    # does not artificially throttle the 0..360 deg angular step size while still being checked every frame.
+    guided_cluster_pairs: set[tuple[str, str]] = set()
+    cluster_of = getattr(model, "cluster_of", {})
+    for j_item in assembly.get("joints") or []:
+        if j_item.get("kind") in ("slider", "revolute", "cylindrical"):
+            ca_id = cluster_of.get(j_item["a"], j_item["a"])
+            cb_id = cluster_of.get(j_item["b"], j_item["b"])
+            if ca_id != cb_id:
+                guided_cluster_pairs.add(tuple(sorted((ca_id, cb_id))))
+
     # Identify pairs already in intentional surface touch at q=0 (e.g. hinge pin in bore, d=0 & overlap=0)
     # These are still checked for true overlap (> 1e-6 mm^3), but won't cause false zero-angle stop triggers.
     zero_res = model.solve(0.0 if lo <= 0.0 <= hi else lo, ignore_limits=ignore_limits)
     zero_touch_pairs: set[tuple[str, str]] = set()
-    eye4 = np.eye(4)
     z_centers = {
         k: zero_res["poses"].get(k, eye4)[:3, :3] @ part_centers[k] + zero_res["poses"].get(k, eye4)[:3, 3]
         for k in keys
@@ -351,8 +400,10 @@ def run_swept_dmu(
     exact_dist_threshold = MESH_SAFETY_MARGIN + max(0.35, min_gap_mm)
     span = max(1e-6, hi - lo)
     dq_min = 0.25 if unit == "deg" else 0.05
-    dq_max = min(span / 12.0, 12.0 if unit == "deg" else 4.0)
-    dq_max = max(dq_min, dq_max)
+    if max_step is not None and float(max_step) > 0:
+        dq_max = max(dq_min, float(max_step))
+    else:
+        dq_max = max(dq_min, min(span / 12.0, 12.0 if unit == "deg" else 4.0))
 
     # Pair evaluator at any driver value q using Sphere -> Coal -> Exact OCCT cascade
     def evaluate_pose(
@@ -392,6 +443,11 @@ def run_swept_dmu(
 
         for sd, a, b in scored_pairs:
             is_zero_touch = (a, b) in zero_touch_pairs
+            is_guided_pair = (
+                tuple(sorted((cluster_of.get(a, a), cluster_of.get(b, b)))) in guided_cluster_pairs
+                if cluster_of
+                else False
+            )
             pair_L = speeds.get(a, 0.0) + speeds.get(b, 0.0)
             if pair_L > lipschitz_bound:
                 lipschitz_bound = pair_L
@@ -400,7 +456,7 @@ def run_swept_dmu(
             # AND doesn't artificially throttle the Lipschitz step size below min(dq_max, per_pair_safe_step).
             sphere_step = (
                 0.5 * max(0.0, sd - eps_safe) / pair_L
-                if (not is_zero_touch and pair_L > 1e-6)
+                if (not is_zero_touch and not is_guided_pair and pair_L > 1e-6)
                 else inf
             )
             if (
@@ -429,7 +485,7 @@ def run_swept_dmu(
                     best_coal_pair = (a, b)
                 if cd <= exact_dist_threshold or need_exact_all:
                     close_non_touch.append((cd, a, b))
-                if pair_L > 1e-6:
+                if not is_guided_pair and pair_L > 1e-6:
                     lower_d = max(0.0, cd - MESH_SAFETY_MARGIN)
                     step_ab = 0.5 * max(0.0, lower_d - eps_safe) / pair_L
                     if step_ab < per_pair_safe_step:
@@ -465,16 +521,27 @@ def run_swept_dmu(
                     worst_overlap_compound = common_cmp
 
         # Pass 3: exact OCCT BRepExtrema distance ONLY for truly close non-touch pairs
+        tight_pairs: list[dict[str, Any]] = []
         if not overlaps:
             if close_non_touch:
                 close_non_touch.sort(key=lambda item: item[0])
-                cutoff = close_non_touch[0][0] + MESH_SAFETY_MARGIN
+                cutoff = max(close_non_touch[0][0] + MESH_SAFETY_MARGIN, float(min_gap_mm) + MESH_SAFETY_MARGIN)
                 for cd, a, b in close_non_touch:
                     if not need_exact_all and cd > cutoff:
                         break
                     if (a, b) in overlap_pairs:
                         continue
                     exact_d, pts = _exact_brep_distance(_get_posed(a), _get_posed(b))
+                    if min_gap_mm > 0.0 and exact_d < float(min_gap_mm) - 1e-6:
+                        tight_pairs.append(
+                            {
+                                "a": a,
+                                "b": b,
+                                "distance_mm": round(exact_d, 6),
+                                "required_mm": round(float(min_gap_mm), 6),
+                                "deficit_mm": round(float(min_gap_mm) - exact_d, 6),
+                            }
+                        )
                     if exact_d < min_dist:
                         min_dist = exact_d
                         min_pair = (a, b)
@@ -494,6 +561,7 @@ def run_swept_dmu(
             "min_pair": list(min_pair) if min_pair else None,
             "nearest_points_mm": min_points,
             "overlaps": overlaps,
+            "tight_pairs": tight_pairs,
             "has_collision": bool(overlaps),
             "lipschitz_max": max(1e-3, lipschitz_bound),
             "safe_step": per_pair_safe_step,
@@ -570,7 +638,8 @@ def run_swept_dmu(
         q_cur = start_q
         guess: np.ndarray | None = None
         prev_ev: dict[str, Any] | None = None
-        max_iters = 400
+        dir_span = abs(end_q - start_q)
+        max_iters = max(800, int(ceil(dir_span / max(1e-6, dq_min))) + 80)
         it = 0
 
         while it < max_iters:
@@ -739,12 +808,16 @@ def run_swept_dmu(
                 row["met"] = False
             target_results.append(row)
 
+    tight_clearances = _aggregate_tight(all_evals)
+
     return {
         "joint": joint_index,
         "kind": joint["kind"],
         "label": joint.get("label") or f"#{joint_index}",
         "limits": [lo, hi],
         "unit": unit,
+        "tight_clearances": tight_clearances,
+        "min_gap_mm": float(min_gap_mm),
         "samples_count": len(spectrum),
         "has_collision": any_collision,
         "min_clearance_mm": round(global_min_dist, 6) if isfinite(global_min_dist) else None,
@@ -759,3 +832,15 @@ def run_swept_dmu(
         "targets": target_results,
         "probe_value": probe_val,
     }
+
+
+def _aggregate_tight(all_evals: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Worst under-clearance per part pair across all sampled poses."""
+    worst: dict[tuple[str, str], dict[str, Any]] = {}
+    for ev in all_evals:
+        for tp in ev.get("tight_pairs") or []:
+            key = tuple(sorted((tp["a"], tp["b"])))
+            prev = worst.get(key)
+            if prev is None or tp["distance_mm"] < prev["distance_mm"]:
+                worst[key] = dict(tp, at_value=round(float(ev["value"]), 5))
+    return sorted(worst.values(), key=lambda r: r["distance_mm"])

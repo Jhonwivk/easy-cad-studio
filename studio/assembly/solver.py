@@ -114,12 +114,17 @@ def _inv_se3_sx(T: ca.SX) -> ca.SX:
 
 
 def _rot_error_sx(Ra: ca.SX, Rb: ca.SX) -> ca.SX:
-    """3-component SO(3) orientation residual vector (radians, exact at identity)."""
+    """SO(3) orientation residual (radians near identity).
+
+    The 3 skew components also vanish at a 180 deg flip, so a fourth term (3 - trace) / 2 makes the
+    residual zero only at identity; its gradient is zero at the solution, so DOF/rank diagnosis is unchanged.
+    """
     Rerr = Ra.T @ Rb
-    return 0.5 * ca.vertcat(
-        Rerr[2, 1] - Rerr[1, 2],
-        Rerr[0, 2] - Rerr[2, 0],
-        Rerr[1, 0] - Rerr[0, 1],
+    return ca.vertcat(
+        0.5 * (Rerr[2, 1] - Rerr[1, 2]),
+        0.5 * (Rerr[0, 2] - Rerr[2, 0]),
+        0.5 * (Rerr[1, 0] - Rerr[0, 1]),
+        0.5 * (3.0 - (Rerr[0, 0] + Rerr[1, 1] + Rerr[2, 2])),
     )
 
 
@@ -306,9 +311,12 @@ class KinematicChainModel:
         if any(m.get("status") != "verified" for m in self.mates):
             raise ValueError("有未核实的配合面，无法确认机构联动")
 
-        # Spanning tree from grounded bodies + loop-closing edges
+        # Spanning tree from grounded bodies + loop-closing edges (prioritize rigid edges first for clean rigid clusters)
         connected = set(self.grounds)
-        pending = [i for i, j in enumerate(self.joints) if j["a"] in active and j["b"] in active]
+        pending = sorted(
+            [i for i, j in enumerate(self.joints) if j["a"] in active and j["b"] in active],
+            key=lambda idx: (0 if self.joints[idx]["kind"] == "rigid" else 1, idx),
+        )
         self.tree_edges: list[tuple[int, str, str, bool]] = []
         while True:
             added = False
@@ -339,6 +347,67 @@ class KinematicChainModel:
             self.mates = [
                 m for m in self.mates if m["a"] in active and m["b"] in active
             ]
+
+        # Rigid cluster condensation: union parts joined by rigid tree edges so stationary/welded parts share 1 pose
+        ground_root = self.grounds[0]
+        uf_parent: dict[str, str] = {k: (ground_root if k in self.grounds else k) for k in self.connected_parts}
+
+        def _uf_find(x: str) -> str:
+            while uf_parent[x] != x:
+                uf_parent[x] = uf_parent[uf_parent[x]]
+                x = uf_parent[x]
+            return x
+
+        for i, parent, child, _ in self.tree_edges:
+            if self.joints[i]["kind"] == "rigid":
+                rp, rc = _uf_find(parent), _uf_find(child)
+                if rp != rc:
+                    if rp == ground_root:
+                        uf_parent[rc] = rp
+                    elif rc == ground_root:
+                        uf_parent[rp] = rc
+                    else:
+                        uf_parent[rc] = rp
+
+        self.ground_cluster = ground_root
+        self.cluster_of: dict[str, str] = {k: _uf_find(k) for k in self.connected_parts}
+        self.cluster_members: dict[str, list[str]] = {}
+        for k, leader in self.cluster_of.items():
+            self.cluster_members.setdefault(leader, []).append(k)
+        self.moving_leaders: list[str] = sorted(c for c in self.cluster_members if c != self.ground_cluster)
+
+        # Detect Ball-Ball (S-S) two-force links (e.g. steering tie-rods / ARB drop-links) to stabilize passive axial spin
+        cluster_nonrigid: dict[str, list[int]] = {c: [] for c in self.moving_leaders}
+        for i, j in enumerate(self.joints):
+            if j["a"] not in connected or j["b"] not in connected or j["kind"] == "rigid":
+                continue
+            ca_id, cb_id = self.cluster_of[j["a"]], self.cluster_of[j["b"]]
+            if ca_id == cb_id:
+                continue
+            if ca_id in cluster_nonrigid:
+                cluster_nonrigid[ca_id].append(i)
+            if cb_id in cluster_nonrigid:
+                cluster_nonrigid[cb_id].append(i)
+        mated_clusters = {
+            self.cluster_of[pt]
+            for m in self.mates
+            for pt in (m.get("a"), m.get("b"))
+            if pt in self.cluster_of
+        }
+        self.ss_spin_stabilizers: list[tuple[str, list[float], list[float]]] = []
+        for c_leader, inc_idxs in cluster_nonrigid.items():
+            if len(inc_idxs) == 2 and c_leader not in mated_clusters:
+                j0, j1 = self.joints[inc_idxs[0]], self.joints[inc_idxs[1]]
+                if j0["kind"] == "ball" and j1["kind"] == "ball" and j0.get("origin") and j1.get("origin"):
+                    d_vec = np.asarray(j1["origin"], dtype=np.float64) - np.asarray(j0["origin"], dtype=np.float64)
+                    d_norm = float(np.linalg.norm(d_vec))
+                    if d_norm > 1.0:
+                        d_hat = d_vec / d_norm
+                        ref = np.zeros(3, dtype=np.float64)
+                        ref[int(np.argmin(np.abs(d_hat)))] = 1.0
+                        u0 = _unit_np(np.cross(ref, d_hat))
+                        w0 = _unit_np(np.cross(d_hat, u0))
+                        self.ss_spin_stabilizers.append((c_leader, u0.tolist(), w0.tolist()))
 
         # Build symbolic variables: all joint coordinates (for full Jacobian) and free coordinates (given driver(s))
         self.all_var_slices: dict[int, slice] = {}
@@ -395,12 +464,16 @@ class KinematicChainModel:
         self.n_all = int(self.q_all_sx.shape[0])
         self.n_free = int(self.q_free_sx.shape[0])
 
-        # Forward kinematics helper
+        # Forward kinematics helper (reuses identical symbolic pose reference within each rigid cluster)
         def _build_fk_and_residuals(jmap: dict[int, ca.SX]):
-            poses: dict[str, ca.SX] = {k: ca.SX.eye(4) for k in self.grounds}
+            eye_sx = ca.SX.eye(4)
+            poses: dict[str, ca.SX] = {k: eye_sx for k in self.grounds}
             for i, parent, child, reverse in self.tree_edges:
-                rel = _joint_transform_sx(self.joints[i], jmap[i])
-                poses[child] = poses[parent] @ (_inv_se3_sx(rel) if reverse else rel)
+                if self.joints[i]["kind"] == "rigid":
+                    poses[child] = poses[parent]
+                else:
+                    rel = _joint_transform_sx(self.joints[i], jmap[i])
+                    poses[child] = poses[parent] @ (_inv_se3_sx(rel) if reverse else rel)
             pos_res: list[ca.SX] = []
             rot_res: list[ca.SX] = []
             for i in self.loop_joints:
@@ -411,7 +484,7 @@ class KinematicChainModel:
                 dp = Ta[0:3, 3] - Tb[0:3, 3]
                 dr = _rot_error_sx(Ta[0:3, 0:3], Tb[0:3, 0:3])
                 pos_res.extend([dp[0], dp[1], dp[2]])
-                rot_res.extend([dr[0], dr[1], dr[2]])
+                rot_res.extend([dr[k] for k in range(dr.shape[0])])
             for m in self.mates:
                 mp, mr = _mate_residual_sx(m, poses)
                 pos_res.extend(mp)
@@ -420,6 +493,9 @@ class KinematicChainModel:
                 cr = _coupling_residual_sx(c, jmap, self.joints)
                 if cr is not None:
                     pos_res.append(cr)
+            for c_leader, u0_vec, w0_vec in self.ss_spin_stabilizers:
+                Rc = poses[c_leader][0:3, 0:3]
+                rot_res.append(ca.dot(Rc @ ca.SX(u0_vec), ca.SX(w0_vec)))
             return poses, pos_res, rot_res
 
         # Driven system (driver fixed to q_driver, solve q_free)
@@ -436,12 +512,72 @@ class KinematicChainModel:
         jac_d_drv = ca.jacobian(res_d_vec, driver_sx) if res_d_vec.shape[0] > 0 else ca.SX.zeros(0, 1)
 
         self.part_keys = sorted(poses_d.keys())
-        poses_flat_sx = ca.vertcat(*[ca.reshape(poses_d[k].T, 16, 1) for k in self.part_keys]) if self.part_keys else ca.SX.zeros(0, 1)
+        # Only compile 4x4 poses for distinct moving rigid-cluster leaders; broadcast to cluster members in O(1)
+        leaders_flat_sx = (
+            ca.vertcat(*[ca.reshape(poses_d[c].T, 16, 1) for c in self.moving_leaders])
+            if self.moving_leaders
+            else ca.SX.zeros(0, 1)
+        )
 
         self._f_res = ca.Function("f_res", [self.q_free_sx, driver_sx], [res_d_vec, pos_d_vec, rot_d_vec])
         self._f_jac_free = ca.Function("f_jac_free", [self.q_free_sx, driver_sx], [jac_d_free])
         self._f_jac_drv = ca.Function("f_jac_drv", [self.q_free_sx, driver_sx], [jac_d_drv])
-        self._f_poses = ca.Function("f_poses", [self.q_free_sx, driver_sx], [poses_flat_sx])
+        self._f_poses = ca.Function("f_poses", [self.q_free_sx, driver_sx], [leaders_flat_sx])
+
+        # Partition jac_d_free sparsity into decoupled sub-mechanism blocks for fast O(K) parallel loop solving
+        self._blocks: list[dict[str, Any]] = []
+        n_res_total = int(res_d_vec.shape[0])
+        if n_res_total > 0 and self.n_free > 0:
+            sp = jac_d_free.sparsity()
+            col_to_rows: list[list[int]] = [[] for _ in range(self.n_free)]
+            row_to_cols: list[list[int]] = [[] for _ in range(n_res_total)]
+            sp_rows = list(sp.row())
+            sp_colind = list(sp.colind())
+            for col in range(self.n_free):
+                for row in sp_rows[sp_colind[col] : sp_colind[col + 1]]:
+                    col_to_rows[col].append(int(row))
+                    row_to_cols[int(row)].append(col)
+            seen_cols: set[int] = set()
+            seen_rows: set[int] = set()
+            comps: list[tuple[list[int], list[int]]] = []
+            for start_col in range(self.n_free):
+                if start_col in seen_cols or not col_to_rows[start_col]:
+                    continue
+                q_cols = [start_col]
+                seen_cols.add(start_col)
+                c_list: list[int] = []
+                r_list: list[int] = []
+                while q_cols:
+                    cc = q_cols.pop()
+                    c_list.append(cc)
+                    for rr in col_to_rows[cc]:
+                        if rr not in seen_rows:
+                            seen_rows.add(rr)
+                            r_list.append(rr)
+                            for nc in row_to_cols[rr]:
+                                if nc not in seen_cols:
+                                    seen_cols.add(nc)
+                                    q_cols.append(nc)
+                if r_list and c_list:
+                    comps.append((sorted(r_list), sorted(c_list)))
+            # Only compile sub-block functions when there are >=2 decoupled blocks (e.g. 12 stations)
+            if len(comps) >= 2 and len(seen_rows) == n_res_total:
+                for b_idx, (r_idxs, c_idxs) in enumerate(comps):
+                    xb_sx = ca.SX.sym(f"xb_{b_idx}", len(c_idxs))
+                    q_sub = ca.SX.zeros(self.n_free, 1)
+                    for loc_i, glob_c in enumerate(c_idxs):
+                        q_sub[glob_c] = xb_sx[loc_i]
+                    rb_all = self._f_res(q_sub, driver_sx)[0]
+                    rb_sx = ca.vertcat(*[rb_all[r] for r in r_idxs])
+                    jb_sx = ca.jacobian(rb_sx, xb_sx)
+                    self._blocks.append(
+                        {
+                            "rows": r_idxs,
+                            "cols": c_idxs,
+                            "f_res": ca.Function(f"f_bres_{b_idx}", [xb_sx, driver_sx], [rb_sx]),
+                            "f_jac": ca.Function(f"f_bjac_{b_idx}", [xb_sx, driver_sx], [jb_sx]),
+                        }
+                    )
 
         # Full-system analytical Jacobian J_all(q_all) for DOF & singularity diagnosis
         _, pos_all, rot_all = _build_fk_and_residuals(joint_sx_map_full)
@@ -450,29 +586,33 @@ class KinematicChainModel:
         self._f_res_all = ca.Function("f_res_all", [self.q_all_sx], [res_all_vec])
         self._f_jac_all = ca.Function("f_jac_all", [self.q_all_sx], [jac_all])
 
-        # Also compile per-part pose Jacobian w.r.t. (q_free, q_driver) for Lipschitz velocity bounds
-        self._part_pose_jacs: dict[str, ca.Function] = {}
+        # Single forward-mode AD directional tangent pass (`ca.jtimes`) across moving cluster leaders ONLY
         q_comb = ca.vertcat(self.q_free_sx, driver_sx)
-        for k in self.part_keys:
-            T_k = poses_d[k]
-            p_k = T_k[0:3, 3]
-            R_k = T_k[0:3, 0:3]
-            dp_dq = ca.jacobian(p_k, q_comb)
-            # Angular velocity vector per coordinate: vee(dR/dq_j * R^T)
-            cols = []
-            for idx_c in range(int(q_comb.shape[0])):
-                dR = ca.reshape(ca.jacobian(ca.reshape(R_k, 9, 1), q_comb[idx_c]), 3, 3)
-                W = dR @ R_k.T
-                cols.append(ca.vertcat(W[2, 1], W[0, 2], W[1, 0]))
-            dw_dq = ca.horzcat(*cols) if cols else ca.SX.zeros(3, 0)
-            self._part_pose_jacs[k] = ca.Function(f"jpose_{k}", [self.q_free_sx, driver_sx], [dp_dq, dw_dq])
+        dq_sx = ca.SX.sym("dq_comb", int(q_comb.shape[0]))
+        vel_chunks: list[ca.SX] = []
+        for c_leader in self.moving_leaders:
+            T_c = poses_d[c_leader]
+            p_c = T_c[0:3, 3]
+            R_c = T_c[0:3, 0:3]
+            v_lin_sx = ca.jtimes(p_c, q_comb, dq_sx)
+            dR_sx = ca.reshape(ca.jtimes(ca.reshape(R_c, 9, 1), q_comb, dq_sx), 3, 3)
+            W_sx = dR_sx @ R_c.T
+            w_ang_sx = ca.vertcat(W_sx[2, 1], W_sx[0, 2], W_sx[1, 0])
+            vel_chunks.extend([v_lin_sx, w_ang_sx])
+        vel_vec_sx = ca.vertcat(*vel_chunks) if vel_chunks else ca.SX.zeros(0, 1)
+        self._f_leader_vels = ca.Function("f_leader_vels", [self.q_free_sx, driver_sx, dq_sx], [vel_vec_sx])
 
     def eval_poses(self, q_free: np.ndarray, driver_value: float | list[float]) -> dict[str, np.ndarray]:
         drv_vec = [float(v) for v in driver_value] if isinstance(driver_value, (list, tuple, np.ndarray)) else [float(driver_value)]
         raw = np.asarray(self._f_poses(q_free.tolist(), drv_vec), dtype=np.float64).reshape(-1)
+        eye4 = np.eye(4, dtype=np.float64)
         out: dict[str, np.ndarray] = {}
-        for idx, k in enumerate(self.part_keys):
-            out[k] = raw[idx * 16 : (idx + 1) * 16].reshape(4, 4)
+        for k in self.cluster_members.get(self.ground_cluster, ()):
+            out[k] = eye4
+        for idx, c_leader in enumerate(self.moving_leaders):
+            mat = raw[idx * 16 : (idx + 1) * 16].reshape(4, 4)
+            for k in self.cluster_members[c_leader]:
+                out[k] = mat
         return out
 
     def solve(
@@ -489,6 +629,45 @@ class KinematicChainModel:
             initial_guess=initial_guess,
             ignore_limits=ignore_limits,
         )
+
+    def _homotopy_from_zero(
+        self, drv_vec: list[float], lo: np.ndarray, hi: np.ndarray, steps: int = 36
+    ) -> np.ndarray | None:
+        """Newton homotopy H(x, t) = r(x) - (1 - t) r(x0) starting at the as-built pose x0 = 0."""
+        x = np.clip(np.zeros(self.n_free, dtype=np.float64), lo, hi)
+
+        def res(xv: np.ndarray) -> np.ndarray:
+            return np.asarray(self._f_res(xv.tolist(), drv_vec)[0], dtype=np.float64).reshape(-1)
+
+        r0 = res(x)
+        if not np.all(np.isfinite(r0)):
+            return None
+        eye = 1e-10 * np.eye(self.n_free)
+        for k in range(1, steps + 1):
+            target = (1.0 - k / steps) * r0
+            for _ in range(12):
+                h = res(x) - target
+                if float(np.max(np.abs(h))) <= POS_TOL_MM * 0.1:
+                    break
+                J = np.asarray(self._f_jac_free(x.tolist(), drv_vec), dtype=np.float64)
+                try:
+                    dx = -np.linalg.solve(J.T @ J + eye, J.T @ h)
+                except np.linalg.LinAlgError:
+                    return None
+                if not np.all(np.isfinite(dx)):
+                    return None
+                n0 = float(np.dot(h, h))
+                alpha = 1.0
+                while alpha >= 1e-4:
+                    cand = np.clip(x + alpha * dx, lo, hi)
+                    hc = res(cand) - target
+                    if float(np.dot(hc, hc)) < n0:
+                        x = cand
+                        break
+                    alpha *= 0.5
+                else:
+                    break
+        return x
 
     def solve_multi(
         self,
@@ -533,6 +712,49 @@ class KinematicChainModel:
             if initial_guess is not None and len(initial_guess) == self.n_free
             else np.zeros(self.n_free, dtype=np.float64)
         )
+        # Warm-start 2-joint linear/gear/phase/rack/screw couplings from driver values (supports star & daisy-chains)
+        if initial_guess is None and self.couplings:
+            known_q: dict[int, float] = {idx: float(driver_values[idx]) for idx in self.driver_indices}
+            for _ in range(len(self.couplings) + 1):
+                progressed = False
+                for c in self.couplings:
+                    if c.get("terms") or c.get("kind") == "planetary":
+                        continue
+                    ja, jb = c.get("joint_a"), c.get("joint_b")
+                    if ja is None or jb is None:
+                        continue
+                    ja, jb = int(ja), int(jb)
+                    if ja in known_q and jb not in known_q and jb in self.free_var_slices:
+                        sl = self.free_var_slices[jb]
+                        if sl.stop - sl.start == 1:
+                            ck = c.get("kind") or "gear"
+                            off = float(c.get("offset") or 0.0)
+                            rat = float(c.get("ratio", 1.0))
+                            qa_v = known_q[ja]
+                            if ck == "rack_pinion":
+                                rad = float(c.get("radius_mm") or c.get("pitch_radius") or rat)
+                                if self.joints[ja]["kind"] == "revolute" and self.joints[jb]["kind"] == "slider":
+                                    qb_v = (qa_v * (pi / 180.0)) * rad - off
+                                elif self.joints[jb]["kind"] == "revolute" and self.joints[ja]["kind"] == "slider":
+                                    qb_v = (qa_v + off) / max(1e-12, (pi / 180.0) * rad)
+                                else:
+                                    qb_v = rat * qa_v - off
+                            elif ck == "screw":
+                                pit = float(c.get("pitch_mm") or c.get("lead_mm") or rat)
+                                if self.joints[ja]["kind"] == "revolute" and self.joints[jb]["kind"] == "slider":
+                                    qb_v = (qa_v / 360.0) * pit - off
+                                elif self.joints[jb]["kind"] == "revolute" and self.joints[ja]["kind"] == "slider":
+                                    qb_v = ((qa_v + off) / max(1e-12, pit)) * 360.0
+                                else:
+                                    qb_v = rat * qa_v - off
+                            else:
+                                qb_v = rat * qa_v - off
+                            x0[sl.start] = qb_v
+                            known_q[jb] = qb_v
+                            progressed = True
+                if not progressed:
+                    break
+
         lo = np.array(self.free_lower, dtype=np.float64)
         hi = np.array(self.free_upper, dtype=np.float64)
         if ignore_limits:
@@ -553,6 +775,62 @@ class KinematicChainModel:
         rw0, pe0, re0 = eval_err(x0)
         q_sol = x0
         pe, re = pe0, re0
+
+        # Block-diagonal decoupled sub-loop solver when >=2 independent mechanism blocks exist
+        if rw0.size > 0 and (pe > POS_TOL_MM or re > ROT_TOL_RAD) and self._blocks:
+            x_blk_all = x0.copy()
+            for blk in self._blocks:
+                c_idxs = blk["cols"]
+                f_bres = blk["f_res"]
+                f_bjac = blk["f_jac"]
+                nb = len(c_idxs)
+                xb = x_blk_all[c_idxs].copy()
+                lob = lo[c_idxs]
+                hib = hi[c_idxs]
+                eye_b = 1e-10 * np.eye(nb)
+                for _ in range(20):
+                    rb = np.asarray(f_bres(xb.tolist(), drv_vec), dtype=np.float64).reshape(-1)
+                    if float(np.max(np.abs(rb))) <= POS_TOL_MM * 0.1:
+                        break
+                    Jb = np.asarray(f_bjac(xb.tolist(), drv_vec), dtype=np.float64).reshape(len(blk["rows"]), nb)
+                    try:
+                        dxb = -np.linalg.solve(Jb.T @ Jb + eye_b, Jb.T @ rb)
+                    except np.linalg.LinAlgError:
+                        break
+                    if not np.all(np.isfinite(dxb)):
+                        break
+                    n0 = float(np.dot(rb, rb))
+                    alpha = 1.0
+                    ok_step = False
+                    while alpha >= 1e-4:
+                        cand_b = np.clip(xb + alpha * dxb, lob, hib)
+                        rb_c = np.asarray(f_bres(cand_b.tolist(), drv_vec), dtype=np.float64).reshape(-1)
+                        if float(np.dot(rb_c, rb_c)) < n0:
+                            xb = cand_b
+                            ok_step = True
+                            break
+                        alpha *= 0.5
+                    if not ok_step:
+                        break
+                rb_chk = np.asarray(f_bres(xb.tolist(), drv_vec), dtype=np.float64).reshape(-1)
+                if float(np.max(np.abs(rb_chk))) > POS_TOL_MM:
+                    nr_b = len(blk["rows"])
+                    sol_b = least_squares(
+                        lambda xv, _f=f_bres: np.asarray(_f(xv.tolist(), drv_vec), dtype=np.float64).reshape(-1),
+                        xb,
+                        jac=lambda xv, _j=f_bjac, _nr=nr_b, _nb=nb: np.asarray(
+                            _j(xv.tolist(), drv_vec), dtype=np.float64
+                        ).reshape(_nr, _nb),
+                        bounds=(lob, hib),
+                        ftol=1e-13,
+                        xtol=1e-13,
+                        gtol=1e-13,
+                        max_nfev=120,
+                    )
+                    xb = sol_b.x
+                x_blk_all[c_idxs] = xb
+            _, pe_b, re_b = eval_err(x_blk_all)
+            q_sol, pe, re = x_blk_all, pe_b, re_b
 
         if rw0.size > 0 and (pe > POS_TOL_MM or re > ROT_TOL_RAD):
             # Fast damped Newton-Raphson with analytical CasADi Jacobian first
@@ -604,6 +882,15 @@ class KinematicChainModel:
                 if (pe_s <= POS_TOL_MM and re_s <= ROT_TOL_RAD) or (pe_s <= pe and re_s <= re):
                     q_sol, pe, re = sol.x, pe_s, re_s
 
+        if (pe > POS_TOL_MM or re > ROT_TOL_RAD) and initial_guess is None and rw0.size > 0:
+            # Cold start from a far pose (e.g. phase offsets between identical stations): follow the
+            # residual homotopy r(x) = (1 - t) r(x_zero) from the as-built pose so every loop stays on its branch.
+            x_h = self._homotopy_from_zero(drv_vec, lo, hi)
+            if x_h is not None:
+                _, pe_h, re_h = eval_err(x_h)
+                if pe_h <= POS_TOL_MM and re_h <= ROT_TOL_RAD:
+                    q_sol, pe, re = x_h, pe_h, re_h
+
         if pe > POS_TOL_MM or re > ROT_TOL_RAD:
             raise ValueError("该位置未能满足全部已定义的连接与配合，保留上一姿态")
 
@@ -652,18 +939,30 @@ class KinematicChainModel:
                 dq_comb[: self.n_free] = dq_free
 
         speeds: dict[str, float] = {}
-        for k in self.part_keys:
-            dp_dq, dw_dq = self._part_pose_jacs[k](q_free.tolist(), [driver_value])
-            v_lin = np.asarray(dp_dq, dtype=np.float64) @ dq_comb
-            w_ang = np.asarray(dw_dq, dtype=np.float64) @ dq_comb
-            radius = float(part_radii.get(k, 100.0))
-            if part_centers is not None and poses is not None and k in part_centers and k in poses:
-                rc0 = poses[k][:3, :3] @ part_centers[k]
-                v_center = v_lin + np.cross(w_ang, rc0)
-                speed = float(np.linalg.norm(v_center) + np.linalg.norm(w_ang) * radius)
-            else:
-                speed = float(np.linalg.norm(v_lin) + np.linalg.norm(w_ang) * radius)
-            speeds[k] = speed if isfinite(speed) else 0.0
+        for k in self.cluster_members.get(self.ground_cluster, ()):
+            speeds[k] = 0.0
+        if not self.moving_leaders:
+            return speeds
+
+        vel_raw = np.asarray(
+            self._f_leader_vels(q_free.tolist(), [driver_value], dq_comb.tolist()),
+            dtype=np.float64,
+        ).reshape(-1)
+        for idx, c_leader in enumerate(self.moving_leaders):
+            base = idx * 6
+            v_lin = vel_raw[base : base + 3]
+            w_ang = vel_raw[base + 3 : base + 6]
+            w_norm = float(np.linalg.norm(w_ang))
+            v_norm = float(np.linalg.norm(v_lin))
+            for k in self.cluster_members[c_leader]:
+                radius = float(part_radii.get(k, 100.0))
+                if part_centers is not None and poses is not None and k in part_centers and k in poses:
+                    rc0 = poses[k][:3, :3] @ part_centers[k]
+                    v_center = v_lin + np.cross(w_ang, rc0)
+                    speed = float(np.linalg.norm(v_center) + w_norm * radius)
+                else:
+                    speed = float(v_norm + w_norm * radius)
+                speeds[k] = speed if isfinite(speed) else 0.0
         return speeds
 
     def diagnose(self) -> dict[str, Any]:

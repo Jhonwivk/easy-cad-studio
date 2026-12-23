@@ -25,7 +25,16 @@ export type Assembly = {
   grounded: string[]
   joints: Link[]
   constraints: Link[]
-  couplings?: Array<{ kind: string; joint_a: number; joint_b: number; ratio?: number; label?: string }>
+  couplings?: Array<{
+    kind: string
+    joint_a?: number
+    joint_b?: number
+    ratio?: number
+    phase?: number
+    offset?: number
+    terms?: Array<{ joint: number; coef: number }>
+    label?: string
+  }>
   diagnosis?: MechanismDiagnosis | null
   issues: string[]
   unlinked: string[]
@@ -113,6 +122,8 @@ export function AssemblyPanel({
   const [optDisassembly, setOptDisassembly] = useState(false)
   const [optDynamics, setOptDynamics] = useState(false)
   const [optSingleJoint, setOptSingleJoint] = useState(false)
+  const [optCoupled, setOptCoupled] = useState(false)
+  const [minGapText, setMinGapText] = useState('')
   const [updatingKind, setUpdatingKind] = useState(false)
   const [multiDofOpen, setMultiDofOpen] = useState(false)
   const [multiValues, setMultiValues] = useState<Record<number, number>>({})
@@ -129,6 +140,17 @@ export function AssemblyPanel({
   const units = angular ? '°' : ' mm'
   const range = link?.limits || (angular ? [-90, 90] : [-25, 25])
   const name = (k: string) => parts.find((p) => p.key === k)?.label || k
+  /** Two drivers for the combined check: the joint being inspected plus the next independent one. */
+  const coupledPick = (): number[] => {
+    const coupledTargets = new Set(
+      (assembly?.couplings || []).flatMap((c) => (c.joint_b != null ? [c.joint_b] : [])),
+    )
+    const independent = movableJoints.map((m) => m.idx).filter((i) => !coupledTargets.has(i))
+    const pool = independent.length >= 2 ? independent : movableJoints.map((m) => m.idx)
+    const first = canDrive && activeJointIndex != null && pool.includes(activeJointIndex) ? activeJointIndex : pool[0]
+    const second = pool.find((i) => i !== first)
+    return second == null ? [first] : [first, second]
+  }
 
   useEffect(() => {
     if (active && active.value !== value) {
@@ -646,9 +668,47 @@ export function AssemblyPanel({
                   <small style={{ color: 'var(--muted)', fontSize: 10.5 }}>估算电机所需峰值扭矩与轴承承受反力</small>
                 </span>
               </label>
+              {movableJointCount >= 2 && (
+                <label data-dmu-coupled-option="" style={{ display: 'flex', alignItems: 'flex-start', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    style={{ marginTop: 2 }}
+                    checked={optCoupled}
+                    onChange={(e) => setOptCoupled(e.target.checked)}
+                  />
+                  <span style={{ display: 'grid', gap: 1 }}>
+                    <strong>多动作组合碰撞检查</strong>
+                    <small style={{ color: 'var(--muted)', fontSize: 10.5 }}>
+                      同时动 {coupledPick().map((i) => (assembly?.joints[i]?.label || `#${i}`)).join(' + ')}，检查所有组合姿态
+                    </small>
+                  </span>
+                </label>
+              )}
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span style={{ flex: 1 }}>最小安全间隙 (mm)</span>
+                <input
+                  data-dmu-min-gap=""
+                  type="number"
+                  min={0}
+                  step={0.1}
+                  placeholder="不要求"
+                  value={minGapText}
+                  onChange={(e) => setMinGapText(e.target.value)}
+                  style={{
+                    width: 72,
+                    height: 22,
+                    fontSize: 11,
+                    padding: '0 5px',
+                    borderRadius: 4,
+                    background: 'var(--panel, transparent)',
+                    color: 'inherit',
+                    border: '1px solid var(--rule-strong)',
+                  }}
+                />
+              </label>
               <button
                 type="button"
-                disabled={dmuRunning || (!optSweep && !optDisassembly && !optDynamics)}
+                disabled={dmuRunning || (!optSweep && !optDisassembly && !optDynamics && !optCoupled)}
                 onClick={() => {
                   setDmuMenuOpen(false)
                   onRunDmu({
@@ -658,6 +718,8 @@ export function AssemblyPanel({
                     envelope: optSweep && optEnvelope,
                     disassembly: optDisassembly,
                     dynamics: optDynamics ? { rpm: 30 } : null,
+                    min_gap_mm: Math.max(0, Number(minGapText) || 0),
+                    coupled_joints: optCoupled ? coupledPick() : null,
                   })
                 }}
                 style={{
@@ -744,6 +806,29 @@ export function AssemblyPanel({
                 <Check style={{ width: 12, height: 12 }} />
                 确认启用所选配合
               </button>
+            </div>
+          )}
+          {!!assembly?.couplings?.length && (
+            <div data-couplings="" style={{ display: 'grid', gap: 3, marginBottom: 6, fontSize: 11 }}>
+              <small>同步联动 ({assembly.couplings.length})</small>
+              {assembly.couplings.slice(0, 24).map((c, i) => {
+                const jl = (idx?: number) =>
+                  idx == null ? '?' : assembly.joints[idx]?.label || `#${idx}`
+                const text = c.terms?.length
+                  ? c.terms.map((t) => `${t.coef}·${jl(t.joint)}`).join(' + ') + ' = 常数'
+                  : c.kind === 'phase'
+                    ? `${jl(c.joint_b)} = ${jl(c.joint_a)} ${(c.phase ?? c.offset ?? 0) >= 0 ? '+' : ''}${c.phase ?? c.offset ?? 0}°`
+                    : c.kind === 'planetary'
+                      ? `行星轮系联动 ${c.label || ''}`
+                      : `${jl(c.joint_b)} = ${c.ratio ?? 1} × ${jl(c.joint_a)}`
+                return (
+                  <div key={i} style={{ padding: '3px 6px', borderRadius: 4, background: 'var(--slot)' }}>
+                    {c.label ? <b>{c.label}：</b> : null}
+                    {text}
+                  </div>
+                )
+              })}
+              {assembly.couplings.length > 24 && <small>另有 {assembly.couplings.length - 24} 条</small>}
             </div>
           )}
           {assembly?.issues.map((err, i) => (

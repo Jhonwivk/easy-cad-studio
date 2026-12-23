@@ -218,3 +218,14 @@
   border-radius: var(--r-sm);
   font-size: 12px;
 }
+
+.part-joints-more {
+  font-style: normal;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 14px;
+  padding: 0 4px;
+  border-radius: 7px;
+  background: var(--slot);
+  color: var(--muted);
+}

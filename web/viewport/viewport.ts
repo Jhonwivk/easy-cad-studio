@@ -52,6 +52,86 @@ type Display = {
   explode: number
 }
 type Mark = T.Mesh<T.BufferGeometry, T.Material> | Line2
+
+export function transformMeshData(base: MeshData, m: number[]): MeshData {
+  const r00 = m[0], r01 = m[1], r02 = m[2], tx = m[3]
+  const r10 = m[4], r11 = m[5], r12 = m[6], ty = m[7]
+  const r20 = m[8], r21 = m[9], r22 = m[10], tz = m[11]
+  const tp = (p: Point): Point => [
+    r00 * p[0] + r01 * p[1] + r02 * p[2] + tx,
+    r10 * p[0] + r11 * p[1] + r12 * p[2] + ty,
+    r20 * p[0] + r21 * p[1] + r22 * p[2] + tz,
+  ]
+  const td = (d: Point): Point => [
+    r00 * d[0] + r01 * d[1] + r02 * d[2],
+    r10 * d[0] + r11 * d[1] + r12 * d[2],
+    r20 * d[0] + r21 * d[1] + r22 * d[2],
+  ]
+  const taabb = (lo: Point, hi: Point): [Point, Point] => {
+    let minX = Infinity, minY = Infinity, minZ = Infinity
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+    for (const x of [lo[0], hi[0]]) {
+      for (const y of [lo[1], hi[1]]) {
+        for (const z of [lo[2], hi[2]]) {
+          const [wx, wy, wz] = tp([x, y, z])
+          if (wx < minX) minX = wx
+          if (wy < minY) minY = wy
+          if (wz < minZ) minZ = wz
+          if (wx > maxX) maxX = wx
+          if (wy > maxY) maxY = wy
+          if (wz > maxZ) maxZ = wz
+        }
+      }
+    }
+    return [[minX, minY, minZ], [maxX, maxY, maxZ]]
+  }
+
+  const srcV = base.vertices
+  const vertices = new Array<number>(srcV.length)
+  for (let i = 0; i < srcV.length; i += 3) {
+    const x = srcV[i], y = srcV[i + 1], z = srcV[i + 2]
+    vertices[i] = r00 * x + r01 * y + r02 * z + tx
+    vertices[i + 1] = r10 * x + r11 * y + r12 * z + ty
+    vertices[i + 2] = r20 * x + r21 * y + r22 * z + tz
+  }
+  const nodes = (base.nodes || []).map(tp)
+  const edges = (base.edges || []).map((e) => {
+    const path = e.path.map(tp)
+    const curve = {
+      ...e.curve,
+      start: path[0] ?? tp(e.curve.start),
+      end: path[path.length - 1] ?? tp(e.curve.end),
+      ...(e.curve.center ? { center: tp(e.curve.center) } : {}),
+      ...(e.curve.axis ? { axis: td(e.curve.axis) } : {}),
+    }
+    return { path, curve }
+  })
+  const faces: MeshData['faces'] = (base.faces || []).map(([triEnd, info]) => [
+    triEnd,
+    {
+      ...info,
+      ...(info.origin ? { origin: tp(info.origin) } : {}),
+      ...(info.center_mm ? { center_mm: tp(info.center_mm) } : {}),
+      ...(info.normal ? { normal: td(info.normal) } : {}),
+      ...(info.axis ? { axis: td(info.axis) } : {}),
+      ...(info.bounds_mm ? { bounds_mm: taabb(info.bounds_mm[0], info.bounds_mm[1]) } : {}),
+    },
+  ])
+  const solids = (base.solids || []).map((s) => {
+    const [lo, hi] = taabb(s.lo, s.hi)
+    return { lo, hi, volume: s.volume }
+  })
+  return {
+    vertices,
+    triangles: base.triangles,
+    faces,
+    nodes,
+    edges,
+    faceSolid: base.faceSolid || [],
+    solids,
+  }
+}
+
 const solidEdges = (data: MeshData) => {
   const segments: number[] = []
   for (const edge of data.edges)
@@ -595,7 +675,15 @@ export class Viewport {
         this.id === id &&
         [...this.bodies.keys()].every((key) => report.parts.some((p) => p.key === key))
       const pending = report.parts.filter((p) => !append || !this.bodies.has(p.key))
-      const list = await Promise.all(pending.map((p) => this.fetchMesh('p-' + p.key + '.json', id)))
+      const list = await Promise.all(
+        pending.map(async (p) => {
+          if (p.mesh_ref && p.transform && p.transform.length === 16 && !p.mirror) {
+            const defData = await this.fetchMesh(p.mesh_ref, id)
+            return transformMeshData(defData, p.transform)
+          }
+          return this.fetchMesh('p-' + p.key + '.json', id)
+        }),
+      )
       if (seq !== this.loadSeq) return false
       if (!append) this.clear()
       this.id = id
@@ -654,7 +742,8 @@ export class Viewport {
       this.update(keptDisplay, true)
       const keepPose = sameCamera || (preserveDisplay && hadBodies && this.userMovedCamera)
       if (!keepPose) this.fit(preserveDirection || hadBodies ? 'fit' : 'tri', false)
-      if (this.meshes.size > 42)
+      const maxCachedMeshes = Math.max(160, report.parts.length * 2 + 32)
+      if (this.meshes.size > maxCachedMeshes)
         for (const key of this.meshes.keys())
           if (!key.startsWith('/geometry/' + id + '/')) this.meshes.delete(key)
       return true

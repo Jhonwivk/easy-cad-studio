@@ -1,5 +1,5 @@
-import { useMemo, type ReactNode } from 'react'
-import { Boxes, ChevronDown, ChevronRight, Eye, EyeOff, Lock, Unlock } from 'lucide-react'
+import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { Boxes, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Eye, EyeOff, Lock, Search, Unlock } from 'lucide-react'
 import { Tool } from '../shared/Tool'
 import type { TreeItem } from './tree'
 import type { Hit, MeshData, Part } from '../shared/types'
@@ -55,31 +55,62 @@ export function ModelTree({
     return map
   }, [assembly])
 
-  const thumbs = useMemo(() => {
-    void meshVersion
-    const map = new Map<string, string>()
-    for (const part of parts) {
-      map.set(part.key, renderPartThumbnailDataUrl(part, getMesh?.(part.key)))
+  // Thumbnails render lazily for visible rows only; collapsed subassemblies cost nothing
+  const thumbCache = useRef(new Map<string, string>())
+  const thumbVersion = useRef<number | undefined>(undefined)
+  if (thumbVersion.current !== meshVersion) {
+    thumbVersion.current = meshVersion
+    thumbCache.current = new Map()
+  }
+  const thumbFor = (key: string, label: string, color?: string) => {
+    const hit = thumbCache.current.get(key)
+    if (hit) return hit
+    const part = partByKey.get(key) || { key, label, color: color || '#91a3b2' }
+    const url = renderPartThumbnailDataUrl(part, getMesh?.(key))
+    thumbCache.current.set(key, url)
+    return url
+  }
+
+  const [query, setQuery] = useState('')
+  const needle = query.trim().toLowerCase()
+  const matches = useMemo(() => {
+    if (!needle) return null
+    const keep = new Set<string>()
+    const walk = (node: TreeItem): boolean => {
+      const self = node.label.toLowerCase().includes(needle) || node.key.toLowerCase().includes(needle)
+      let child = false
+      for (const c of node.children) if (walk(c)) child = true
+      if (self || child) keep.add(node.key)
+      return self || child
     }
-    return map
-  }, [parts, getMesh, meshVersion])
+    roots.forEach(walk)
+    return keep
+  }, [needle, roots])
+  const branchKeys = useMemo(() => {
+    const out: string[] = []
+    const walk = (n: TreeItem) => {
+      if (n.children.length) {
+        out.push(n.key)
+        n.children.forEach(walk)
+      }
+    }
+    roots.forEach(walk)
+    return out
+  }, [roots])
+  const allOpen = branchKeys.length > 0 && branchKeys.every((k) => expanded.has(k))
+  const showTools = parts.length >= 8
 
   function row(node: TreeItem, depth = 0): ReactNode {
     const branch = node.children.length > 0
     const isMissing = node.key.startsWith('@missing-')
-    const open = expanded.has(node.key)
+    const open = expanded.has(node.key) || !!matches
     const invisible = !isMissing && node.leaves.length > 0 && node.leaves.every((key) => hidden.includes(key))
     const isLocked = !branch && !isMissing && lockedSet.has(node.key)
     const meta = !branch ? partByKey.get(node.key) : undefined
     const isRef = meta?.role === 'reference'
     const partJoints = !branch ? jointsByPart.get(node.key) || [] : []
-    const thumbUrl = !branch
-      ? (thumbs.get(node.key) ??
-        renderPartThumbnailDataUrl(
-          { key: node.key, label: node.label, color: node.color || '#91a3b2' },
-          getMesh?.(node.key),
-        ))
-      : ''
+    if (matches && !matches.has(node.key)) return null
+    const thumbUrl = !branch ? thumbFor(node.key, node.label, node.color) : ''
     return (
       <div
         key={node.key}
@@ -140,9 +171,14 @@ export function ModelTree({
             <span>{node.label}</span>
             {!branch && partJoints.length > 0 && (
               <span className="part-joints" title={partJoints.map((j) => j.label || j.kind).join(' · ')}>
-                {partJoints.map((j, idx) => (
+                {partJoints.slice(0, 2).map((j, idx) => (
                   <JointIcon key={`${j.kind}-${idx}`} kind={j.kind} title={j.label || j.kind} />
                 ))}
+                {partJoints.length > 2 && (
+                  <em className="part-joints-more" data-joint-more="">
+                    +{partJoints.length - 2}
+                  </em>
+                )}
               </span>
             )}
             {branch && <small>{node.children.length}</small>}
@@ -171,7 +207,44 @@ export function ModelTree({
 
   return (
     <div role="tree" aria-label="模型树">
+      {showTools && (
+        <div className="tree-tools" style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '2px 4px 6px' }}>
+          <label
+            style={{
+              flex: 1,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 4,
+              height: 24,
+              padding: '0 6px',
+              borderRadius: 5,
+              background: 'var(--slot)',
+              border: '1px solid var(--rule)',
+            }}
+          >
+            <Search style={{ width: 12, height: 12, opacity: 0.6 }} />
+            <input
+              data-tree-search=""
+              type="search"
+              aria-label="搜索零件或子装配"
+              placeholder="搜索零件或子装配…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              style={{ flex: 1, minWidth: 0, fontSize: 11, background: 'transparent', border: 0, outline: 'none', color: 'inherit' }}
+            />
+          </label>
+          {branchKeys.length > 0 && (
+            <Tool
+              title={allOpen ? '全部折叠' : '全部展开'}
+              onClick={() => setExpanded(allOpen ? new Set(roots.map((r) => r.key)) : new Set(branchKeys))}
+            >
+              {allOpen ? <ChevronsDownUp /> : <ChevronsUpDown />}
+            </Tool>
+          )}
+        </div>
+      )}
       {roots.map((root) => row(root))}
+      {matches && matches.size === 0 && <p style={{ fontSize: 11, opacity: 0.7, padding: '4px 8px' }}>没有匹配的零件</p>}
     </div>
   )
 }

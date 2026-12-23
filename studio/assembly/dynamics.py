@@ -93,46 +93,80 @@ def _resolve_density_kg_m3(
     return DEFAULT_DENSITY_KG_M3, "aluminum (default)"
 
 
-def _find_loop_chain_joints(model: KinematicChainModel) -> set[int]:
-    """Identify tree joints that participate in kinematic closed loops or mate cycles.
+def _find_loop_chain_joints(model: KinematicChainModel) -> tuple[set[int], set[int]]:
+    """Identify tree joints in closed loops and which loop-cut joints belong to pure planar cycles.
 
     Independent open-chain branch DOFs (e.g., J2..J6 when driving J1 of a 6-axis arm) are NOT in any
     loop and must be locked by their own actuators during single-joint quasi-static Exudyn evaluation
-    so the KKT Jacobian stays full-rank.
+    so the KKT Jacobian stays full-rank. Only planar loop cuts (parallel revolutes / in-plane sliders)
+    carry 3 redundant out-of-plane equations and should be relaxed; spatial loops with ball joints keep
+    full 3D joint constraints.
     """
     if not model.loop_joints and not model.mates:
-        return set()
-    # Build undirected spanning-tree adjacency: part -> list[(neighbor, joint_idx)]
+        return set(), set()
+    # Build undirected spanning-tree adjacency: cluster -> list[(neighbor, joint_idx)]
     adj: dict[str, list[tuple[str, int]]] = {}
     for j_idx, parent, child, _ in model.tree_edges:
         adj.setdefault(parent, []).append((child, j_idx))
         adj.setdefault(child, []).append((parent, j_idx))
 
+    cluster_of = getattr(model, "cluster_of", {})
+
     def _path_edges(src: str, dst: str) -> list[int]:
-        if src == dst:
+        s = cluster_of.get(src, src)
+        t = cluster_of.get(dst, dst)
+        if s == t:
             return []
-        visited = {src}
-        queue: list[tuple[str, list[int]]] = [(src, [])]
+        visited = {s}
+        queue: list[tuple[str, list[int]]] = [(s, [])]
         while queue:
             node, path = queue.pop(0)
             for nb, e_idx in adj.get(node, ()):
                 if nb in visited:
                     continue
                 next_path = [*path, e_idx]
-                if nb == dst:
+                if nb == t:
                     return next_path
                 visited.add(nb)
                 queue.append((nb, next_path))
         return []
 
+    def _is_planar_cycle(edge_indices: list[int]) -> bool:
+        rev_axes: list[np.ndarray] = []
+        sld_axes: list[np.ndarray] = []
+        for e_idx in edge_indices:
+            je = model.joints[e_idx]
+            k = je.get("kind")
+            if k == "rigid":
+                continue
+            if k not in ("revolute", "slider"):
+                return False
+            ax = _unit(np.asarray(je.get("axis") or [0.0, 0.0, 1.0], dtype=np.float64))
+            if k == "revolute":
+                rev_axes.append(ax)
+            else:
+                sld_axes.append(ax)
+        if not rev_axes:
+            return False
+        ref = rev_axes[0]
+        if any(abs(float(np.dot(a, ref))) < 0.999 for a in rev_axes[1:]):
+            return False
+        if any(abs(float(np.dot(s, ref))) > 0.02 for s in sld_axes):
+            return False
+        return True
+
     passive: set[int] = set(model.loop_joints)
+    planar_cuts: set[int] = set()
     for l_idx in model.loop_joints:
         j = model.joints[l_idx]
-        passive.update(_path_edges(j["a"], j["b"]))
+        path = _path_edges(j["a"], j["b"])
+        passive.update(path)
+        if path and _is_planar_cycle([*path, l_idx]):
+            planar_cuts.add(l_idx)
     for m in model.mates:
         if m.get("a") and m.get("b"):
             passive.update(_path_edges(m["a"], m["b"]))
-    return passive
+    return passive, planar_cuts
 
 
 def _solve_exudyn_pose_loads(
@@ -144,6 +178,7 @@ def _solve_exudyn_pose_loads(
     external_torque_nm: float = 0.0,
     loop_joints: set[int] | None = None,
     passive_joints: set[int] | None = None,
+    ss_lock_axes: dict[int, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """Build an Exudyn multi-body DAE system at the given pose and solve exact static equilibrium loads."""
     exu.config.suppressWarnings = True
@@ -221,7 +256,13 @@ def _solve_exudyn_pose_loads(
         elif kind == "cylindrical":
             constrained = [1, 1, 0, 1, 1, 0]
         elif kind == "ball":
-            constrained = [1, 1, 1, 0, 0, 0]
+            if ss_lock_axes and idx in ss_lock_axes:
+                # Stabilize passive axial self-spin on Ball-Ball two-force links (`U-S` equivalence)
+                axis_world = _unit(Ra @ ss_lock_axes[idx])
+                rot_axes = _basis_for_z_axis(axis_world)
+                constrained = [1, 1, 1, 0, 0, 1]
+            else:
+                constrained = [1, 1, 1, 0, 0, 0]
         elif kind == "planar":
             constrained = [0, 0, 1, 1, 1, 0]
         else:
@@ -297,7 +338,30 @@ def run_dynamics(
 ) -> dict[str, Any]:
     """Compute full-stroke Exudyn multi-body driving torque, bearing reactions, and mass properties."""
     model = KinematicChainModel(assembly, driver_index=joint_index)
-    passive_joints = _find_loop_chain_joints(model)
+    passive_joints, planar_loop_cuts = _find_loop_chain_joints(model)
+    ss_lock_axes: dict[int, np.ndarray] = {}
+    cluster_of = getattr(model, "cluster_of", {})
+    if cluster_of:
+        c_balls: dict[str, list[int]] = {}
+        c_other: set[str] = set()
+        for idx_j, j_item in enumerate(assembly.get("joints") or []):
+            ca_id = cluster_of.get(j_item["a"])
+            cb_id = cluster_of.get(j_item["b"])
+            if not ca_id or not cb_id or ca_id == cb_id:
+                continue
+            if j_item["kind"] == "ball":
+                c_balls.setdefault(ca_id, []).append(idx_j)
+                c_balls.setdefault(cb_id, []).append(idx_j)
+            elif j_item["kind"] != "rigid":
+                c_other.update((ca_id, cb_id))
+        for cid, b_idxs in c_balls.items():
+            if cid != getattr(model, "ground_cluster", "") and cid not in c_other and len(b_idxs) == 2:
+                j0 = assembly["joints"][b_idxs[0]]
+                j1 = assembly["joints"][b_idxs[1]]
+                if j0.get("origin") and j1.get("origin"):
+                    d_vec = np.asarray(j1["origin"], dtype=np.float64) - np.asarray(j0["origin"], dtype=np.float64)
+                    if float(np.linalg.norm(d_vec)) > 1.0:
+                        ss_lock_axes[b_idxs[0]] = _unit(d_vec)
     joint = assembly["joints"][joint_index]
     unit = "deg" if joint["kind"] == "revolute" else "mm"
     lo, hi = joint.get("limits") or ((-45.0, 45.0) if unit == "deg" else (-20.0, 20.0))
@@ -358,8 +422,9 @@ def run_dynamics(
             mass_props,
             gravity_m_s2,
             external_torque_nm=ext_torque_nm,
-            loop_joints=set(model.loop_joints),
+            loop_joints=planar_loop_cuts,
             passive_joints=passive_joints,
+            ss_lock_axes=ss_lock_axes,
         )
         # Power estimate at constant operating RPM: P = |tau| * |omega|
         power_w = abs(loads["drive_torque_nm"]) * abs(omega_rad_s) if joint["kind"] == "revolute" else 0.0

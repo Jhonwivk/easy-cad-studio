@@ -209,7 +209,7 @@ class Reference(BaseModel):
 class Measurement(BaseModel):
     version: str = Field(pattern=r"^(example|[0-9a-f]{32})$")
     operation: Literal["distance", "enclosed"]
-    picks: list[Reference] = Field(min_length=1, max_length=500)
+    picks: list[Reference] = Field(min_length=1, max_length=2000)
 
 
 @app.post("/api/geometry/measure")

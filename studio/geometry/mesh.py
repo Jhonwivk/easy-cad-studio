@@ -5,11 +5,13 @@ import math
 import os
 from pathlib import Path
 
+import numpy as np
 from OCP.BinTools import BinTools
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepGProp import BRepGProp
 from OCP.GCPnts import GCPnts_TangentialDeflection
+from OCP.gp import gp_Trsf
 from OCP.GProp import GProp_GProps
 from OCP.TopAbs import TopAbs_REVERSED
 from OCP.TopLoc import TopLoc_Location
@@ -101,8 +103,7 @@ def edge_geometry(edge):
     return {"curve": info, "path": points}
 
 
-def geometry_index(filename, shape, *groups):
-    # Keep an ordered reference table in a single OCCT document. Shared geometry is written once.
+def _build_indexed_compound(shape, *groups) -> TopoDS_Compound:
     builder = BRep_Builder()
     root = TopoDS_Compound()
     builder.MakeCompound(root)
@@ -113,11 +114,18 @@ def geometry_index(filename, shape, *groups):
         for element in elements:
             builder.Add(group, element.wrapped)
         builder.Add(root, group)
+    return root
+
+
+def geometry_index(filename, shape, *groups):
+    # Keep an ordered reference table in a single OCCT document. Shared geometry is written once.
+    root = _build_indexed_compound(shape, *groups)
     if not BinTools.Write_s(root, str(Path(filename).with_suffix(".brep"))):
         raise ValueError("无法保存测量几何")
+    return root
 
 
-def topology(shape, faces, filename):
+def topology(shape, faces, filename=None):
     solids = []
     owners = {}
     bodies = shape.solids()
@@ -128,12 +136,18 @@ def topology(shape, faces, filename):
             owners[face] = i
     nodes = shape.vertices()
     edges = [edge for edge in shape.edges() if not BRep_Tool.Degenerated_s(edge.wrapped)]
-    geometry_index(filename, shape, nodes, edges, faces, bodies)
-    return dict(
-        nodes=[list(v) for v in nodes],
-        edges=[edge_geometry(edge) for edge in edges],
-        solids=solids,
-        faceSolid=[owners.get(f) for f in faces],
+    if filename is not None:
+        indexed_root = geometry_index(filename, shape, nodes, edges, faces, bodies)
+    else:
+        indexed_root = _build_indexed_compound(shape, nodes, edges, faces, bodies)
+    return (
+        dict(
+            nodes=[list(v) for v in nodes],
+            edges=[edge_geometry(edge) for edge in edges],
+            solids=solids,
+            faceSolid=[owners.get(f) for f in faces],
+        ),
+        indexed_root,
     )
 
 
@@ -163,12 +177,12 @@ def _face_adjacency(ordered_faces) -> list[list[int]]:
     return [sorted(s) for s in adj]
 
 
-def mesh(shape, filename):
+def _mesh_document(shape, *, include_topology: bool = True, brep_filename: str | None = None):
     linear, angular = adaptive_deflection(shape)
     shape.mesh(linear, angular)
     vertices, triangles, faces = [], [], []
     ordered_faces = shape.faces()
-    adjacency = _face_adjacency(ordered_faces) if filename.startswith("p-") else [[] for _ in ordered_faces]
+    adjacency = _face_adjacency(ordered_faces) if include_topology else [[] for _ in ordered_faces]
     for face_idx, face in enumerate(ordered_faces):
         loc = TopLoc_Location()
         rep = BRep_Tool.Triangulation_s(face.wrapped, loc)
@@ -232,7 +246,149 @@ def mesh(shape, filename):
                 pass
         faces.append([len(triangles) // 3, info])
     doc = dict(vertices=vertices, triangles=triangles, faces=faces)
-    if filename.startswith("p-"):
-        doc.update(topology(shape, ordered_faces, filename))
+    indexed_root = None
+    if include_topology:
+        topo_doc, indexed_root = topology(shape, ordered_faces, brep_filename)
+        doc.update(topo_doc)
+    diameters = sorted(
+        {round(info["diameter"], 6) for _, info in faces if info.get("type") == "CYLINDER" and "diameter" in info}
+    )
+    return doc, indexed_root, diameters
+
+
+def mesh(shape, filename):
+    include_topo = filename.startswith("p-")
+    doc, _, diameters = _mesh_document(
+        shape,
+        include_topology=include_topo,
+        brep_filename=filename if include_topo else None,
+    )
     save(filename, doc)
-    return sorted({round(info["diameter"], 6) for _, info in faces if info.get("type") == "CYLINDER" and "diameter" in info})
+    return diameters
+
+
+def _transform_aabb(lo: list[float], hi: list[float], R: np.ndarray, t: np.ndarray) -> tuple[list[float], list[float]]:
+    corners = np.array(
+        [[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])],
+        dtype=np.float64,
+    )
+    moved = corners @ R.T + t
+    return (
+        [round(float(v), 5) for v in np.min(moved, axis=0)],
+        [round(float(v), 5) for v in np.max(moved, axis=0)],
+    )
+
+
+def build_part_prototype(shape, slug: str) -> dict:
+    """Tessellate & index a shared PartDef ONCE in local frame, writing `def-<slug>.json` for client reuse."""
+    doc, indexed_root, diameters = _mesh_document(shape, include_topology=True, brep_filename=None)
+    def_filename = f"def-{slug}.json"
+    save(def_filename, doc)
+    fp = part_fingerprint(shape)
+    verts_np = (
+        np.asarray(doc["vertices"], dtype=np.float64).reshape(-1, 3)
+        if doc["vertices"]
+        else np.empty((0, 3), dtype=np.float64)
+    )
+    nodes_np = (
+        np.asarray(doc["nodes"], dtype=np.float64).reshape(-1, 3)
+        if doc.get("nodes")
+        else np.empty((0, 3), dtype=np.float64)
+    )
+    return {
+        "slug": slug,
+        "mesh_ref": def_filename,
+        "doc": doc,
+        "verts_np": verts_np,
+        "nodes_np": nodes_np,
+        "indexed_root": indexed_root,
+        "diameters": diameters,
+        "fingerprint": fp,
+    }
+
+
+def emit_rigid_instance(proto: dict, mat4: list[float], shape_world, filename: str) -> tuple[list[float], dict]:
+    """Emit `p-<key>.brep` and `p-<key>.json` from a cached prototype in <0.5ms without re-tessellating OCCT."""
+    m = np.asarray(mat4, dtype=np.float64).reshape(4, 4)
+    R = m[:3, :3]
+    t = m[:3, 3]
+    if abs(float(np.linalg.det(R)) - 1.0) > 1e-3 or float(np.max(np.abs(R.T @ R - np.eye(3)))) > 1e-3:
+        # Non-rigid / mirrored fallback
+        return mesh(shape_world, filename), part_fingerprint(shape_world)
+
+    trsf = gp_Trsf()
+    trsf.SetValues(
+        float(R[0, 0]), float(R[0, 1]), float(R[0, 2]), float(t[0]),
+        float(R[1, 0]), float(R[1, 1]), float(R[1, 2]), float(t[1]),
+        float(R[2, 0]), float(R[2, 1]), float(R[2, 2]), float(t[2]),
+    )
+    moved_root = proto["indexed_root"].Moved(TopLoc_Location(trsf))
+    if not BinTools.Write_s(moved_root, str(Path(filename).with_suffix(".brep"))):
+        raise ValueError("无法保存实例测量几何")
+
+    base_doc = proto["doc"]
+    verts_np = proto["verts_np"]
+    w_verts = np.round(verts_np @ R.T + t, 5).reshape(-1).tolist() if verts_np.size else []
+    nodes_np = proto["nodes_np"]
+    w_nodes = np.round(nodes_np @ R.T + t, 5).tolist() if nodes_np.size else []
+
+    w_faces = []
+    for tri_end, info in base_doc["faces"]:
+        n_info = dict(info)
+        for pt_field in ("origin", "center_mm", "apex"):
+            if pt_field in n_info:
+                p_rot = R @ np.asarray(n_info[pt_field], dtype=np.float64) + t
+                n_info[pt_field] = [round(float(v), 5) for v in p_rot]
+        for dir_field in ("normal", "axis"):
+            if dir_field in n_info:
+                d_rot = R @ np.asarray(n_info[dir_field], dtype=np.float64)
+                n_info[dir_field] = [round(float(v), 6) for v in d_rot]
+        if "bounds_mm" in n_info:
+            blo, bhi = _transform_aabb(n_info["bounds_mm"][0], n_info["bounds_mm"][1], R, t)
+            n_info["bounds_mm"] = [blo, bhi]
+        w_faces.append([tri_end, n_info])
+
+    w_edges = []
+    for e in base_doc.get("edges") or []:
+        pts = np.asarray(e["path"], dtype=np.float64)
+        w_path = np.round(pts @ R.T + t, 5).tolist()
+        c_info = dict(e["curve"])
+        c_info["start"] = w_path[0]
+        c_info["end"] = w_path[-1]
+        if "center" in c_info:
+            c_info["center"] = [round(float(v), 5) for v in (R @ np.asarray(c_info["center"], dtype=np.float64) + t)]
+        if "axis" in c_info:
+            c_info["axis"] = [round(float(v), 6) for v in (R @ np.asarray(c_info["axis"], dtype=np.float64))]
+        w_edges.append({"curve": c_info, "path": w_path})
+
+    w_solids = []
+    for s in base_doc.get("solids") or []:
+        slo, shi = _transform_aabb(s["lo"], s["hi"], R, t)
+        w_solids.append({"lo": slo, "hi": shi, "volume": s["volume"]})
+
+    inst_doc = {
+        "vertices": w_verts,
+        "triangles": base_doc["triangles"],
+        "faces": w_faces,
+        "nodes": w_nodes,
+        "edges": w_edges,
+        "solids": w_solids,
+        "faceSolid": base_doc.get("faceSolid") or [],
+    }
+    save(filename, inst_doc)
+
+    base_fp = proto["fingerprint"]
+    box = shape_world.bounding_box()
+    w_center = [round(float(v), 6) for v in (R @ np.asarray(base_fp["center"], dtype=np.float64) + t)]
+    inst_fp = {
+        "solids": base_fp["solids"],
+        "volume": base_fp["volume"],
+        "area": base_fp["area"],
+        "center": w_center,
+        "inertia": base_fp["inertia"],
+        "bounds": [
+            [round(float(x), 6) for x in box.min],
+            [round(float(x), 6) for x in box.max],
+        ],
+    }
+    return proto["diameters"], inst_fp

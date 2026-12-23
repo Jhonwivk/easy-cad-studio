@@ -19,6 +19,7 @@ export type Part = {
   solids: number
   role?: 'solid' | 'flexible' | 'reference'
   part_def?: string
+  mesh_ref?: string
   instance_count?: number
   mirror?: string
   transform?: number[]

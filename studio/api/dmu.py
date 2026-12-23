@@ -79,6 +79,9 @@ class DmuRunRequest(BaseModel):
     part_keys: list[str] | None = None
     dynamics: DynamicsConfig | None = None
     min_gap_mm: FiniteFloat = Field(default=0.0, ge=0.0)
+    max_step: FiniteFloat | None = Field(default=None, gt=0)
+    coupled_joints: list[int] | None = Field(default=None, max_length=6)
+    grid_steps: int = Field(default=9, ge=3, le=41)
 
 
 def _resolve_revision(project_id: str, version: str) -> tuple[dict, dict, dict[str, Path]]:
@@ -138,6 +141,9 @@ def _run_dmu_sync(version: str, report: dict, files: dict[str, Path], req: DmuRu
         "disassembly": req.disassembly,
         "part_keys": req.part_keys,
         "min_gap_mm": float(req.min_gap_mm),
+        "max_step": float(req.max_step) if req.max_step else None,
+        "coupled_joints": list(req.coupled_joints or []) or None,
+        "grid_steps": int(req.grid_steps),
         "dynamic_targets": dynamic_targets,
         "parts_meta": report.get("parts") or [],
         "dynamics": req.dynamics.model_dump(mode="json") if req.dynamics is not None else None,
@@ -260,16 +266,23 @@ def dmu_update_joint(req: DmuUpdateJointRequest):
         item = {
             k: v
             for k, v in j.items()
-            if k in ("a", "b", "label", "kind", "origin", "axis", "limits") and v is not None
+            if k in ("a", "b", "label", "kind", "origin", "axis", "limits", "saved_limits") and v is not None
         }
         if idx == req.index:
+            prev_kind = item.get("kind")
+            # Keep the engineer's travel range when temporarily switching to a non-driven joint kind
+            if prev_kind in ("revolute", "slider") and item.get("limits") is not None:
+                item["saved_limits"] = {**(item.get("saved_limits") or {}), prev_kind: list(item["limits"])}
             item["kind"] = req.kind
+            saved = (item.get("saved_limits") or {}).get(req.kind)
             if req.kind == "rigid":
                 item.pop("limits", None)
             elif req.limits is not None:
                 item["limits"] = [float(req.limits[0]), float(req.limits[1])]
             elif req.kind in ("revolute", "slider"):
-                if item.get("limits") is None:
+                if saved is not None:
+                    item["limits"] = list(saved)
+                elif item.get("limits") is None or prev_kind != req.kind:
                     item["limits"] = [-90.0, 90.0] if req.kind == "revolute" else [-25.0, 25.0]
             else:
                 item.pop("limits", None)

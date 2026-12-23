@@ -465,6 +465,9 @@ export function Workbench() {
           envelope: opts.envelope ?? false,
           disassembly: opts.disassembly ?? false,
           dynamics: opts.dynamics ?? null,
+          min_gap_mm: opts.min_gap_mm ?? 0,
+          ...(opts.max_step ? { max_step: opts.max_step } : {}),
+          ...(opts.coupled_joints && opts.coupled_joints.length >= 2 ? { coupled_joints: opts.coupled_joints } : {}),
         }),
       })
       if (res.cancelled) {

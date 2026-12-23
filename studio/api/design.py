@@ -88,7 +88,23 @@ def save_locked(req: LockParts):
         if req.project != ws.data["active"]:
             raise HTTPException(409, "当前工程已切换，请刷新再试")
         clean = sorted({k for k in req.keys if isinstance(k, str) and k})
-        ws.current()["locked"] = clean
+        project = ws.current()
+        project["locked"] = clean
+        # Snapshot the geometry the engineer saw when locking, so later drafts compare against it
+        old_fps = dict(project.get("locked_fingerprints") or {})
+        try:
+            head = ws.head(project)
+            head_report = ws.read_report(head) if head else None
+        except Exception:
+            head_report = None
+        current_fps = {
+            p["key"]: p["fingerprint"]
+            for p in ((head_report or {}).get("parts") or [])
+            if isinstance(p, dict) and p.get("key") and p.get("fingerprint")
+        }
+        project["locked_fingerprints"] = {
+            k: old_fps[k] if k in old_fps else current_fps[k] for k in clean if k in old_fps or k in current_fps
+        }
         ws.persist()
         return {"ok": True, "locked": clean}
 
@@ -298,6 +314,7 @@ def send(req: Design):
             engine=engine,
             brief=project.get("brief", ""),
             locked=project.get("locked", []),
+            locked_fingerprints=project.get("locked_fingerprints", {}),
             flexible_parts=project.get("flexible_parts", []),
             exempt_overlaps=project.get("exempt_overlaps", []),
             input_revision=ws.input_revision(ws.head(project)),

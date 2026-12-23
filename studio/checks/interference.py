@@ -318,6 +318,7 @@ def evaluate_targets(
                 state = classify_change(base_fp, part_fingerprint(shapes[key]))
                 row["actual"] = state
                 row["met"] = state == "unchanged"
+        # hardpoints_frozen rows arrive pre-evaluated from host-side report comparison
         out.append(row)
     return out
 
@@ -357,6 +358,41 @@ def _box_gap_lower_bound(ba: tuple[float, ...], bb: tuple[float, ...]) -> float:
     dy = max(0.0, ba[1] - bb[4], bb[1] - ba[4])
     dz = max(0.0, ba[2] - bb[5], bb[2] - ba[5])
     return float(np.sqrt(dx * dx + dy * dy + dz * dz))
+
+
+def _static_tight_clearances(
+    shapes: dict[str, Compound],
+    aabb_bounds: dict[str, tuple[float, ...]],
+    min_gap_mm: float,
+    contact_edges: set[tuple[str, str]],
+) -> list[dict]:
+    """Pairs that do not touch but sit closer than the requested minimum safe gap."""
+    if min_gap_mm <= 0:
+        return []
+    rows: list[dict] = []
+    for a, b in combinations(sorted(shapes), 2):
+        if tuple(sorted((a, b))) in contact_edges:
+            continue
+        if _box_gap_lower_bound(aabb_bounds[a], aabb_bounds[b]) >= min_gap_mm:
+            continue
+        try:
+            res = minimum_distance_shapes(shapes[a].wrapped, shapes[b].wrapped)
+            d = float(res["distance"])
+        except Exception:
+            continue
+        if isfinite(d) and 1e-4 < d < min_gap_mm - 1e-6:
+            rows.append(
+                {
+                    "a": a,
+                    "b": b,
+                    "distance_mm": round(d, 6),
+                    "required_mm": round(min_gap_mm, 6),
+                    "deficit_mm": round(min_gap_mm - d, 6),
+                    "points_mm": [[round(float(x), 6) for x in pt] for pt in res.get("points") or []],
+                }
+            )
+    rows.sort(key=lambda r: r["distance_mm"])
+    return rows
 
 
 def _check_floating_parts(
@@ -879,7 +915,7 @@ def run_inspection():
             ]
 
         shared_coal_metas: dict | None = None
-        if dmu_spec.get("sweep") or dmu_spec.get("disassembly"):
+        if dmu_spec.get("sweep") or dmu_spec.get("disassembly") or len(set(dmu_spec.get("coupled_joints") or [])) >= 2:
             from studio.checks.swept_dmu import build_coal_bvh
 
             save(
@@ -931,6 +967,7 @@ def run_inspection():
                         assembly,
                         j_idx,
                         min_gap_mm=float(dmu_spec.get("min_gap_mm") or 0.0),
+                        max_step=(float(dmu_spec["max_step"]) if dmu_spec.get("max_step") else None),
                         find_stop=bool(dmu_spec.get("find_stop", True)),
                         envelope=bool(dmu_spec.get("envelope", False)),
                         out_dir=out_dir,
@@ -942,6 +979,30 @@ def run_inspection():
                 except Exception as exc:
                     dmu_out["sweeps"].append({"joint": j_idx, "label": j_label, "error": str(exc)[:240]})
                     dmu_out["status"] = "partial"
+
+        coupled = [int(i) for i in (dmu_spec.get("coupled_joints") or [])]
+        if assembly and len(set(coupled)) >= 2:
+            from studio.checks.swept_dmu_coupled import run_coupled_dmu
+
+            save(
+                "state.json",
+                {"phase": "dmu", "stage": "coupled", "fraction": 0.7, "detail": "正在检查多动作组合工况…"},
+            )
+            try:
+                dmu_out["coupled_sweep"] = run_coupled_dmu(
+                    shapes,
+                    assembly,
+                    coupled,
+                    grid_steps=int(dmu_spec.get("grid_steps") or 9),
+                    min_gap_mm=float(dmu_spec.get("min_gap_mm") or 0.0),
+                    envelope=bool(dmu_spec.get("envelope", False)),
+                    out_dir=out_dir,
+                    progress_cb=lambda p: save("state.json", p),
+                    coal_metas=shared_coal_metas,
+                )
+            except Exception as exc:
+                dmu_out["coupled_sweep"] = {"drivers": coupled, "error": str(exc)[:240]}
+                dmu_out["status"] = "partial"
 
         if dmu_spec.get("disassembly"):
             from studio.assembly.disassembly import check_disassembly
@@ -1111,6 +1172,10 @@ def run_inspection():
         measured=measured,
         baseline_fingerprints=spec.get("baseline_fingerprints"),
     )
+    report["tight_clearances"] = _static_tight_clearances(
+        shapes, aabb_bounds, float(spec.get("min_gap_mm") or 0.0), contact_edges
+    )
+    report["interface_drifts"] = list(spec.get("interface_drifts") or [])
     if focus:
         report["recheck"] = measured.get(tuple(sorted(focus)), dict(a=focus[0], b=focus[1], state="missing"))
     save("report.json", report)

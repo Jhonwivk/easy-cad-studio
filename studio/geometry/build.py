@@ -13,12 +13,13 @@ from studio.assembly.connectors import AssemblyBuilder, Connector, PartDef, defi
 
 from .exchange import export_design, export_instanced_step, read_named_step
 from .materials import DEFAULT_MATERIAL_ID, resolve_material
-from .mesh import mesh, part_fingerprint, save
+from .mesh import build_part_prototype, emit_rigid_instance, mesh, part_fingerprint, save
 
 shapes = {}
 parts = []
 paths = {}
 original_roots = []
+_part_prototypes = {}
 
 
 def output_tree():
@@ -88,6 +89,7 @@ def show(
     mirror=None,
     transform=None,
     allow_interference_with=None,
+    _proto=None,
 ):
     if not isinstance(key, str) or not re.fullmatch("[A-Za-z][A-Za-z0-9_-]{0,79}", key) or key in shapes:
         raise ValueError(f"零件标识需唯一，采用英文、数字、横线或下划线 {key}")
@@ -109,7 +111,11 @@ def show(
         paths[key] = [group] if isinstance(group, str) else list(group)
     box = shape.bounding_box()
     shape.label = key
-    diameters = mesh(shape, f"p-{key}.json")
+    if _proto is not None and transform is not None and not mirror:
+        diameters, fp = emit_rigid_instance(_proto, transform, shape, f"p-{key}.json")
+    else:
+        diameters = mesh(shape, f"p-{key}.json")
+        fp = part_fingerprint(shape)
     shapes[key] = shape
     bodies = shape.solids()
     entry = dict(
@@ -120,12 +126,14 @@ def show(
         role=role,
         lo=list(box.min),
         hi=list(box.max),
-        volume=sum(abs(b.volume) for b in bodies),
+        volume=fp["volume"] if bodies else sum(abs(b.volume) for b in bodies),
         diameters=diameters,
         solids=len(bodies),
-        fingerprint=part_fingerprint(shape),
+        fingerprint=fp,
         topology=2,
     )
+    if _proto is not None and transform is not None and not mirror:
+        entry["mesh_ref"] = _proto["mesh_ref"]
     if connectors:
         entry["connectors"] = {
             k: (v.to_dict() if isinstance(v, Connector) else v) for k, v in connectors.items()
@@ -280,17 +288,30 @@ def build(inspect_pair=None):
         if not active_builder.instances:
             return None
         resolved = active_builder.resolve()
+        # Count non-mirrored occurrences per PartDef so shared definitions (>=2 instances) tessellate only ONCE
+        rigid_def_counts: dict[str, int] = {}
+        for inst in resolved["instances"].values():
+            if not inst.mirror and inst.role in ("solid", "flexible"):
+                slug = inst.part_def.slug
+                rigid_def_counts[slug] = rigid_def_counts.get(slug, 0) + 1
+
         for key, inst in resolved["instances"].items():
             if key in shapes:
                 continue
             mat4 = resolved["transforms"][key]
-            mat_np = None
             world_conns = {}
             if inst.connectors:
                 import numpy as np
 
                 mat_np = np.asarray(mat4, dtype=np.float64).reshape(4, 4)
                 world_conns = {cname: c.transformed(mat_np).to_dict() for cname, c in inst.connectors.items()}
+            slug = inst.part_def.slug
+            proto = None
+            if not inst.mirror and rigid_def_counts.get(slug, 0) >= 2:
+                proto = _part_prototypes.get(slug)
+                if proto is None:
+                    proto = build_part_prototype(inst.part_def.shape, slug)
+                    _part_prototypes[slug] = proto
             show(
                 key,
                 resolved["shapes"][key],
@@ -300,10 +321,11 @@ def build(inspect_pair=None):
                 role=inst.role,
                 material=inst.material,
                 connectors=world_conns,
-                part_def=inst.part_def.slug,
+                part_def=slug,
                 mirror=inst.mirror,
                 transform=mat4,
                 allow_interference_with=inst.allow_interference_with,
+                _proto=proto,
             )
         return resolved
 

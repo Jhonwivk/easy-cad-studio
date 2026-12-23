@@ -44,6 +44,7 @@ def check_version(req: Action):
                 locked=project.get("locked", []),
                 baseline_report=baseline_report,
                 baseline_dir=(ws.ROOT / prev) if prev else None,
+                locked_fingerprints=project.get("locked_fingerprints"),
             )
             review.schedule(
                 ws.ROOT,
@@ -54,6 +55,7 @@ def check_version(req: Action):
                 baseline_fingerprints=fps,
                 flexible_parts=project.get("flexible_parts", []),
                 exempt_overlaps=project.get("exempt_overlaps", []),
+                baseline_report=baseline_report,
             )
         return {"ok": True}
 
@@ -279,7 +281,10 @@ def geometry(ident: str, name: str):
         r"view-[A-Za-z0-9][A-Za-z0-9._-]{0,60}\.png", name
     ):
         path = ws.ROOT / ident / name
-    elif re.fullmatch(r"model\.step|report\.json|p-[A-Za-z][A-Za-z0-9_-]{0,79}\.json|x-\d+\.json", name):
+    elif re.fullmatch(
+        r"model\.step|report\.json|(?:p|def)-[A-Za-z][A-Za-z0-9_-]{0,79}\.json|x-\d+\.json",
+        name,
+    ):
         path = mesh_path(ident, name)
     else:
         raise HTTPException(404)

@@ -42,11 +42,11 @@ class View(BaseModel):
 
 
 class Brief(Action):
-    text: str = Field(max_length=6000)
+    text: str = Field(max_length=32000)
 
 
 class LockParts(Action):
-    keys: list[str] = Field(default_factory=list, max_length=200)
+    keys: list[str] = Field(default_factory=list, max_length=2000)
 
 
 class EngineSelect(BaseModel):
@@ -71,11 +71,11 @@ class CheckExemption(Action):
 
 class Design(Action):
     issue: IssueRef | None = None
-    issues: list[dict] = Field(default_factory=list, max_length=60)
+    issues: list[dict] = Field(default_factory=list, max_length=200)
     task: str | None = None
     reference: str | None = Field(default=None, max_length=4_000_000)
     view: View | None = None
-    text: str = Field(min_length=1, max_length=12000)
+    text: str = Field(min_length=1, max_length=64000)
     picks: list[Pick] = Field(default_factory=list)
     hidden: list[str] = Field(default_factory=list)
     image: str | None = Field(default=None, max_length=4_000_000)
@@ -84,7 +84,7 @@ class Design(Action):
 
 class MeasureRequest(Action):
     operation: Literal["distance", "enclosed", "axis_distance", "angle"] = "distance"
-    picks: list[Pick] = Field(min_length=1, max_length=500)
+    picks: list[Pick] = Field(min_length=1, max_length=2000)
 
 
 class Drive(Action):
@@ -93,7 +93,7 @@ class Drive(Action):
 
 
 class DriveMulti(Action):
-    drivers: dict[int, FiniteFloat] = Field(min_length=1, max_length=32)
+    drivers: dict[int, FiniteFloat] = Field(min_length=1, max_length=256)
 
 
 class MemoryConfirm(BaseModel):

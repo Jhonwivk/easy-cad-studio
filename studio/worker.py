@@ -9,8 +9,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
-resource.setrlimit(resource.RLIMIT_CPU, (190, 200))
-resource.setrlimit(resource.RLIMIT_FSIZE, (256 * 1024**2,) * 2)
+resource.setrlimit(resource.RLIMIT_CPU, (580, 600))
+resource.setrlimit(resource.RLIMIT_FSIZE, (512 * 1024**2,) * 2)
 
 
 def main():

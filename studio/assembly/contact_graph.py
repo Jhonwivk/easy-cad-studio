@@ -769,14 +769,123 @@ def infer_assembly_relations(shapes: dict[str, Any]) -> dict[str, Any]:
             raw_joints.append(cand)
 
     raw_joints.sort(key=lambda j: (-float(j.get("confidence", 0.0)), j["a"], j["b"]))
+    raw_joints, redundant = _prune_redundant(raw_joints, grounded, {k: f["volume"] for k, f in features.items()})
 
     return {
         "grounded": grounded,
         "joints": raw_joints,
+        "redundant_candidates": redundant,
         "constraints": [],
         "summary": {
             "parts": len(keys),
             "contacts": len(raw_joints),
+            "redundant": len(redundant),
             "grounded_reason": f"最低支承底面 (Z={ground_feat['min_z']:.2f} mm, 支承面积 {ground_feat['downward_area']:.1f} mm²)",
         },
     }
+
+
+_COS_1P5DEG = float(np.cos(np.radians(1.5)))
+
+
+class _DSU:
+    def __init__(self) -> None:
+        self.p: dict[str, str] = {}
+
+    def find(self, x: str) -> str:
+        self.p.setdefault(x, x)
+        while self.p[x] != x:
+            self.p[x] = self.p[self.p[x]]
+            x = self.p[x]
+        return x
+
+    def union(self, a: str, b: str) -> bool:
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return False
+        self.p[ra] = rb
+        return True
+
+
+def _prune_redundant(
+    joints: list[dict[str, Any]],
+    grounded: list[str],
+    volumes: dict[str, float],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Remove closed loops that only repeat the same motion (shared hinge axes, parallel guide rails).
+
+    Purely geometric: edges on one common axis line form one hinge; keep a cycle-free chain on that line,
+    pin the smallest member to its carrier, and keep one guide per moving part and fixed cluster.
+    """
+    redundant: list[dict[str, Any]] = []
+
+    # 1. Coaxial stacks: group revolute/cylindrical edges lying on one shared axis line
+    axial = [j for j in joints if j.get("kind") in ("revolute", "cylindrical") and j.get("axis") and j.get("origin")]
+    groups: list[list[dict[str, Any]]] = []
+    for j in axial:
+        ax = np.asarray(j["axis"], float)
+        og = np.asarray(j["origin"], float)
+        for g in groups:
+            g_ax = np.asarray(g[0]["axis"], float)
+            g_og = np.asarray(g[0]["origin"], float)
+            if abs(float(np.dot(ax, g_ax))) >= _COS_1P5DEG and _axis_offset(g_og, g_ax, og) <= 1.5:
+                g.append(j)
+                break
+        else:
+            groups.append([j])
+    drop: set[int] = set()
+    for g in groups:
+        members = {k for j in g for k in (j["a"], j["b"])}
+        if len(members) < 3 or len(g) < len(members):
+            continue
+        dsu = _DSU()
+        kept: list[dict[str, Any]] = []
+        for j in sorted(g, key=lambda e: -float(e.get("confidence", 0.0))):
+            if dsu.union(j["a"], j["b"]):
+                kept.append(j)
+            else:
+                drop.add(id(j))
+                redundant.append(dict(j, redundant_reason="同一轴线上的重复转动关系（形成闭环）"))
+        # The smallest member on a shared hinge axis (pin / sleeve) rides with one carrier instead of spinning freely
+        pin = min(members, key=lambda k: volumes.get(k, 0.0))
+        pin_edges = [j for j in kept if pin in (j["a"], j["b"])]
+        if len(pin_edges) >= 2:
+            def carrier_rank(e: dict[str, Any], _pin: str = pin) -> tuple[int, float]:
+                other = e["b"] if e["a"] == _pin else e["a"]
+                return (1 if other in grounded else 0, volumes.get(other, 0.0))
+
+            host_edge = max(pin_edges, key=carrier_rank)
+            host_edge["kind"] = "rigid"
+            host_edge["label"] = "固定连接 (销轴随宿主件，推断可改)"
+            host_edge.pop("limits", None)
+            host_edge["confidence"] = round(min(float(host_edge.get("confidence", 0.8)), 0.7), 3)
+    joints = [j for j in joints if id(j) not in drop]
+
+    # 2. Repeated guides: one moving part joined to the same rigid cluster by several parallel same-kind joints
+    dsu = _DSU()
+    for k in grounded:
+        dsu.union(k, grounded[0])
+    for j in joints:
+        if j.get("kind") == "rigid":
+            dsu.union(j["a"], j["b"])
+    seen: list[tuple[str, str, str, np.ndarray | None]] = []
+    out: list[dict[str, Any]] = []
+    for j in joints:
+        kind = j.get("kind")
+        if kind == "rigid":
+            out.append(j)
+            continue
+        ax = np.asarray(j["axis"], float) if j.get("axis") else None
+        dup = False
+        for mover, cluster, s_kind, s_ax in seen:
+            for x, y in ((j["a"], j["b"]), (j["b"], j["a"])):
+                if x == mover and dsu.find(y) == cluster and kind == s_kind:
+                    if ax is None or s_ax is None or abs(float(np.dot(ax, s_ax))) >= _COS_1P5DEG:
+                        dup = True
+        if dup:
+            redundant.append(dict(j, redundant_reason="同一运动件与同一固定组之间的重复导向"))
+            continue
+        seen.append((j["a"], dsu.find(j["b"]), kind, ax))
+        seen.append((j["b"], dsu.find(j["a"]), kind, ax))
+        out.append(j)
+    return out, redundant

@@ -46,6 +46,33 @@ export type DmuSpectrumSample = {
   overlaps: Array<{ a: string; b: string; overlap_mm3: number }>
 }
 
+export type DmuTightClearance = {
+  a: string
+  b: string
+  distance_mm: number
+  required_mm: number
+  deficit_mm: number
+  at_value?: number
+  at_values?: number[]
+}
+
+export type DmuCoupledSweep = {
+  drivers: number[]
+  labels?: string[]
+  units?: string[]
+  limits?: [number, number][]
+  grid_steps?: number
+  samples_count?: number
+  unsolved_count?: number
+  has_collision?: boolean
+  min_clearance_mm?: number | null
+  worst_pose?: number[] | null
+  min_clearance_pair?: [string, string] | null
+  collisions?: Array<{ values: number[]; overlaps: Array<{ a: string; b: string; overlap_mm3: number }> }>
+  tight_clearances?: DmuTightClearance[]
+  error?: string
+}
+
 export type DmuSweepResult = {
   joint: number
   kind: string
@@ -54,6 +81,7 @@ export type DmuSweepResult = {
   unit: string
   samples_count: number
   has_collision: boolean
+  tight_clearances?: DmuTightClearance[]
   min_clearance_mm: number | null
   min_clearance_at: number | null
   min_clearance_pair: [string, string] | null
@@ -144,6 +172,7 @@ export type DmuReport = {
   sweeps?: DmuSweepResult[]
   disassembly?: DmuDisassemblyResult | null
   dynamics?: DmuDynamicsResult[]
+  coupled_sweep?: DmuCoupledSweep | null
   invalid?: string[]
 }
 
@@ -174,6 +203,9 @@ export type DmuRunOptions = {
   envelope?: boolean
   disassembly?: boolean
   dynamics?: { rpm?: number; external_torque_nmm?: number } | null
+  min_gap_mm?: number
+  max_step?: number | null
+  coupled_joints?: number[] | null
 }
 
 /** Apply magnetic hard-stop damping unless bypassed (e.g. holding Alt or snap disabled). */

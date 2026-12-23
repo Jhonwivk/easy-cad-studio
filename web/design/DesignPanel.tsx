@@ -618,7 +618,7 @@ export function DesignPanel({
                 void addImage(f)
               }
             }}
-            maxLength={12000}
+            maxLength={64000}
             placeholder={
               reviewing
                 ? '返回候选后继续修改'

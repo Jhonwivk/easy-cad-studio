@@ -22,7 +22,7 @@ import numpy as np
 
 from studio.assembly.relations import drive as solve_drive
 from studio.assembly.solver import solve_multi_pose
-from studio.checks.review import prepare_targets
+from studio.checks.review import compute_interface_drifts, evaluate_hardpoints, prepare_targets
 from studio.design.memory import list_memories, search_memories
 from studio.design.playbooks import get_playbook, list_playbooks
 from studio.geometry.materials import MATERIAL_PRESET_LIST
@@ -40,22 +40,23 @@ from studio.projects.workspace import summarize_revision_diff
 
 TOOL_SPECS: dict[str, dict] = {
     "build": {
-        "summary": "在隔离沙箱中同步执行 model.py 或 assembly.py，实时更新工作台三维预览并返回几何摘要。",
-        "usage": "easycad build [--force] [--fast]",
+        "summary": "在隔离沙箱中同步执行 model.py 或 assembly.py，实时更新工作台三维预览并返回几何摘要（超 30 件自动返回精简总览以节省上下文）。",
+        "usage": "easycad build [--force] [--fast] [--verbose]",
         "args": {
             "--force": "即使源码与上次构建相同也重新计算",
             "--fast": "中间快速迭代构建（跳过耗时的全量 STEP 导出回读；定稿构建会自动补齐 STEP 校验）",
+            "--verbose": "即使零件超过 30 件也输出每个实例的完整摘要与连接器",
         },
         "units": "长度 mm，体积 mm³，直径 mm",
-        "output": "revision, reused, parts, exchange, assembly, requirements_declared",
+        "output": "revision, reused, part_count, parts, exchange, assembly, requirements_declared",
         "example": "easycad build --fast",
     },
     "check": {
         "summary": "同步运行静态实体干涉求交与 CHECKS 要求实测；若 model.py 有改动则先自动构建。",
-        "usage": "easycad check [--force]",
-        "args": {"--force": "强制重新执行静态干涉检查"},
+        "usage": "easycad check [--force] [--min-gap MM]",
+        "args": {"--force": "强制重新执行静态干涉检查", "--min-gap": "可选；列出未接触但间隙小于该值的零件对 (mm)"},
         "units": "重叠体积 mm³（> 1e-6 记为重叠），间隙 mm",
-        "output": "revision, status, total, excluded, tested, unknown, invalid, overlaps (含 penetration_mm/separation_mm), expected_overlaps, floating_parts, mate_closure, targets, recheck",
+        "output": "revision, status, total, excluded, tested, unknown, invalid, overlaps (含 penetration_mm/separation_mm), expected_overlaps, floating_parts, mate_closure, targets, tight_clearances, interface_drifts, recheck",
         "example": "easycad check",
     },
     "contacts": {
@@ -74,7 +75,7 @@ TOOL_SPECS: dict[str, dict] = {
         "args": {
             "--part": "零件 key；省略时返回全部零件的拓扑计数与摘要",
             "--kind": "summary（默认）| faces | edges | solids",
-            "--limit": "最多返回条数，默认 40",
+            "--limit": "最多返回条数（1~2000，默认 40）",
         },
         "units": "坐标与长度 mm，面积 mm²，体积 mm³",
         "output": "revision, parts 或 part 详细拓扑列表",
@@ -156,12 +157,15 @@ TOOL_SPECS: dict[str, dict] = {
     },
     "dmu": {
         "summary": "执行工业级 DMU 核验（雅可比 DOF/死点诊断、零漏报扫掠与二分撞停、纯 B-Rep 自动配副、DFA 拆装通道、Exudyn 动力学载荷），结果同步写入工作台 DMU 面板。",
-        "usage": "easycad dmu (--diagnose | --verify [--joint N] [--min-gap MM] [--find-stop] [--envelope] | --infer | --disassembly [--part KEY] | --dynamics --joint N [--rpm 60] [--torque 500] [--gravity 0,0,-9806.65])",
+        "usage": "easycad dmu (--diagnose | --verify [--joint N] [--min-gap MM] [--max-step S] [--coupled i,j [--grid 9]] [--find-stop] [--envelope] | --infer | --disassembly [--part KEY] | --dynamics --joint N [--rpm 60] [--torque 500] [--gravity 0,0,-9806.65])",
         "args": {
             "--diagnose": "秒级运行解析雅可比 SVD 自由度、过约束、闭链残差与死点诊断",
             "--verify": "执行 Coal 凹网格粗筛 + Lipschitz 自适应防漏检扫掠与二分精确撞停",
             "--joint": "可选；ASSEMBLY.joints 中的 0-based 运动副序号",
-            "--min-gap": "可选；目标最小动态间隙 (mm)",
+            "--min-gap": "可选；目标最小动态间隙 (mm)，低于该值的零件对列入 tight_clearances",
+            "--max-step": "可选；扫掠最大步长（转动副 deg / 移动副 mm），如 1 表示至少每 1° 一帧",
+            "--coupled": "可选；逗号分隔的多个运动副序号，按网格检查组合姿态（如上跳×转向）",
+            "--grid": "可选；组合工况每个运动副的采样数（3~41，默认 9）",
             "--find-stop": "开启二分法精确物理撞停搜索",
             "--envelope": "生成运动件全行程扫掠参考包络网格",
             "--infer": "基于纯 B-Rep 几何接触图推断外部 STEP 的候选配合关系",
@@ -351,6 +355,7 @@ def parse_args(argv):
         if tok in (
             "--force",
             "--fast",
+            "--verbose",
             "--overlaps",
             "--ghost-others",
             "--sweep",
@@ -391,7 +396,7 @@ def rpc_call(rpc_dir, cmd, params):
     payload = json.dumps({"id": req_id, "cmd": cmd, "params": params}, ensure_ascii=False)
     req_tmp.write_text(payload, encoding="utf-8")
     os.replace(req_tmp, req_path)
-    deadline = time.monotonic() + 260.0
+    deadline = time.monotonic() + 620.0
     while time.monotonic() < deadline:
         if res_path.is_file():
             try:
@@ -602,7 +607,7 @@ class ToolSession:
         if cancel is not None:
             cancel.set()
         if thread is not None:
-            thread.join(timeout=240.0 if cancel is None else 5.0)
+            thread.join(timeout=600.0 if cancel is None else 5.0)
 
     def close(self) -> None:
         self._cancel_live_preview()
@@ -778,7 +783,7 @@ class ToolSession:
             raise ValueError("当前尚无已构建几何，请先编写 model.py 或 assembly.py 并运行 easycad build")
         return ident, self._load_report(ident)
 
-    def build(self, *, force: bool = False, fast: bool = False) -> dict:
+    def build(self, *, force: bool = False, fast: bool = False, verbose: bool = False) -> dict:
         source_sig, code, project_files = self._read_workspace_sources()
         if not source_sig:
             raise ValueError("model.py 或 assembly.py 为空，无法构建几何")
@@ -789,7 +794,7 @@ class ToolSession:
         if not force and self.revision and not self.finish_pending and source_sig == self.last_built_source:
             report = self._load_report(self.revision)
             if fast or not (report.get("exchange") or {}).get("deferred"):
-                return self._build_response(self.revision, report, reused=True)
+                return self._build_response(self.revision, report, reused=True, verbose=verbose)
         with self._live_lock:
             if not force and not self.finish_pending and self._live_ready_rev and source_sig == self._live_ready_code:
                 live_rep = self._live_ready_report or self._load_report(self._live_ready_rev)
@@ -821,7 +826,7 @@ class ToolSession:
                             "duration_ms": 1,
                         },
                     )
-                    return self._build_response(ident, report, reused=False)
+                    return self._build_response(ident, report, reused=False, verbose=verbose)
 
         self.finish_pending = False
         self.last_built_source = source_sig
@@ -911,7 +916,7 @@ class ToolSession:
             baseline = self.context.get("input_revision")
             if baseline:
                 write_json(self.root / ident / "inputs.json", {"input_revision": baseline})
-            return self._build_response(ident, report, reused=False)
+            return self._build_response(ident, report, reused=False, verbose=verbose)
         except Exception as exc:
             self.build_error = str(exc)[-1200:]
             err_line = next((ln.strip() for ln in reversed(self.build_error.splitlines()) if ln.strip()), "构建失败")
@@ -934,25 +939,88 @@ class ToolSession:
             )
             raise
 
-    def _build_response(self, ident: str, report: dict, *, reused: bool) -> dict:
-        out = {
-            "revision": ident,
-            "reused": reused,
-            "units": {"length": "mm", "volume": "mm3"},
-            "parts": [_part_summary(p) for p in report.get("parts", [])],
-            "exchange": report.get("exchange"),
-            "assembly": report.get("assembly"),
-            "requirements_declared": len(report.get("requirements") or []),
-        }
+    def _build_response(self, ident: str, report: dict, *, reused: bool, verbose: bool = False) -> dict:
+        raw_parts = report.get("parts") or []
+        total_parts = len(raw_parts)
+        if total_parts > 60 and not verbose:
+            def_counts: dict[str, dict] = {}
+            all_lo = [float("inf"), float("inf"), float("inf")]
+            all_hi = [float("-inf"), float("-inf"), float("-inf")]
+            for p in raw_parts:
+                lo = p.get("lo") or [0, 0, 0]
+                hi = p.get("hi") or [0, 0, 0]
+                for ax in range(3):
+                    if lo[ax] < all_lo[ax]:
+                        all_lo[ax] = lo[ax]
+                    if hi[ax] > all_hi[ax]:
+                        all_hi[ax] = hi[ax]
+                dkey = p.get("part_def") or p["key"]
+                rec = def_counts.get(dkey)
+                if rec is None:
+                    def_counts[dkey] = {
+                        "part_def": dkey,
+                        "count": 1,
+                        "sample_key": p["key"],
+                        "sample_label": p.get("label", p["key"]),
+                        "role": p.get("role", "solid"),
+                        "volume_mm3": round(float(p.get("volume") or 0.0), 4),
+                    }
+                else:
+                    rec["count"] += 1
+            compact_parts = [_part_summary(p) for p in raw_parts[:20]]
+            for row in compact_parts:
+                row.pop("connectors", None)
+            asm = report.get("assembly")
+            compact_asm = (
+                {
+                    "grounded": asm.get("grounded") or [],
+                    "joint_count": len(asm.get("joints") or []),
+                    "constraint_count": len(asm.get("constraints") or []),
+                    "coupling_count": len(asm.get("couplings") or []),
+                    "diagnosis": asm.get("diagnosis"),
+                    "issues": asm.get("issues") or [],
+                    "unlinked_count": len(asm.get("unlinked") or []),
+                }
+                if isinstance(asm, dict)
+                else asm
+            )
+            out = {
+                "revision": ident,
+                "reused": reused,
+                "units": {"length": "mm", "volume": "mm3"},
+                "part_count": total_parts,
+                "assembly_bounds_mm": [
+                    [round(x, 4) for x in all_lo],
+                    [round(x, 4) for x in all_hi],
+                ],
+                "part_definitions": list(def_counts.values()),
+                "parts": compact_parts,
+                "parts_truncated": total_parts - len(compact_parts),
+                "parts_note": "大装配已自动精简输出前 20 件与定义汇总；单件完整拓扑/连接器请运行 easycad inspect --part KEY 或 easycad build --verbose",
+                "exchange": report.get("exchange"),
+                "assembly": compact_asm,
+                "requirements_declared": len(report.get("requirements") or []),
+            }
+        else:
+            out = {
+                "revision": ident,
+                "reused": reused,
+                "units": {"length": "mm", "volume": "mm3"},
+                "part_count": total_parts,
+                "parts": [_part_summary(p) for p in raw_parts],
+                "exchange": report.get("exchange"),
+                "assembly": report.get("assembly"),
+                "requirements_declared": len(report.get("requirements") or []),
+            }
         if report.get("cache_stats"):
             out["cache_stats"] = report["cache_stats"]
-        if report.get("mate_specs"):
+        if report.get("mate_specs") and (total_parts <= 60 or verbose):
             out["mate_specs"] = report["mate_specs"]
         return out
 
-    def check(self, *, force: bool = False) -> dict:
+    def check(self, *, force: bool = False, min_gap: float = 0.0) -> dict:
         ident, report = self._active_revision(auto_build=True)
-        if not force and self._last_check_rev == ident and self._last_check is not None:
+        if not force and not min_gap and self._last_check_rev == ident and self._last_check is not None:
             return dict(self._last_check, reused=True)
 
         parts = [p for p in report.get("parts") or [] if p.get("role", "solid") in ("solid", "flexible")]
@@ -984,12 +1052,17 @@ class ToolSession:
             locked=self.context.get("locked") or [],
             baseline_report=base_report,
             baseline_dir=(self.root / self.base_revision) if self.base_revision else None,
+            locked_fingerprints=self.context.get("locked_fingerprints") or None,
         )
+        rows = evaluate_hardpoints(rows, base_report, report)
+        interface_drifts = compute_interface_drifts(base_report, report) if base_report else []
         issue = self.context.get("issue")
         focus = [issue["a"], issue["b"]] if issue else None
         spec = {
             "targets": rows,
             "focus": focus,
+            "min_gap_mm": float(min_gap or 0.0),
+            "interface_drifts": interface_drifts,
             "baseline_fingerprints": baseline_fps,
             "part_roles": part_roles,
             "allow_interference": allow_interference,
@@ -1093,6 +1166,8 @@ class ToolSession:
             "floating_parts": floating_parts,
             "mate_closure": mate_closure,
             "targets": raw.get("targets", []),
+            "tight_clearances": raw.get("tight_clearances") or [],
+            "interface_drifts": raw.get("interface_drifts") or [],
             "recheck": recheck,
             "part_diff": summarize_revision_diff(base_report, report) if base_report else None,
         }
@@ -1115,6 +1190,12 @@ class ToolSession:
             check_detail += f" · {unclosed_cnt} 配合未闭合"
         if targets_out:
             check_detail += f" · {met_cnt}/{len(targets_out)} 项达标"
+        if result["tight_clearances"]:
+            check_detail += f" · {len(result['tight_clearances'])} 处间隙不足"
+            has_warn = True
+        if interface_drifts:
+            check_detail += f" · {len(interface_drifts)} 处接口偏移"
+            has_warn = True
         self.progress(
             status="已完成轮中核验",
             thinking_entry={
@@ -1253,7 +1334,7 @@ class ToolSession:
         ident, report = self._active_revision(auto_build=True)
         if kind not in ("summary", "faces", "edges", "solids"):
             raise ValueError("kind 仅支持 summary | faces | edges | solids")
-        limit = max(1, min(int(limit), 200))
+        limit = max(1, min(int(limit), 2000))
         parts = {p["key"]: p for p in report.get("parts", [])}
         geo = _geometry_dir(self.root, ident)
 
@@ -1838,6 +1919,9 @@ class ToolSession:
         rpm: float = 0.0,
         torque: float = 0.0,
         gravity: str | None = None,
+        max_step: float | None = None,
+        coupled: str | None = None,
+        grid: int = 9,
     ) -> dict:
         if not any((diagnose, verify, infer, disassembly, dynamics)):
             raise ValueError("easycad dmu 需要至少一个模式参数: --diagnose | --verify | --infer | --disassembly | --dynamics")
@@ -1887,6 +1971,14 @@ class ToolSession:
             "disassembly": bool(disassembly),
             "part_keys": [part] if part else None,
             "min_gap_mm": float(min_gap),
+            "max_step": float(max_step) if max_step else None,
+            "coupled_joints": [int(t) for t in str(coupled).split(",") if t.strip()] if coupled else None,
+            "grid_steps": int(grid),
+            "dynamic_targets": [
+                t
+                for t in (report.get("requirements") or [])
+                if isinstance(t, dict) and t.get("kind") in ("dynamic_gap", "stroke", "hard_stop")
+            ],
             "parts_meta": report.get("parts") or [],
             "dynamics": dyn_cfg,
         }
@@ -1987,10 +2079,14 @@ class ToolSession:
                 **self.build(
                     force=bool(params.get("force", False)),
                     fast=bool(params.get("fast", False)),
+                    verbose=bool(params.get("verbose", False)),
                 ),
             }
         if cmd == "check":
-            return {"ok": True, **self.check(force=bool(params.get("force", False)))}
+            return {
+                "ok": True,
+                **self.check(force=bool(params.get("force", False)), min_gap=float(params.get("min-gap", 0.0))),
+            }
         if cmd == "contacts":
             return {"ok": True, **self.contacts(part=params.get("part"))}
         if cmd == "inspect":
@@ -2092,6 +2188,9 @@ class ToolSession:
                     rpm=float(params.get("rpm", 0.0)),
                     torque=float(params.get("torque", 0.0)),
                     gravity=params.get("gravity"),
+                    max_step=float(params["max-step"]) if "max-step" in params else None,
+                    coupled=params.get("coupled"),
+                    grid=int(params.get("grid", 9)),
                 ),
             }
         if cmd == "memory":

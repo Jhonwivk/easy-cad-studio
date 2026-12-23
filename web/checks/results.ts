@@ -53,7 +53,7 @@ export type Checks = {
   floating_parts?: FloatingPart[]
   mate_closure?: MateClosure[]
   targets?: {
-    kind?: 'min_gap' | 'span' | 'bore' | 'axis_distance' | 'frozen'
+    kind?: 'min_gap' | 'span' | 'bore' | 'axis_distance' | 'frozen' | 'hardpoints_frozen'
     keys: string[]
     axis?: string | number[]
     mm?: number
@@ -61,7 +61,24 @@ export type Checks = {
     angle_deg?: number
     tolerance?: number
     met?: boolean
+    label?: string
+    shifted?: Array<{ part: string; point: string; shift_mm: number | null }>
   }[]
+  tight_clearances?: Array<{
+    a: string
+    b: string
+    distance_mm: number
+    required_mm: number
+    deficit_mm: number
+  }>
+  interface_drifts?: Array<{
+    part: string
+    interface: string
+    kind: 'connector_missing' | 'connector_shifted' | string
+    shift_mm: number | null
+    angle_deg: number | null
+    detail: string
+  }>
   recheck?: Pair & { previous?: number }
 }
 

@@ -521,7 +521,9 @@ export function ChecksPanel({
             const pair = c.pairs?.find((p) => keys.includes(p.a) && keys.includes(p.b))
             const kind = t.kind || (typeof t.axis === 'string' ? 'span' : 'min_gap')
             const targetText =
-              kind === 'frozen'
+              kind === 'hardpoints_frozen'
+                ? `安装硬点保持（偏移 ≤ ${t.tolerance ?? 0.05} mm）`
+                : kind === 'frozen'
                 ? '冻结保护（零变动）'
                 : kind === 'bore'
                   ? `孔径 Ø${t.mm}${t.tolerance ? ' ± ' + t.tolerance : ''} mm`
@@ -533,6 +535,10 @@ export function ChecksPanel({
             const actualText =
               t.actual == null
                 ? '未核实'
+                : kind === 'hardpoints_frozen'
+                  ? t.actual === 'missing'
+                    ? '硬点丢失 · 未满足'
+                    : `最大偏移 ${number(Number(t.actual))} mm` + (t.met ? '' : ' · 未满足')
                 : kind === 'frozen'
                   ? t.actual === 'unchanged'
                     ? '未变'
@@ -557,6 +563,38 @@ export function ChecksPanel({
             )
           })}
           {!c?.targets?.length && <p>本版未记录尺寸或间隙目标。</p>}
+          {!!c?.tight_clearances?.length && (
+            <div data-tight-clearances="" style={{ display: 'grid', gap: 4 }}>
+              <h4>间隙不足告警 ({c.tight_clearances.length})</h4>
+              {c.tight_clearances.slice(0, 40).map((t) => (
+                <button key={`tc-${t.a}-${t.b}`} className="finding fail" onClick={() => choose([t.a, t.b])}>
+                  <div>
+                    {label(t.a)} ↔ {label(t.b)}
+                  </div>
+                  <strong className="attention">
+                    实测 {number(t.distance_mm)} mm · 要求 ≥ {number(t.required_mm)} mm · 差 {number(t.deficit_mm)} mm
+                  </strong>
+                </button>
+              ))}
+            </div>
+          )}
+          {!!c?.interface_drifts?.length && (
+            <div data-interface-drifts="" style={{ display: 'grid', gap: 4 }}>
+              <h4>安装接口偏移提醒 ({c.interface_drifts.length})</h4>
+              {c.interface_drifts.slice(0, 40).map((d, i) => (
+                <button key={`drift-${d.part}-${d.interface}-${i}`} className="finding overlap" onClick={() => choose([d.part])}>
+                  <div>
+                    {label(d.part)} · {d.interface}
+                  </div>
+                  <small>
+                    {d.kind === 'connector_missing'
+                      ? '修改后丢失了原安装接口'
+                      : `偏移 ${number(d.shift_mm ?? 0)} mm · 轴向偏角 ${number(d.angle_deg ?? 0)}°`}
+                  </small>
+                </button>
+              ))}
+            </div>
+          )}
           {!!c?.unread && <p>{c.unread} 项要求未能识别</p>}
           {model.package_info &&
             (model.package_info.missing_references.length > 0 || model.package_info.step_files.length > 1) && (
@@ -694,6 +732,13 @@ export function ChecksPanel({
                             ? `最小动态间隙 ${number(sw.min_clearance_mm)} mm (@${sw.min_clearance_at}${sw.unit === 'deg' ? '°' : ' mm'})`
                             : '全行程无碰撞'}
                       </div>
+                      {!!sw.tight_clearances?.length && (
+                        <small className="attention" data-sweep-tight="">
+                          间隙不足 {sw.tight_clearances.length} 处，最小 {number(sw.tight_clearances[0].distance_mm)} mm（要求 ≥{' '}
+                          {number(sw.tight_clearances[0].required_mm)} mm，{label(sw.tight_clearances[0].a)}↔
+                          {label(sw.tight_clearances[0].b)}）
+                        </small>
+                      )}
                       {sw.hard_stops.map((hs, idx) => (
                         <button
                           key={idx}
@@ -710,6 +755,40 @@ export function ChecksPanel({
                   )}
                 </div>
               ))}
+              {dmu.coupled_sweep && (
+                <div
+                  data-dmu-coupled=""
+                  className={'finding ' + (dmu.coupled_sweep.error || dmu.coupled_sweep.has_collision ? 'overlap' : 'pass')}
+                >
+                  <div>
+                    <strong>多动作组合检查</strong> · {(dmu.coupled_sweep.labels || []).join(' × ')}
+                    {dmu.coupled_sweep.samples_count ? ` · ${dmu.coupled_sweep.samples_count} 个组合姿态` : ''}
+                  </div>
+                  {dmu.coupled_sweep.error ? (
+                    <small className="attention">{dmu.coupled_sweep.error}</small>
+                  ) : (
+                    <>
+                      <div>
+                        {dmu.coupled_sweep.has_collision
+                          ? `检出 ${dmu.coupled_sweep.collisions?.length ?? 0} 个碰撞姿态`
+                          : dmu.coupled_sweep.min_clearance_mm != null
+                            ? `组合工况无碰撞 · 最小间隙 ${number(dmu.coupled_sweep.min_clearance_mm)} mm`
+                            : '组合工况无碰撞'}
+                        {dmu.coupled_sweep.worst_pose ? `（@ ${dmu.coupled_sweep.worst_pose.join(' / ')}）` : ''}
+                      </div>
+                      {dmu.coupled_sweep.collisions?.slice(0, 4).map((col, idx) => (
+                        <small key={idx} className="attention">
+                          @ {col.values.join(' / ')}：
+                          {col.overlaps.map((o) => `${label(o.a)}↔${label(o.b)}`).join('、')}
+                        </small>
+                      ))}
+                      {!!dmu.coupled_sweep.unsolved_count && (
+                        <small>{dmu.coupled_sweep.unsolved_count} 个组合姿态无法装配闭合（已跳过）</small>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
               {dmu.disassembly && (
                 <div className={'finding ' + (dmu.disassembly.all_extractable ? 'pass' : 'fail')}>
                   <div>
