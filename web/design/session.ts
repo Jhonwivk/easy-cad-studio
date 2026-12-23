@@ -3,12 +3,32 @@ import { json, type Report, type Surface } from '../shared/types'
 import type { Checks, Pair } from '../checks/results'
 import type { DmuReport } from '../assembly/dmuTypes'
 
+export type PackageInfo = {
+  entry_file: string
+  step_files: string[]
+  missing_references: string[]
+}
+
+export type RevisionAudit = {
+  source_name: string
+  baseline_version?: string | null
+  matched_count: number
+  added: string[]
+  removed: string[]
+  modified: string[]
+  unchanged: string[]
+  inherited_joints: number
+  broken_joints: Array<{ label: string; kind?: string; reason: string }>
+}
+
 export type Model = Report & {
   checks?: Checks | null
   dmu?: DmuReport | null
   id: string
   name: string
   exchange?: { expected: number; read: number; valid: boolean }
+  package_info?: PackageInfo | null
+  revision_audit?: RevisionAudit | null
 }
 
 type Revision = { id: string; name: string }

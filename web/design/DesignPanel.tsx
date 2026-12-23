@@ -90,7 +90,12 @@ export function DesignPanel({
   label: (h: Hit) => string
   drop: (n: number) => void
   close: () => void
-  send: (text: string, includeView: boolean, attachment: string) => Promise<boolean>
+  send: (
+    text: string,
+    includeView: boolean,
+    attachment: string,
+    instanceScope?: 'shared' | 'fork',
+  ) => Promise<boolean>
   ready: boolean
 }) {
   const { state, act, busy, pending, running } = session
@@ -104,6 +109,35 @@ export function DesignPanel({
   const [view, setView] = useState(true)
   const [editing, setEditing] = useState(false)
   const [memoryOpen, setMemoryOpen] = useState(false)
+  const [instanceScope, setInstanceScope] = useState<'shared' | 'fork'>('shared')
+
+  const sharedPeerGroup = (() => {
+    if (!picks.length || !model.parts.length) return null
+    const byKey = new Map(model.parts.map((p) => [p.key, p]))
+    const lockedSet = new Set(project.locked || [])
+    for (const h of picks) {
+      const part = byKey.get(h.key)
+      if (!part?.part_def) continue
+      const peers = model.parts.filter((p) => p.part_def === part.part_def)
+      if (peers.length > 1) {
+        const lockedPeers = peers.filter((p) => lockedSet.has(p.key))
+        return {
+          partDef: part.part_def,
+          peers,
+          lockedPeers,
+        }
+      }
+    }
+    return null
+  })()
+
+  useEffect(() => {
+    if (!sharedPeerGroup) {
+      setInstanceScope('shared')
+    } else if (sharedPeerGroup.lockedPeers.length > 0) {
+      setInstanceScope('fork')
+    }
+  }, [sharedPeerGroup?.partDef, sharedPeerGroup?.lockedPeers.length])
 
   useEffect(() => {
     if (!draftInsert) return
@@ -191,7 +225,8 @@ export function DesignPanel({
   }
   async function submit() {
     if (disabled || !text.trim()) return
-    if (await send(text, view, attachment)) {
+    const scopeArg = sharedPeerGroup ? instanceScope : undefined
+    if (await send(text, view, attachment, scopeArg)) {
       setText('')
       attach('')
     }
@@ -487,6 +522,70 @@ export function DesignPanel({
             ))}
             {picks.length === 1 && picks[0].point && (
               <small>XYZ　{picks[0].point.map(fmt).join(' / ')} mm</small>
+            )}
+          </div>
+        )}
+        {sharedPeerGroup && (
+          <div
+            data-instance-scope=""
+            style={{
+              display: 'grid',
+              gap: 5,
+              padding: '6px 8px',
+              marginBottom: 6,
+              borderRadius: 6,
+              background: 'var(--slot)',
+              border: '1px solid var(--rule-strong)',
+              fontSize: 11,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+              <span>同定义共享件（共 {sharedPeerGroup.peers.length} 件）</span>
+              <div style={{ display: 'inline-flex', gap: 4 }}>
+                <button
+                  type="button"
+                  data-scope-shared=""
+                  aria-pressed={instanceScope === 'shared'}
+                  disabled={sharedPeerGroup.lockedPeers.length > 0}
+                  onClick={() => setInstanceScope('shared')}
+                  style={{
+                    height: 22,
+                    padding: '0 7px',
+                    borderRadius: 4,
+                    fontSize: 10.5,
+                    fontWeight: instanceScope === 'shared' ? 600 : 400,
+                    background: instanceScope === 'shared' ? 'var(--accent, #3b82f6)' : 'transparent',
+                    color: instanceScope === 'shared' ? '#fff' : 'inherit',
+                    border: '1px solid var(--rule-strong)',
+                    opacity: sharedPeerGroup.lockedPeers.length > 0 ? 0.45 : 1,
+                  }}
+                >
+                  同步改全部 ({sharedPeerGroup.peers.length})
+                </button>
+                <button
+                  type="button"
+                  data-scope-fork=""
+                  aria-pressed={instanceScope === 'fork'}
+                  onClick={() => setInstanceScope('fork')}
+                  style={{
+                    height: 22,
+                    padding: '0 7px',
+                    borderRadius: 4,
+                    fontSize: 10.5,
+                    fontWeight: instanceScope === 'fork' ? 600 : 400,
+                    background: instanceScope === 'fork' ? 'var(--accent, #3b82f6)' : 'transparent',
+                    color: instanceScope === 'fork' ? '#fff' : 'inherit',
+                    border: '1px solid var(--rule-strong)',
+                  }}
+                >
+                  仅独立派生当前件
+                </button>
+              </div>
+            </div>
+            {sharedPeerGroup.lockedPeers.length > 0 && (
+              <small style={{ color: '#f59e0b', fontSize: 10.5 }}>
+                包含锁定件（{sharedPeerGroup.lockedPeers.map((p) => p.label).join('、')}），已自动切为独立派生以保护锁定件
+              </small>
             )}
           </div>
         )}

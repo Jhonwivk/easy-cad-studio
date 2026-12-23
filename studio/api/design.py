@@ -247,6 +247,31 @@ def send(req: Design):
         ]
         picks = selection(req, report)
         relation = selected_relation(req, report)
+        shared_instances: list[dict] = []
+        if report and req.picks:
+            parts_by_key = {p["key"]: p for p in (report.get("parts") or []) if isinstance(p, dict) and p.get("key")}
+            locked_set = set(project.get("locked") or [])
+            seen_defs: set[str] = set()
+            for p_pick in req.picks:
+                p_info = parts_by_key.get(p_pick.key)
+                pdef = p_info.get("part_def") if p_info else None
+                if not pdef or pdef in seen_defs:
+                    continue
+                peers = [p["key"] for p in (report.get("parts") or []) if p.get("part_def") == pdef]
+                if len(peers) > 1:
+                    seen_defs.add(pdef)
+                    sel_in_def = sorted({pk.key for pk in req.picks if parts_by_key.get(pk.key, {}).get("part_def") == pdef})
+                    locked_peers = [k for k in peers if k in locked_set]
+                    scope = req.instance_scope or ("fork" if locked_peers else "shared")
+                    shared_instances.append(
+                        {
+                            "part_def": pdef,
+                            "selected_keys": sel_in_def,
+                            "peer_keys": peers,
+                            "locked_peers": locked_peers,
+                            "scope": scope,
+                        }
+                    )
         photo = screenshot(req.image)
         reference = screenshot(req.reference) if req.reference else (ws.job["reference"] if ws.job else None)
         source = ""
@@ -279,6 +304,8 @@ def send(req: Design):
             tree=ws.model_tree(report, project["name"]) if report else [],
             revision=req.version,
             selected=picks,
+            shared_instances=shared_instances,
+            instance_scope=req.instance_scope,
             relation=relation,
             view=req.view.model_dump() if req.view else None,
             hidden=req.hidden,

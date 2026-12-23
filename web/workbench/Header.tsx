@@ -68,6 +68,7 @@ export function Header({
   setTree,
   loading,
   open,
+  reimport,
   parts,
   cut,
   setCut,
@@ -105,6 +106,7 @@ export function Header({
   setTree: (v: boolean) => void
   loading: boolean
   open: (file: File) => void
+  reimport?: (file: File) => void
   parts: Part[]
   cut: Section | null
   setCut: (next: Section | null) => void
@@ -126,6 +128,7 @@ export function Header({
 }) {
   const { multi, setMulti, measuring, changeTool, filter, setFilter } = selection
   const input = useRef<HTMLInputElement>(null)
+  const reimportInput = useRef<HTMLInputElement>(null)
   const { busy, state, act } = session
   const id = model.id
   const [renaming, setRenaming] = useState(false)
@@ -211,6 +214,7 @@ export function Header({
             reviewing={reviewing}
             session={session}
             open={() => input.current?.click()}
+            reimport={reimport ? () => reimportInput.current?.click() : undefined}
             close={() => setMenu('')}
           />
         )}
@@ -437,6 +441,18 @@ export function Header({
           onChange={(e) => {
             const file = e.target.files?.[0]
             if (file) open(file)
+            e.target.value = ''
+          }}
+        />
+        <input
+          ref={reimportInput}
+          data-reimport-input=""
+          type="file"
+          hidden
+          accept=".step,.stp,.zip"
+          onChange={(e) => {
+            const file = e.target.files?.[0]
+            if (file && reimport) reimport(file)
             e.target.value = ''
           }}
         />

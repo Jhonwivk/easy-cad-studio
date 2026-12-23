@@ -1,6 +1,6 @@
 /** Inspect the same versioned relationships used by the kinematics service. */
 import { useEffect, useState } from 'react'
-import { Activity, Check, ChevronDown, ChevronRight, LoaderCircle, RotateCcw, Sparkles, X } from 'lucide-react'
+import { Activity, Check, ChevronDown, ChevronRight, LoaderCircle, RotateCcw, Sliders, Sparkles, X } from 'lucide-react'
 import { fmt, json, type Point, type Part } from '../shared/types'
 import { VernierSlider } from '../shared/PrecisionUI'
 import { JointIcon } from './JointIcon'
@@ -77,6 +77,7 @@ export function AssemblyPanel({
   onCancelDmu,
   onInferDmu,
   onConfirmRelations,
+  onUpdateJointKind,
 }: {
   project: string
   version: string
@@ -97,6 +98,7 @@ export function AssemblyPanel({
     joints: InferredAssembly['joints']
     constraints: InferredAssembly['constraints']
   }) => Promise<boolean>
+  onUpdateJointKind?: (index: number, kind: string) => Promise<boolean>
 }) {
   const [open, setOpen] = useState(true)
   const [value, setValue] = useState(0)
@@ -111,10 +113,18 @@ export function AssemblyPanel({
   const [optDisassembly, setOptDisassembly] = useState(false)
   const [optDynamics, setOptDynamics] = useState(false)
   const [optSingleJoint, setOptSingleJoint] = useState(false)
+  const [updatingKind, setUpdatingKind] = useState(false)
+  const [multiDofOpen, setMultiDofOpen] = useState(false)
+  const [multiValues, setMultiValues] = useState<Record<number, number>>({})
+  const [multiBusy, setMultiBusy] = useState(false)
+  const [multiError, setMultiError] = useState('')
   const link = active?.link
   const activeJointIndex = active?.id.startsWith('j') ? Number(active.id.slice(1)) : null
   const canDrive = link?.kind === 'revolute' || link?.kind === 'slider'
-  const movableJointCount = (assembly?.joints || []).filter((j) => j.kind === 'revolute' || j.kind === 'slider').length
+  const movableJoints = (assembly?.joints || [])
+    .map((j, idx) => ({ idx, joint: j }))
+    .filter(({ joint }) => joint.kind === 'revolute' || joint.kind === 'slider')
+  const movableJointCount = movableJoints.length
   const angular = link?.kind === 'revolute'
   const units = angular ? '°' : ' mm'
   const range = link?.limits || (angular ? [-90, 90] : [-25, 25])
@@ -163,6 +173,52 @@ export function AssemblyPanel({
       controller.abort()
     }
   }, [value, active?.id, version, disabled])
+  useEffect(() => {
+    if (!multiDofOpen || disabled || !movableJoints.length) return
+    const nonZero = Object.entries(multiValues).filter(([, v]) => Math.abs(v) > 1e-6)
+    const first = movableJoints[0]
+    if (!nonZero.length) {
+      if (active?.id === 'multi') {
+        inspect({ id: 'multi', link: first.joint, value: 0, poses: undefined })
+      }
+      setMultiError('')
+      setMultiBusy(false)
+      return
+    }
+    const controller = new AbortController()
+    const signal = controller.signal
+    setMultiBusy(true)
+    const timer = setTimeout(() => {
+      const drivers: Record<number, number> = {}
+      for (const { idx } of movableJoints) {
+        const val = multiValues[idx] ?? 0
+        if (Math.abs(val) > 1e-6) drivers[idx] = val
+      }
+      json<{ poses: Poses }>('/api/assembly/drive_multi', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
+        body: JSON.stringify({ project, version, drivers }),
+      })
+        .then((data) => {
+          if (!signal.aborted) {
+            setMultiError('')
+            inspect({ id: 'multi', link: first.joint, value: 0, poses: data.poses })
+          }
+        })
+        .catch((err) => {
+          if (!signal.aborted) setMultiError(err.message || '多轴联动求解失败')
+        })
+        .finally(() => {
+          if (!signal.aborted) setMultiBusy(false)
+        })
+    }, 45)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [multiDofOpen, multiValues, version, disabled])
+
   const sections: [string, string, Link[]][] = [
     [
       'c',
@@ -293,6 +349,41 @@ export function AssemblyPanel({
                   {dmuRunning ? '仿真计算中…' : '运动仿真 ▾'}
                 </button>
               )}
+              {movableJointCount >= 2 && (
+                <button
+                  type="button"
+                  data-multi-dof-toggle=""
+                  disabled={disabled}
+                  aria-pressed={multiDofOpen}
+                  onClick={() => {
+                    const next = !multiDofOpen
+                    setMultiDofOpen(next)
+                    if (!next) {
+                      setMultiValues({})
+                      if (active?.id === 'multi') inspect(null)
+                    } else {
+                      setDmuMenuOpen(false)
+                    }
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    height: 24,
+                    padding: '0 8px',
+                    fontSize: 11,
+                    borderRadius: 5,
+                    background: multiDofOpen ? 'rgba(59, 130, 246, 0.16)' : 'var(--slot)',
+                    color: multiDofOpen ? 'var(--accent, #3b82f6)' : 'inherit',
+                    border: multiDofOpen
+                      ? '1px solid rgba(59, 130, 246, 0.45)'
+                      : '1px solid var(--rule-strong)',
+                  }}
+                >
+                  <Sliders style={{ width: 12, height: 12 }} />
+                  多轴联动
+                </button>
+              )}
               {dmuRunning && onCancelDmu && (
                 <button
                   type="button"
@@ -405,6 +496,82 @@ export function AssemblyPanel({
                   查看报告
                 </button>
               )}
+            </div>
+          )}
+          {multiDofOpen && movableJointCount >= 2 && (
+            <div
+              data-multi-dof-panel=""
+              style={{
+                display: 'grid',
+                gap: 6,
+                padding: 8,
+                marginBottom: 6,
+                borderRadius: 6,
+                background: 'var(--slot)',
+                border: '1px solid var(--rule-strong)',
+                fontSize: 11,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                <strong>多轴同步联动（{movableJointCount} 个自由度）</strong>
+                <button
+                  type="button"
+                  data-multi-dof-reset=""
+                  onClick={() => {
+                    setMultiValues({})
+                    setMultiError('')
+                    if (active?.id === 'multi') inspect(null)
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 3,
+                    height: 22,
+                    padding: '0 6px',
+                    borderRadius: 4,
+                    fontSize: 10.5,
+                    border: '1px solid var(--rule-strong)',
+                  }}
+                >
+                  <RotateCcw style={{ width: 11, height: 11 }} />
+                  全部回零
+                </button>
+              </div>
+              {movableJoints.map(({ idx, joint }) => {
+                const isRev = joint.kind === 'revolute'
+                const lim = joint.limits || (isRev ? [-90, 90] : [-25, 25])
+                const curVal = multiValues[idx] ?? 0
+                return (
+                  <div key={idx} style={{ display: 'grid', gap: 2 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                        <JointIcon kind={joint.kind} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {joint.label || `${name(joint.a)} ↔ ${name(joint.b || '')}`}
+                        </span>
+                      </span>
+                      <b>
+                        {fmt(curVal)}
+                        {isRev ? '°' : ' mm'}
+                      </b>
+                    </div>
+                    <VernierSlider
+                      ariaLabel={joint.label || `运动副 ${idx}`}
+                      disabled={disabled || !!assembly?.issues.length}
+                      min={lim[0]}
+                      max={lim[1]}
+                      step={isRev ? 1 : 0.5}
+                      unit={isRev ? '°' : 'mm'}
+                      resetValue={0}
+                      value={curVal}
+                      onChange={(nextVal) => setMultiValues((prev) => ({ ...prev, [idx]: nextVal }))}
+                    />
+                  </div>
+                )
+              })}
+              <small style={{ color: multiError ? '#f87171' : 'var(--muted)' }}>
+                {multiBusy ? '正在同步求解多轴位姿…' : multiError || '可同时拖动多个关节实时预览复合姿态'}
+              </small>
             </div>
           )}
           {dmuMenuOpen && onRunDmu && (
@@ -597,6 +764,52 @@ export function AssemblyPanel({
                   <X />
                 </button>
               </div>
+              {activeJointIndex != null && onUpdateJointKind && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 }}>
+                  <span style={{ fontSize: 11, color: 'var(--muted)' }}>类型</span>
+                  <select
+                    data-joint-kind-select=""
+                    aria-label="切换运动副类型"
+                    disabled={disabled || updatingKind}
+                    value={link.kind}
+                    onChange={(e) => {
+                      const nextKind = e.target.value
+                      if (nextKind === link.kind) return
+                      setUpdatingKind(true)
+                      void onUpdateJointKind(activeJointIndex, nextKind)
+                        .then((ok) => {
+                          if (ok) {
+                            setValue(0)
+                            inspect({
+                              ...active,
+                              value: 0,
+                              poses: undefined,
+                              link: { ...link, kind: nextKind },
+                            })
+                          }
+                        })
+                        .finally(() => setUpdatingKind(false))
+                    }}
+                    style={{
+                      flex: 1,
+                      height: 24,
+                      fontSize: 11,
+                      borderRadius: 4,
+                      padding: '0 6px',
+                      background: 'var(--slot)',
+                      color: 'inherit',
+                      border: '1px solid var(--rule-strong)',
+                    }}
+                  >
+                    <option value="rigid">固定副 (0 自由度)</option>
+                    <option value="revolute">转动副 (1 自由度)</option>
+                    <option value="slider">移动副 (1 自由度)</option>
+                    <option value="cylindrical">圆柱副 (2 自由度)</option>
+                    <option value="ball">球面副 (3 自由度)</option>
+                    <option value="planar">平面副 (3 自由度)</option>
+                  </select>
+                </div>
+              )}
               <span className="endpoint first">
                 {name(link.a)}
                 {link.face_a != null ? ' · 面 ' + (link.face_a + 1) : ''}

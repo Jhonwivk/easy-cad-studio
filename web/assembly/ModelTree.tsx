@@ -66,9 +66,10 @@ export function ModelTree({
 
   function row(node: TreeItem, depth = 0): ReactNode {
     const branch = node.children.length > 0
+    const isMissing = node.key.startsWith('@missing-')
     const open = expanded.has(node.key)
-    const invisible = node.leaves.every((key) => hidden.includes(key))
-    const isLocked = !branch && lockedSet.has(node.key)
+    const invisible = !isMissing && node.leaves.length > 0 && node.leaves.every((key) => hidden.includes(key))
+    const isLocked = !branch && !isMissing && lockedSet.has(node.key)
     const meta = !branch ? partByKey.get(node.key) : undefined
     const isRef = meta?.role === 'reference'
     const partJoints = !branch ? jointsByPart.get(node.key) || [] : []
@@ -116,7 +117,10 @@ export function ModelTree({
           <button
             className={branch ? 'part group-label' : 'part'}
             title={node.label}
+            disabled={isMissing}
+            style={isMissing ? { opacity: 0.72, color: '#f59e0b', cursor: 'default' } : undefined}
             onClick={(e) => {
+              if (isMissing) return
               select({ key: node.key }, e.shiftKey || e.metaKey || e.ctrlKey)
               if (innerWidth < 920 && !multi && !branch) setTree(false)
             }}
@@ -143,20 +147,22 @@ export function ModelTree({
             )}
             {branch && <small>{node.children.length}</small>}
           </button>
-          <div className="partrow-actions">
-            {!branch && onToggleLock && (
-              <Tool
-                title={isLocked ? '取消锁定保护' : '锁定该件（后续修改禁止改动）'}
-                className={isLocked ? 'locked' : ''}
-                onClick={() => onToggleLock(node.key)}
-              >
-                {isLocked ? <Lock /> : <Unlock />}
+          {!isMissing && (
+            <div className="partrow-actions">
+              {!branch && onToggleLock && (
+                <Tool
+                  title={isLocked ? '取消锁定保护' : '锁定该件（后续修改禁止改动）'}
+                  className={isLocked ? 'locked' : ''}
+                  onClick={() => onToggleLock(node.key)}
+                >
+                  {isLocked ? <Lock /> : <Unlock />}
+                </Tool>
+              )}
+              <Tool title={(invisible ? '显示' : '隐藏') + node.label} onClick={() => hide(node)}>
+                {invisible ? <EyeOff /> : <Eye />}
               </Tool>
-            )}
-            <Tool title={(invisible ? '显示' : '隐藏') + node.label} onClick={() => hide(node)}>
-              {invisible ? <EyeOff /> : <Eye />}
-            </Tool>
-          </div>
+            </div>
+          )}
         </div>
         {branch && open && <div role="group">{node.children.map((child) => row(child, depth + 1))}</div>}
       </div>

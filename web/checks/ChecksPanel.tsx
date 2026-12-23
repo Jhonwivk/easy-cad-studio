@@ -558,6 +558,52 @@ export function ChecksPanel({
           })}
           {!c?.targets?.length && <p>本版未记录尺寸或间隙目标。</p>}
           {!!c?.unread && <p>{c.unread} 项要求未能识别</p>}
+          {model.package_info &&
+            (model.package_info.missing_references.length > 0 || model.package_info.step_files.length > 1) && (
+              <>
+                <h4>装配包导入对账</h4>
+                <div
+                  className={'finding ' + (model.package_info.missing_references.length ? 'fail' : 'pass')}
+                  data-package-audit=""
+                >
+                  <div>
+                    入口：{model.package_info.entry_file} · 共 {model.package_info.step_files.length} 个 STEP 文件
+                  </div>
+                  {model.package_info.missing_references.length > 0 && (
+                    <small className="attention">
+                      缺失外部引用 ({model.package_info.missing_references.length})：
+                      {model.package_info.missing_references.join('、')}
+                    </small>
+                  )}
+                </div>
+              </>
+            )}
+          {model.revision_audit && (
+            <>
+              <h4>换版对账与关系继承</h4>
+              <div
+                className={'finding ' + (model.revision_audit.broken_joints.length ? 'overlap' : 'pass')}
+                data-revision-audit=""
+              >
+                <div>
+                  换版来源：{model.revision_audit.source_name} · 未变 {model.revision_audit.unchanged.length} / 修改{' '}
+                  {model.revision_audit.modified.length} / 新增 {model.revision_audit.added.length} / 移除{' '}
+                  {model.revision_audit.removed.length}
+                </div>
+                <div>
+                  已自动继承 {model.revision_audit.inherited_joints} 条装配关系
+                  {model.revision_audit.broken_joints.length > 0
+                    ? ` · ${model.revision_audit.broken_joints.length} 条关系失效需重绑`
+                    : ''}
+                </div>
+                {model.revision_audit.broken_joints.map((bj, idx) => (
+                  <small key={idx} className="attention">
+                    失效关系：{bj.label}（{bj.reason}）
+                  </small>
+                ))}
+              </div>
+            </>
+          )}
           <h4>几何与装配</h4>
           <div>
             {model.parts.length} 件{valid != null && ' · 有效 ' + valid + ' 件'}

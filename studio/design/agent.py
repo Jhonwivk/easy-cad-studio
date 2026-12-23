@@ -146,6 +146,30 @@ def run_design(
                 + ", ".join(context["locked"])
                 + "\n"
             )
+        if context.get("shared_instances"):
+            lines = []
+            for item in context["shared_instances"]:
+                pdef = item.get("part_def")
+                sel = ", ".join(item.get("selected_keys") or [])
+                peers = ", ".join(item.get("peer_keys") or [])
+                locked_peers = item.get("locked_peers") or []
+                scope = item.get("scope") or "shared"
+                if scope == "fork":
+                    lines.append(
+                        f"- 共享定义 `{pdef}`（共 {len(item.get('peer_keys') or [])} 件：{peers}）："
+                        f"工程师明确要求【仅独立派生当前所选实例 ({sel})】，请为 {sel} 新建独立零件定义/代码并保持其余同类件完全不变！"
+                    )
+                else:
+                    warn = (
+                        f"（警告：包含锁定件 {', '.join(locked_peers)}，严禁改动锁定件，请独立派生非锁定件或向用户确认）"
+                        if locked_peers
+                        else ""
+                    )
+                    lines.append(
+                        f"- 共享定义 `{pdef}`（共 {len(item.get('peer_keys') or [])} 件：{peers}）："
+                        f"工程师要求【同步修改全部同类共享实例】，请更新共享定义并同步应用到所有同类件{warn}。"
+                    )
+            intro += "\n共享实例修改范围约束：\n" + "\n".join(lines) + "\n"
         if context.get("ledger"):
             intro += (
                 "\n历史决策账本（已采用/放弃记录）："

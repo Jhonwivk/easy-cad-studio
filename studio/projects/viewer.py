@@ -43,7 +43,7 @@ async def local(request: Request, call_next):
     return response
 
 
-def read_step(path: Path, ident: str):
+def read_step(path: Path, ident: str, *, package_dir: Path | None = None):
     CACHE.mkdir(parents=True, exist_ok=True)
     target = CACHE / ident
     with guard:
@@ -51,7 +51,14 @@ def read_step(path: Path, ident: str):
             with TemporaryDirectory(dir=CACHE) as temp:
                 dest = Path(temp) / "read"
                 try:
-                    SandboxRunner().run("", dest, Event(), snapshot=path, viewer=True)
+                    SandboxRunner().run(
+                        "",
+                        dest,
+                        Event(),
+                        snapshot=path,
+                        viewer=True,
+                        package_dir=package_dir,
+                    )
                 except (RuntimeError, ValueError) as exc:
                     raise HTTPException(422, "STEP 读取失败，请检查文件是否包含有效几何") from exc
                 shutil.copyfile(path, dest / "geometry" / "model.step")
@@ -141,12 +148,27 @@ def read_step_package(zip_path: Path, ident: str):
         avail_names = {p.name.lower() for p in step_files}
         missing = _scan_missing_step_refs(entry, avail_names)
 
-        doc = read_step(entry, ident)
+        doc = read_step(entry, ident, package_dir=entry.parent)
         doc["package_info"] = {
             "entry_file": str(entry.relative_to(extract_root)),
             "step_files": [str(p.relative_to(extract_root)) for p in step_files],
             "missing_references": missing,
         }
+        if missing:
+            placeholders = [
+                {
+                    "key": f"@missing-{i + 1}",
+                    "label": f"缺件占位 · {ref}",
+                    "children": [],
+                    "missing": True,
+                }
+                for i, ref in enumerate(missing)
+            ]
+            roots = doc.get("roots") or []
+            if len(roots) == 1 and isinstance(roots[0], dict) and roots[0].get("children"):
+                roots[0]["children"] = [*roots[0]["children"], *placeholders]
+            else:
+                doc["roots"] = [*roots, *placeholders]
         return doc
 
 

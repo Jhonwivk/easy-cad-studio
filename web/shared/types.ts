@@ -17,7 +17,11 @@ export type Part = {
   hi: Point
   volume: number
   solids: number
-  role?: 'solid' | 'reference'
+  role?: 'solid' | 'flexible' | 'reference'
+  part_def?: string
+  instance_count?: number
+  mirror?: string
+  transform?: number[]
   fingerprint?: Fingerprint
 }
 export type Surface = {

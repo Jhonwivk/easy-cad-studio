@@ -332,4 +332,31 @@ test('AssemblyPanel renders inline live DMU progress bar and completed summary c
   assert.match(doneHtml, /data-dmu-summary-card=""/)
   assert.match(doneHtml, /1 个运动副无碰撞/)
   assert.match(doneHtml, /查看报告/)
+
+  // Verify joint-type switcher and multi-DOF toggle render when 2+ movable joints exist
+  const multiHtml = renderToStaticMarkup(
+    React.createElement(AssemblyPanel, {
+      ...baseProps,
+      assembly: {
+        grounded: ['a'],
+        joints: [
+          { a: 'a', b: 'b', kind: 'revolute', label: 'J1_腰座回转', limits: [-90, 90] },
+          { a: 'b', b: 'a', kind: 'slider', label: 'J2_滑台平移', limits: [0, 20] },
+        ],
+        constraints: [],
+        issues: [],
+        unlinked: [],
+      },
+      active: {
+        id: 'j0',
+        link: { a: 'a', b: 'b', kind: 'revolute', label: 'J1_腰座回转', limits: [-90, 90] },
+        value: 0,
+      },
+      onUpdateJointKind: async () => true,
+    }),
+  )
+  assert.match(multiHtml, /data-multi-dof-toggle=""/)
+  assert.match(multiHtml, /多轴联动/)
+  assert.match(multiHtml, /data-joint-kind-select=""/)
+  assert.match(multiHtml, /固定副 \(0 自由度\)/)
 })

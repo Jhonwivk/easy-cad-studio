@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { FilePlus2, FolderOpen, Box, Download, History, Check, Pencil, X } from 'lucide-react'
+import { FilePlus2, FolderOpen, Box, Download, History, Check, Pencil, RefreshCw, X } from 'lucide-react'
 import type { SessionControl } from './session'
 
 export function Files({
@@ -7,12 +7,14 @@ export function Files({
   reviewing,
   session,
   open,
+  reimport,
   close,
 }: {
   visibleId: string
   reviewing: boolean
   session: SessionControl
   open: () => void
+  reimport?: () => void
   close: () => void
 }) {
   const { state, busy, pending, act, head } = session
@@ -80,8 +82,22 @@ export function Files({
         }}
       >
         <FolderOpen />
-        打开 STEP 文件
+        打开 STEP 文件 / 装配包
       </button>
+      {visibleId && reimport && (
+        <button
+          type="button"
+          data-reimport-step=""
+          disabled={busy}
+          onClick={() => {
+            close()
+            reimport()
+          }}
+        >
+          <RefreshCw />
+          导入新版 STEP（换版对账）
+        </button>
+      )}
       <button type="button" disabled={busy} onClick={() => action('view/example')}>
         <Box />
         打开示例

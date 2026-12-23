@@ -11,7 +11,7 @@ from OCP.TopoDS import TopoDS_Shape
 
 from studio.assembly.connectors import AssemblyBuilder, Connector, PartDef, define_part
 
-from .exchange import export_design, read_named_step
+from .exchange import export_design, export_instanced_step, read_named_step
 from .materials import DEFAULT_MATERIAL_ID, resolve_material
 from .mesh import mesh, part_fingerprint, save
 
@@ -416,12 +416,38 @@ def build(inspect_pair=None):
             for b in list(shapes)[:i]:
                 pairs.append(inspect_pair(shapes, b, a, len(pairs), True))
     roots = output_tree()
-    products = [assembly_shape(node) for node in roots]
-    assembly = products[0] if len(products) == 1 else Compound(children=products)
-    if settings.is_file():
-        export_design(assembly, {part["key"]: part for part in parts})
-    else:
-        export_step(assembly, "model.step")
+    meta_map = {part["key"]: part for part in parts}
+    # Use XCAF instanced STEP writer whenever shared PartDefs exist with rigid transforms
+    shared_def_counts: dict[str, int] = {}
+    for p in parts:
+        pd = p.get("part_def")
+        if pd and not p.get("mirror") and p.get("transform"):
+            shared_def_counts[pd] = shared_def_counts.get(pd, 0) + 1
+    has_shared_defs = any(c >= 2 for c in shared_def_counts.values())
+    def_shape_map = {slug: pd.shape for slug, pd in loaded_defs.items()}
+    if builder.instances:
+        for inst in builder.instances.values():
+            if inst.part_def.slug not in def_shape_map:
+                def_shape_map[inst.part_def.slug] = inst.part_def.shape
+    wrote_instanced = False
+    if has_shared_defs and def_shape_map:
+        try:
+            wrote_instanced = export_instanced_step(
+                roots,
+                shapes,
+                meta_map,
+                "model.step",
+                def_shapes=def_shape_map,
+            )
+        except Exception:
+            wrote_instanced = False
+    if not wrote_instanced:
+        products = [assembly_shape(node) for node in roots]
+        assembly = products[0] if len(products) == 1 else Compound(children=products)
+        if settings.is_file():
+            export_design(assembly, meta_map)
+        else:
+            export_step(assembly, "model.step")
     loaded = import_step("model.step")
     exchange = dict(
         expected=sum(p["solids"] for p in parts if p.get("role", "solid") in ("solid", "flexible")),

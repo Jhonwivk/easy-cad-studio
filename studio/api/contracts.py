@@ -79,6 +79,7 @@ class Design(Action):
     picks: list[Pick] = Field(default_factory=list)
     hidden: list[str] = Field(default_factory=list)
     image: str | None = Field(default=None, max_length=4_000_000)
+    instance_scope: Literal["shared", "fork"] | None = None
 
 
 class MeasureRequest(Action):
@@ -89,6 +90,10 @@ class MeasureRequest(Action):
 class Drive(Action):
     index: int = Field(ge=0)
     value: FiniteFloat
+
+
+class DriveMulti(Action):
+    drivers: dict[int, FiniteFloat] = Field(min_length=1, max_length=32)
 
 
 class MemoryConfirm(BaseModel):

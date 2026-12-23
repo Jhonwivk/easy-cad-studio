@@ -40,6 +40,7 @@ class SandboxRunner:
         inspection: tuple[dict[str, Path], dict] | None = None,
         project_files: dict[str, str] | None = None,
         cache_dir: Path | None = None,
+        package_dir: Path | None = None,
     ):
         if sys.platform != "darwin":
             raise RuntimeError("当前版本的建模执行器需要 macOS")
@@ -65,6 +66,20 @@ class SandboxRunner:
         elif not viewer:
             (folder / "model.py").write_text(source)
         if snapshot is not None:
+            if viewer and package_dir is not None and package_dir.is_dir():
+                pkg_root = package_dir.resolve()
+                for child in pkg_root.rglob("*"):
+                    if not child.is_file() or child.is_symlink():
+                        continue
+                    if child.suffix.lower() not in (".step", ".stp"):
+                        continue
+                    rel = child.relative_to(pkg_root)
+                    if ".." in rel.parts or rel.name in ("view.step", "snapshot.step"):
+                        continue
+                    dest = (folder / rel).resolve()
+                    if dest.is_relative_to(folder):
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(child, dest)
             shutil.copyfile(snapshot, folder / ("view.step" if viewer else "snapshot.step"))
         work = folder / "geometry"
         work.mkdir()

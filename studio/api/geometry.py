@@ -6,7 +6,7 @@ import re
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 
-from studio.assembly.relations import drive
+from studio.assembly.relations import drive, drive_multi
 from studio.checks import review
 from studio.design.selection import pick_index
 from studio.geometry.materials import DEFAULT_MATERIAL_ID, MATERIAL_PRESET_LIST, MATERIAL_PRESETS
@@ -14,7 +14,7 @@ from studio.geometry.measure import angle_between, axis_distance, enclosed_area,
 from studio.projects import workspace as ws
 from studio.projects.artifacts import mesh_path
 
-from .contracts import Action, AppearanceUpdate, CheckExemption, Drive, MeasureRequest
+from .contracts import Action, AppearanceUpdate, CheckExemption, Drive, DriveMulti, MeasureRequest
 
 router = APIRouter()
 
@@ -165,6 +165,26 @@ def motion(req: Drive):
         )
     try:
         return {"poses": drive((report or {}).get("assembly"), req.index, req.value)}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/api/assembly/drive_multi")
+def motion_multi(req: DriveMulti):
+    with ws.lock:
+        project = ws.current()
+        if (
+            req.project != ws.data["active"]
+            or not req.version
+            or req.version not in ws.valid_project_versions(project)
+        ):
+            raise HTTPException(409, "当前版本已变更，请刷新再试")
+        preview = ws.job.get("preview") if ws.job else None
+        report = (
+            preview["report"] if preview and preview["id"] == req.version else ws.read_report(req.version)
+        )
+    try:
+        return {"poses": drive_multi((report or {}).get("assembly"), req.drivers)}
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 

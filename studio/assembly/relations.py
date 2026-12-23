@@ -205,3 +205,11 @@ def drive(assembly, index, value):
     from studio.assembly.solver import solve_pose
 
     return solve_pose(assembly, index, float(value))["poses_flat"]
+
+
+def drive_multi(assembly, drivers: dict[int, float]):
+    """Drive multiple independent revolute/slider joints simultaneously via CasADi kinematics."""
+    from studio.assembly.solver import solve_multi_pose
+
+    clean = {int(k): float(v) for k, v in drivers.items()}
+    return solve_multi_pose(assembly, clean)["poses_flat"]

@@ -43,6 +43,15 @@ class DmuConfirmRelationsRequest(BaseModel):
     couplings: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class DmuUpdateJointRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project: str
+    version: str
+    index: int = Field(ge=0)
+    kind: str = Field(pattern=r"^(rigid|revolute|slider|cylindrical|ball|planar)$")
+    limits: tuple[FiniteFloat, FiniteFloat] | None = None
+
+
 class DynamicsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     rpm: FiniteFloat = Field(default=0.0, ge=0.0, le=50000.0)
@@ -230,6 +239,70 @@ def dmu_confirm_relations(req: DmuConfirmRelationsRequest):
     dmu_dir.mkdir(parents=True, exist_ok=True)
     write_json(dmu_dir / "assembly_override.json", evaluated)
     # Clear stale dmu_report.json when relations change
+    old_rep = dmu_dir / "dmu_report.json"
+    if old_rep.is_file():
+        old_rep.unlink()
+    ws.notify("state")
+    return {"ok": True, "version": req.version, "assembly": evaluated}
+
+
+@router.post("/api/dmu/update_joint")
+def dmu_update_joint(req: DmuUpdateJointRequest):
+    """Switch an existing joint's kinematic kind (e.g. rigid <-> revolute/slider/cylindrical/ball/planar)."""
+    _, report, _ = _resolve_revision(req.project, req.version)
+    asm = report.get("assembly") or {}
+    joints = list(asm.get("joints") or [])
+    if not (0 <= req.index < len(joints)):
+        raise HTTPException(422, "指定的运动副序号不存在")
+
+    clean_joints = []
+    for idx, j in enumerate(joints):
+        item = {
+            k: v
+            for k, v in j.items()
+            if k in ("a", "b", "label", "kind", "origin", "axis", "limits") and v is not None
+        }
+        if idx == req.index:
+            item["kind"] = req.kind
+            if req.kind == "rigid":
+                item.pop("limits", None)
+            elif req.limits is not None:
+                item["limits"] = [float(req.limits[0]), float(req.limits[1])]
+            elif req.kind in ("revolute", "slider"):
+                if item.get("limits") is None:
+                    item["limits"] = [-90.0, 90.0] if req.kind == "revolute" else [-25.0, 25.0]
+            else:
+                item.pop("limits", None)
+            if req.kind != "rigid":
+                item.setdefault("origin", [0.0, 0.0, 0.0])
+                item.setdefault("axis", [0.0, 0.0, 1.0])
+            item["status"] = "confirmed"
+        clean_joints.append(item)
+
+    clean_constraints = [
+        {
+            k: v
+            for k, v in m.items()
+            if k in ("a", "b", "label", "kind", "face_a", "face_b", "value") and v is not None
+        }
+        for m in (asm.get("constraints") or [])
+    ]
+    raw_def = {
+        "grounded": list(asm.get("grounded") or []),
+        "joints": clean_joints,
+        "constraints": clean_constraints,
+        "couplings": list(asm.get("couplings") or []),
+    }
+    geo_dir = ws.ROOT / req.version / "picking-v2"
+    if not geo_dir.is_dir():
+        geo_dir = ws.ROOT / req.version / "geometry"
+    evaluated = relations.evaluate(raw_def, report.get("parts") or [], geo_dir)
+    if evaluated.get("issues"):
+        raise HTTPException(422, "；".join(evaluated["issues"]))
+
+    dmu_dir = ws.ROOT / req.version / "dmu"
+    dmu_dir.mkdir(parents=True, exist_ok=True)
+    write_json(dmu_dir / "assembly_override.json", evaluated)
     old_rep = dmu_dir / "dmu_report.json"
     if old_rep.is_file():
         old_rep.unlink()

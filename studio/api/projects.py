@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
+from studio.assembly import relations as asm_relations
 from studio.checks import review
 from studio.design.agent import available_engines, default_engine
 from studio.design.memory import list_memories
@@ -49,6 +50,8 @@ def model_snapshot(project, ident, report):
         checks=checks,
         dmu=ws.read_dmu_report(ident) if report["complete"] else None,
         exchange=report.get("exchange"),
+        package_info=report.get("package_info"),
+        revision_audit=report.get("revision_audit"),
         complete=report["complete"],
     )
 
@@ -206,6 +209,230 @@ async def open_file(request: Request):
     report = await viewer.load(request)
     title = request.query_params.get("name", "").strip()[:160] or "导入的 STEP"
     return await run_in_threadpool(register_import, report, title)
+
+
+def _match_parts_for_reimport(old_parts: list[dict], new_parts: list[dict]) -> dict[str, str]:
+    """Match baseline part keys to newly imported STEP part keys by label + nearest centroid."""
+    import math
+
+    def _center(p: dict) -> tuple[float, float, float]:
+        lo, hi = p.get("lo") or [0, 0, 0], p.get("hi") or [0, 0, 0]
+        return (0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2]))
+
+    def _dist(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+        return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+    mapping: dict[str, str] = {}
+    used_new: set[str] = set()
+
+    # Pass 1: exact key match if identical labels or same key space
+    new_by_key = {p["key"]: p for p in new_parts if p.get("key")}
+    for op in old_parts:
+        ok = op.get("key")
+        if ok and ok in new_by_key and ok not in used_new:
+            np_part = new_by_key[ok]
+            if (op.get("label") or "").strip() == (np_part.get("label") or "").strip():
+                mapping[ok] = ok
+                used_new.add(ok)
+
+    # Pass 2: exact label match, breaking ties by closest centroid
+    for op in old_parts:
+        ok = op.get("key")
+        if not ok or ok in mapping:
+            continue
+        olabel = (op.get("label") or "").strip()
+        if not olabel:
+            continue
+        oc = _center(op)
+        cands = [
+            np_part
+            for np_part in new_parts
+            if np_part.get("key") not in used_new and (np_part.get("label") or "").strip() == olabel
+        ]
+        if cands:
+            best = min(cands, key=lambda np_part: _dist(oc, _center(np_part)))
+            mapping[ok] = best["key"]
+            used_new.add(best["key"])
+
+    # Pass 3: geometric fingerprint / volume + tight centroid match for renamed parts
+    for op in old_parts:
+        ok = op.get("key")
+        if not ok or ok in mapping:
+            continue
+        oc = _center(op)
+        ovol = float(op.get("volume") or 0.0)
+        best_np = None
+        best_score = float("inf")
+        for np_part in new_parts:
+            nk = np_part.get("key")
+            if not nk or nk in used_new:
+                continue
+            d = _dist(oc, _center(np_part))
+            nvol = float(np_part.get("volume") or 0.0)
+            vol_ratio = abs(nvol - ovol) / max(1.0, ovol)
+            if d <= 5.0 and vol_ratio <= 0.15 and d < best_score:
+                best_score = d
+                best_np = np_part
+        if best_np is not None:
+            mapping[ok] = best_np["key"]
+            used_new.add(best_np["key"])
+
+    return mapping
+
+
+def register_reimport(report: dict, project_id: str, name: str):
+    """Import a supplier STEP revision as a new candidate, computing diff & inheriting valid relations."""
+    ident = uuid4().hex
+    folder = ws.ROOT / ident
+    folder.mkdir()
+    geometry = folder / "geometry"
+    shutil.copytree(viewer.CACHE / report["id"], geometry, ignore=shutil.ignore_patterns(".cache"))
+    for part in report["parts"]:
+        part["topology"] = 2
+
+    with ws.lock:
+        if ws.job:
+            raise HTTPException(409, "请等待当前生成完成")
+        project = (ws.data.get("projects") or {}).get(project_id)
+        if project is None:
+            raise HTTPException(404, "找不到指定工程")
+        baseline_id = ws.head(project)
+        old_report = ws.read_report(baseline_id) if baseline_id else None
+
+    old_parts = (old_report or {}).get("parts") or []
+    new_parts = report.get("parts") or []
+    key_map = _match_parts_for_reimport(old_parts, new_parts)
+    inv_map = {nk: ok for ok, nk in key_map.items()}
+    old_by_key = {p["key"]: p for p in old_parts if p.get("key")}
+    new_by_key = {p["key"]: p for p in new_parts if p.get("key")}
+
+    added = [p["key"] for p in new_parts if p["key"] not in inv_map]
+    removed = [p["key"] for p in old_parts if p["key"] not in key_map]
+    modified: list[str] = []
+    unchanged: list[str] = []
+    for ok, nk in key_map.items():
+        op, np_part = old_by_key[ok], new_by_key[nk]
+        ofp, nfp = op.get("fingerprint"), np_part.get("fingerprint")
+        same_vol = abs(float(op.get("volume") or 0.0) - float(np_part.get("volume") or 0.0)) <= 1e-2
+        same_box = (
+            op.get("lo")
+            and np_part.get("lo")
+            and all(abs(a - b) <= 1e-2 for a, b in zip(op["lo"], np_part["lo"], strict=False))
+            and all(abs(a - b) <= 1e-2 for a, b in zip(op["hi"], np_part["hi"], strict=False))
+        )
+        if (ofp and nfp and ofp == nfp) or (same_vol and same_box):
+            unchanged.append(nk)
+        else:
+            modified.append(nk)
+
+    # Inherit verified assembly relations from baseline onto new revision where endpoints survived
+    old_asm = (old_report or {}).get("assembly") or {}
+    inherited_joints: list[dict] = []
+    broken_joints: list[dict] = []
+    inherited_grounded = [key_map[g] for g in (old_asm.get("grounded") or []) if g in key_map]
+    for j in old_asm.get("joints") or []:
+        ja, jb = j.get("a"), j.get("b")
+        if ja in key_map and jb in key_map:
+            remapped = {
+                k: v
+                for k, v in j.items()
+                if k in ("label", "kind", "origin", "axis", "limits") and v is not None
+            }
+            remapped["a"] = key_map[ja]
+            remapped["b"] = key_map[jb]
+            remapped["status"] = "confirmed"
+            inherited_joints.append(remapped)
+        else:
+            broken_joints.append(
+                {
+                    "label": j.get("label") or f"{ja} ↔ {jb}",
+                    "kind": j.get("kind"),
+                    "reason": "关联零件在换版后缺失或无法匹配",
+                }
+            )
+
+    evaluated_asm = None
+    if inherited_joints or inherited_grounded:
+        raw_def = {
+            "grounded": inherited_grounded,
+            "joints": inherited_joints,
+            "constraints": [],
+            "couplings": [],
+        }
+        evaluated = asm_relations.evaluate(raw_def, new_parts, geometry)
+        if not evaluated.get("issues"):
+            evaluated_asm = evaluated
+            dmu_dir = folder / "dmu"
+            dmu_dir.mkdir(parents=True, exist_ok=True)
+            write_json(dmu_dir / "assembly_override.json", evaluated)
+        else:
+            broken_joints.append(
+                {
+                    "label": "继承装配关系校验",
+                    "kind": "assembly",
+                    "reason": "；".join(evaluated["issues"]),
+                }
+            )
+
+    revision_audit = {
+        "source_name": name,
+        "baseline_version": baseline_id,
+        "matched_count": len(key_map),
+        "added": added,
+        "removed": removed,
+        "modified": modified,
+        "unchanged": unchanged,
+        "inherited_joints": len(inherited_joints) if evaluated_asm else 0,
+        "broken_joints": broken_joints,
+    }
+    report["revision_audit"] = revision_audit
+    write_json(geometry / "report.json", report)
+    write_json(folder / "inputs.json", {"input_revision": ident})
+    (folder / "model.py").write_text(viewer.source_for_step(report))
+
+    with ws.lock:
+        project = (ws.data.get("projects") or {}).get(project_id)
+        if project is None:
+            raise HTTPException(404, "找不到指定工程")
+        candidates = project.setdefault("candidates", [])
+        if project.get("draft") and not any(c["id"] == project["draft"]["id"] for c in candidates):
+            candidates.append(project["draft"])
+        draft = dict(id=ident, name=f"换版导入 · {name}"[:80], parent=project.get("current"))
+        candidates.append(draft)
+        while len(candidates) > 8:
+            project.setdefault("previous_drafts", []).append(candidates.pop(0))
+        project["draft"] = draft
+        # Remap flexible parts & locked keys conservatively onto matched new keys
+        if project.get("flexible_parts"):
+            project["flexible_parts"] = sorted(
+                {key_map.get(k, k) for k in project["flexible_parts"] if k in key_map or k in new_by_key}
+            )
+        ws.append_evolution_step(
+            project,
+            revision=ident,
+            title=f"换版导入 {name}"[:80],
+            kind="import",
+            report=report,
+            parent_revision=baseline_id,
+        )
+        ws.persist()
+        ws.notify("state")
+        return {
+            "ok": True,
+            "version": ident,
+            "revision_audit": revision_audit,
+            "model": scene(project),
+        }
+
+
+@router.post("/api/view/reimport")
+async def reimport_file(request: Request):
+    project_id = request.query_params.get("project", "").strip()
+    if not project_id:
+        raise HTTPException(422, "需要指定要换版的工程 ID")
+    report = await viewer.load(request)
+    title = request.query_params.get("name", "").strip()[:160] or "新版 STEP"
+    return await run_in_threadpool(register_reimport, report, project_id, title)
 
 
 @router.post("/api/projects/export_video")

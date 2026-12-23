@@ -196,6 +196,36 @@ export function Workbench() {
     setLoading(false)
   }
 
+  async function reimport(file: File) {
+    if (busy || !state?.active) return
+    setMenu('')
+    setLoading(true)
+    try {
+      const res = await json<{ ok: boolean; revision_audit?: Model['revision_audit'] }>(
+        '/api/view/reimport?project=' +
+          encodeURIComponent(state.active) +
+          '&name=' +
+          encodeURIComponent(file.name),
+        {
+          method: 'POST',
+          headers: { 'X-EasyCAD': '1' },
+          body: file,
+        },
+      )
+      const audit = res.revision_audit
+      if (audit) {
+        toast.success(
+          `换版导入完成：未变 ${audit.unchanged.length} / 修改 ${audit.modified.length} / 新增 ${audit.added.length} / 移除 ${audit.removed.length}，已自动继承 ${audit.inherited_joints} 条装配关系`,
+        )
+        setChecksOpen(true)
+      }
+    } catch (e) {
+      notifyError((e as Error).message || '换版导入 STEP 失败')
+    } finally {
+      setLoading(false)
+    }
+  }
+
   const [priorDraft, showPriorDraft] = useState('')
   const [renderSettings, setRenderSettings] = useState<RenderSettings>({
     exposure: 1.08,
@@ -528,9 +558,32 @@ export function Workbench() {
     }
   }
 
+  async function handleUpdateJointKind(index: number, kind: string): Promise<boolean> {
+    if (!state?.active || !id) return false
+    try {
+      await json('/api/dmu/update_joint', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
+        body: JSON.stringify({
+          project: state.active,
+          version: id,
+          index,
+          kind,
+        }),
+      })
+      toast.success('已更新运动副类型并重新计算自由度')
+      return true
+    } catch (e) {
+      notifyError((e as Error).message || '切换运动副类型失败')
+      return false
+    }
+  }
+
+  const liveAssembly = target?.assembly ?? model.assembly ?? null
+
   async function jumpToJointPose(jointIndex: number, value: number) {
-    if (!state?.active || !id || !model.assembly?.joints?.[jointIndex]) return
-    const link = model.assembly.joints[jointIndex]
+    if (!state?.active || !id || !liveAssembly?.joints?.[jointIndex]) return
+    const link = liveAssembly.joints[jointIndex]
     setExpansion({ key: '', amount: 0 })
     setMenu('')
     if (Math.abs(value) < 1e-6) {
@@ -764,7 +817,12 @@ export function Workbench() {
     })
   }
 
-  async function send(text: string, includeView: boolean, attachment: string) {
+  async function send(
+    text: string,
+    includeView: boolean,
+    attachment: string,
+    instanceScope?: 'shared' | 'fork',
+  ) {
     const scene = view.current
     if (!scene || !canSend || !state || state.job?.changing) return false
     const pose = scene.nav.pose
@@ -775,6 +833,7 @@ export function Workbench() {
       project: state.active,
       version: id || null,
       picks: selected.map(reference),
+      instance_scope: instanceScope || null,
       issue: issue ? { token: issue.token, a: issue.a, b: issue.b } : null,
       hidden,
       view: {
@@ -1190,6 +1249,7 @@ export function Workbench() {
             setTree,
             loading,
             open,
+            reimport,
             parts,
             cut,
             setCut,
@@ -1307,7 +1367,7 @@ export function Workbench() {
                     key={id}
                     project={state?.active || ''}
                     version={id}
-                    assembly={model.assembly}
+                    assembly={liveAssembly}
                     parts={parts}
                     members={new Set(geometry.map((h) => h.key))}
                     active={inspection}
@@ -1328,6 +1388,7 @@ export function Workbench() {
                     onCancelDmu={() => void handleCancelDmu()}
                     onInferDmu={handleInferDmu}
                     onConfirmRelations={handleConfirmDmuRelations}
+                    onUpdateJointKind={handleUpdateJointKind}
                   />
                 </>
               )}
