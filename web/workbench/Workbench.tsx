@@ -409,12 +409,19 @@ export function Workbench() {
     setDmuDfaVisible(false)
   }, [id, state?.active])
 
-  const activeDmu: DmuReport | null = dmuReportLocal?.version === id ? dmuReportLocal : model.dmu || null
+  const serverDmu = target?.dmu ?? model.dmu ?? null
+  const activeDmu: DmuReport | null =
+    serverDmu?.status === 'running'
+      ? serverDmu
+      : dmuReportLocal?.version === id
+        ? dmuReportLocal
+        : serverDmu
   const isDmuRunning = dmuRunning || activeDmu?.status === 'running'
 
   async function handleRunDmu(opts: DmuRunOptions) {
     if (!state?.active || !id || isDmuRunning) return
     setDmuRunning(true)
+    toast('已开始运动仿真计算…')
     try {
       const res = await json<{ ok: boolean; cancelled?: boolean; report?: DmuReport }>('/api/dmu/run', {
         method: 'POST',
@@ -431,21 +438,34 @@ export function Workbench() {
         }),
       })
       if (res.cancelled) {
-        toast('已停止 DMU 计算')
+        toast('已停止运动仿真')
       } else if (res.report) {
         setDmuReportLocal(res.report)
-        if (res.report.sweeps?.length && model.assembly?.joints.length) {
-          const firstSw = res.report.sweeps[0]
-          const jObj = model.assembly.joints[firstSw.joint]
+        const sweeps = res.report.sweeps || []
+        if (sweeps.length && model.assembly?.joints.length) {
+          const hitSw = sweeps.find((s) => s.has_collision) || sweeps[0]
+          const jObj = model.assembly.joints[hitSw.joint]
           if (jObj) {
             setExpansion({ key: '', amount: 0 })
-            inspect({ id: 'j' + firstSw.joint, link: jObj, value: 0 })
+            inspect({ id: 'j' + hitSw.joint, link: jObj, value: 0 })
+          }
+          if (opts.envelope && hitSw.envelope_mesh) {
+            setDmuEnvelopeVisible(true)
           }
         }
-        toast.success('自动 DMU 核验完成')
+        if (res.report.disassembly && !sweeps.length) {
+          setChecksOpen(true)
+        }
+        const hitCount = sweeps.filter((s) => s.has_collision).length
+        const summary = sweeps.length
+          ? hitCount > 0
+            ? `运动仿真完成：${hitCount}/${sweeps.length} 个运动副检出碰撞`
+            : `运动仿真完成：${sweeps.length} 个运动副全行程无碰撞`
+          : '运动仿真与拆装检查完成'
+        toast.success(summary)
       }
     } catch (e) {
-      notifyError((e as Error).message || 'DMU 核验失败')
+      notifyError((e as Error).message || '运动仿真失败')
     } finally {
       setDmuRunning(false)
     }
@@ -1302,6 +1322,8 @@ export function Workbench() {
                     }}
                     disabled={measuring || pending || !model.complete || reviewing}
                     dmuRunning={isDmuRunning}
+                    dmuReport={activeDmu}
+                    onOpenDmuReport={() => setChecksOpen(true)}
                     onRunDmu={(opts) => void handleRunDmu(opts)}
                     onCancelDmu={() => void handleCancelDmu()}
                     onInferDmu={handleInferDmu}

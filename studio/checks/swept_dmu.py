@@ -277,6 +277,7 @@ def run_swept_dmu(
     out_dir: Path | None = None,
     dynamic_targets: list[dict[str, Any]] | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    coal_metas: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run zero-FN Lipschitz adaptive swept DMU with Coal broadphase + OCCT exact truth + bisection hard-stop."""
     model = KinematicChainModel(assembly, driver_index=joint_index)
@@ -295,8 +296,12 @@ def run_swept_dmu(
 
     keys = sorted(shapes.keys())
     raw_shapes = {k: (shapes[k].wrapped if hasattr(shapes[k], "wrapped") else shapes[k]) for k in keys}
-    coal_metas = {k: build_coal_bvh(raw_shapes[k]) for k in keys}
-    part_radii = {k: coal_metas[k]["origin_radius"] for k in keys}
+    if coal_metas is None:
+        coal_metas = {k: build_coal_bvh(raw_shapes[k]) for k in keys}
+    else:
+        coal_metas = {k: (coal_metas[k] if k in coal_metas else build_coal_bvh(raw_shapes[k])) for k in keys}
+    part_centers = {k: coal_metas[k]["center"] for k in keys}
+    part_sphere_r = {k: coal_metas[k]["radius"] for k in keys}
 
     # Probe small displacement to determine which pairs actually move relative to each other
     probe_val = 0.0
@@ -322,7 +327,14 @@ def run_swept_dmu(
     zero_res = model.solve(0.0 if lo <= 0.0 <= hi else lo, ignore_limits=ignore_limits)
     zero_touch_pairs: set[tuple[str, str]] = set()
     eye4 = np.eye(4)
+    z_centers = {
+        k: zero_res["poses"].get(k, eye4)[:3, :3] @ part_centers[k] + zero_res["poses"].get(k, eye4)[:3, 3]
+        for k in keys
+    }
     for a, b in moving_pairs:
+        sd = float(np.linalg.norm(z_centers[a] - z_centers[b])) - part_sphere_r[a] - part_sphere_r[b]
+        if sd > MESH_SAFETY_MARGIN + 0.05:
+            continue
         pa = zero_res["poses"].get(a, eye4)
         pb = zero_res["poses"].get(b, eye4)
         cd = coal_pair_distance(coal_metas[a], pa, coal_metas[b], pb)
@@ -335,7 +347,14 @@ def run_swept_dmu(
                 if vol0 <= VOLUME_EPS:
                     zero_touch_pairs.add((a, b))
 
-    # Pair evaluator at any driver value q
+    eps_safe = 0.02  # mm Lipschitz safety floor
+    exact_dist_threshold = MESH_SAFETY_MARGIN + max(0.35, min_gap_mm)
+    span = max(1e-6, hi - lo)
+    dq_min = 0.25 if unit == "deg" else 0.05
+    dq_max = min(span / 12.0, 12.0 if unit == "deg" else 4.0)
+    dq_max = max(dq_min, dq_max)
+
+    # Pair evaluator at any driver value q using Sphere -> Coal -> Exact OCCT cascade
     def evaluate_pose(
         q_val: float,
         guess: np.ndarray | None = None,
@@ -344,61 +363,126 @@ def run_swept_dmu(
     ) -> dict[str, Any]:
         sol = model.solve(q_val, initial_guess=guess, ignore_limits=ignore_limits)
         poses = sol["poses"]
-        speeds = model.part_velocity_bounds(sol["q_free"], q_val, part_radii)
+        speeds = model.part_velocity_bounds(
+            sol["q_free"],
+            q_val,
+            part_sphere_r,
+            part_centers=part_centers,
+            poses=poses,
+        )
 
+        w_centers = {
+            k: poses.get(k, eye4)[:3, :3] @ part_centers[k] + poses.get(k, eye4)[:3, 3]
+            for k in keys
+        }
+
+        # Pass 1: fast bounding-sphere lower bound sort -> Coal broadphase only where needed
+        scored_pairs: list[tuple[float, str, str]] = []
+        for a, b in moving_pairs:
+            sd = float(np.linalg.norm(w_centers[a] - w_centers[b])) - part_sphere_r[a] - part_sphere_r[b]
+            scored_pairs.append((sd, a, b))
+        scored_pairs.sort(key=lambda item: item[0])
+
+        best_coal_non_touch = inf
+        best_coal_pair: tuple[str, str] | None = None
+        collision_candidates: list[tuple[str, str, float]] = []
+        close_non_touch: list[tuple[float, str, str]] = []
+        per_pair_safe_step = inf
+        lipschitz_bound = 0.0
+
+        for sd, a, b in scored_pairs:
+            is_zero_touch = (a, b) in zero_touch_pairs
+            pair_L = speeds.get(a, 0.0) + speeds.get(b, 0.0)
+            if pair_L > lipschitz_bound:
+                lipschitz_bound = pair_L
+
+            # Sphere lower bound strictly proves this pair is farther than collision threshold, best clearance,
+            # AND doesn't artificially throttle the Lipschitz step size below min(dq_max, per_pair_safe_step).
+            sphere_step = (
+                0.5 * max(0.0, sd - eps_safe) / pair_L
+                if (not is_zero_touch and pair_L > 1e-6)
+                else inf
+            )
+            if (
+                not need_exact_all
+                and sd > exact_dist_threshold
+                and (
+                    is_zero_touch
+                    or (
+                        sd > best_coal_non_touch + MESH_SAFETY_MARGIN
+                        and sphere_step >= min(dq_max, per_pair_safe_step)
+                    )
+                )
+            ):
+                if sphere_step < per_pair_safe_step:
+                    per_pair_safe_step = sphere_step
+                continue
+
+            pa = poses.get(a, eye4)
+            pb = poses.get(b, eye4)
+            cd = coal_pair_distance(coal_metas[a], pa, coal_metas[b], pb)
+            if cd <= MESH_SAFETY_MARGIN:
+                collision_candidates.append((a, b, cd))
+            if not is_zero_touch:
+                if cd < best_coal_non_touch:
+                    best_coal_non_touch = cd
+                    best_coal_pair = (a, b)
+                if cd <= exact_dist_threshold or need_exact_all:
+                    close_non_touch.append((cd, a, b))
+                if pair_L > 1e-6:
+                    lower_d = max(0.0, cd - MESH_SAFETY_MARGIN)
+                    step_ab = 0.5 * max(0.0, lower_d - eps_safe) / pair_L
+                    if step_ab < per_pair_safe_step:
+                        per_pair_safe_step = step_ab
+
+        # Pass 2: exact OCCT boolean verification ONLY for collision candidates (cd <= MESH_SAFETY_MARGIN)
         min_dist = inf
         min_pair: tuple[str, str] | None = None
         min_points: list[list[float]] | None = None
         overlaps: list[dict[str, Any]] = []
         worst_overlap_vol = 0.0
         worst_overlap_compound: Compound | None = None
-        lipschitz_bound = 0.0
+        posed_cache: dict[str, Any] = {}
 
-        for a, b in moving_pairs:
-            pa = poses.get(a, eye4)
-            pb = poses.get(b, eye4)
-            is_zero_touch = (a, b) in zero_touch_pairs
-            pair_L = speeds.get(a, 0.0) + speeds.get(b, 0.0)
-            if pair_L > lipschitz_bound:
-                lipschitz_bound = pair_L
+        def _get_posed(k: str):
+            shp = posed_cache.get(k)
+            if shp is None:
+                shp = _pose_raw_shape(raw_shapes[k], poses.get(k, eye4))
+                posed_cache[k] = shp
+            return shp
 
-            cd = coal_pair_distance(coal_metas[a], pa, coal_metas[b], pb)
-            # Conservative Coal broadphase check
-            need_occt = (
-                cd <= MESH_SAFETY_MARGIN + max(0.05, min_gap_mm)
-                or (not is_zero_touch and cd <= min_dist + MESH_SAFETY_MARGIN)
-                or need_exact_all
-            )
+        overlap_pairs: set[tuple[str, str]] = set()
+        for a, b, _ in collision_candidates:
+            ra, rb = _get_posed(a), _get_posed(b)
+            vol, common_cmp = _exact_boolean_overlap(ra, rb)
+            if vol > VOLUME_EPS:
+                overlap_pairs.add((a, b))
+                overlaps.append({"a": a, "b": b, "overlap_mm3": round(vol, 6)})
+                min_dist = 0.0
+                min_pair = (a, b)
+                if vol > worst_overlap_vol:
+                    worst_overlap_vol = vol
+                    worst_overlap_compound = common_cmp
 
-            if not need_occt:
-                if not is_zero_touch and cd < min_dist:
-                    # Coal distance is upper-bounded by true + 2*defl; safe lower bound is max(0, cd - MESH_SAFETY_MARGIN)
-                    est = max(0.0, cd - MESH_SAFETY_MARGIN)
-                    if est < min_dist:
-                        min_dist = est
+        # Pass 3: exact OCCT BRepExtrema distance ONLY for truly close non-touch pairs
+        if not overlaps:
+            if close_non_touch:
+                close_non_touch.sort(key=lambda item: item[0])
+                cutoff = close_non_touch[0][0] + MESH_SAFETY_MARGIN
+                for cd, a, b in close_non_touch:
+                    if not need_exact_all and cd > cutoff:
+                        break
+                    if (a, b) in overlap_pairs:
+                        continue
+                    exact_d, pts = _exact_brep_distance(_get_posed(a), _get_posed(b))
+                    if exact_d < min_dist:
+                        min_dist = exact_d
                         min_pair = (a, b)
-                continue
-
-            ra = _pose_raw_shape(raw_shapes[a], pa)
-            rb = _pose_raw_shape(raw_shapes[b], pb)
-
-            if cd <= MESH_SAFETY_MARGIN:
-                vol, common_cmp = _exact_boolean_overlap(ra, rb)
-                if vol > VOLUME_EPS:
-                    overlaps.append({"a": a, "b": b, "overlap_mm3": round(vol, 6)})
-                    min_dist = 0.0
-                    min_pair = (a, b)
-                    if vol > worst_overlap_vol:
-                        worst_overlap_vol = vol
-                        worst_overlap_compound = common_cmp
-                    continue
-
-            if not is_zero_touch:
-                exact_d, pts = _exact_brep_distance(ra, rb)
-                if exact_d < min_dist:
-                    min_dist = exact_d
-                    min_pair = (a, b)
-                    min_points = pts
+                        min_points = pts
+            elif isfinite(best_coal_non_touch) and best_coal_pair is not None:
+                # Comfortably clear pose (> exact_dist_threshold): Coal concave mesh distance (within +-0.03mm)
+                min_dist = best_coal_non_touch
+                min_pair = best_coal_pair
 
         return {
             "value": float(q_val),
@@ -412,6 +496,7 @@ def run_swept_dmu(
             "overlaps": overlaps,
             "has_collision": bool(overlaps),
             "lipschitz_max": max(1e-3, lipschitz_bound),
+            "safe_step": per_pair_safe_step,
             "_worst_overlap_vol": worst_overlap_vol,
             "_worst_overlap_compound": worst_overlap_compound,
         }
@@ -452,12 +537,7 @@ def run_swept_dmu(
             "direction": "positive" if q_hit > q_clear else "negative",
         }
 
-    # Lipschitz adaptive march from start_q toward target_q
-    span = max(1e-6, hi - lo)
-    dq_min = 0.25 if unit == "deg" else 0.05
-    dq_max = min(span / 20.0, 4.0 if unit == "deg" else 2.0)
-    dq_max = max(dq_min, dq_max)
-    eps_safe = 0.02  # mm Lipschitz safety floor
+    # Lipschitz adaptive march from start_q toward target_q (span / dq_min / dq_max defined above)
 
     last_progress = [0.0]
 
@@ -517,14 +597,15 @@ def run_swept_dmu(
             if abs(q_cur - end_q) <= 1e-7:
                 break
 
-            # Lipschitz safe step size: guarantee we never skip across a thin obstacle
+            # Per-pair Lipschitz safe step size: guarantee we never skip across a thin obstacle
             if d_val is None or not isfinite(d_val):
                 step = dq_max
             elif is_contact:
                 step = min(dq_max, dq_min * 4.0)
             else:
-                # Factor 0.5 guarantees two-sided approach before crossing zero clearance
-                lip_step = 0.5 * max(0.0, d_val - eps_safe) / ev["lipschitz_max"]
+                lip_step = ev.get("safe_step", inf)
+                if not isfinite(lip_step):
+                    lip_step = 0.5 * max(0.0, d_val - eps_safe) / ev["lipschitz_max"]
                 step = max(dq_min, min(dq_max, lip_step))
 
             next_q = q_cur + direction * step
@@ -581,6 +662,20 @@ def run_swept_dmu(
         env_name = f"env-j{joint_index}.json"
         if _write_envelope_json(moving_keys, coal_metas, [e["poses"] for e in all_evals], out_dir / env_name):
             envelope_mesh = env_name
+
+    # Refine global minimum clearance frame with exact OCCT B-Rep distance if it used Coal lower bound
+    best_clear_ev = min(
+        (e for e in all_evals if not e["has_collision"] and e["min_distance_mm"] is not None and e["min_pair"]),
+        key=lambda e: e["min_distance_mm"],
+        default=None,
+    )
+    if best_clear_ev is not None and best_clear_ev["nearest_points_mm"] is None:
+        a, b = best_clear_ev["min_pair"]
+        ra = _pose_raw_shape(raw_shapes[a], best_clear_ev["poses"].get(a, eye4))
+        rb = _pose_raw_shape(raw_shapes[b], best_clear_ev["poses"].get(b, eye4))
+        exact_d, pts = _exact_brep_distance(ra, rb)
+        best_clear_ev["min_distance_mm"] = round(exact_d, 6)
+        best_clear_ev["nearest_points_mm"] = pts
 
     # Compute global minimum clearance across the full sweep
     global_min_dist = inf

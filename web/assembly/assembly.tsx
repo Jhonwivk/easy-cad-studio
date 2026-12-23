@@ -4,7 +4,7 @@ import { Activity, Check, ChevronDown, ChevronRight, LoaderCircle, RotateCcw, Sp
 import { fmt, json, type Point, type Part } from '../shared/types'
 import { VernierSlider } from '../shared/PrecisionUI'
 import { JointIcon } from './JointIcon'
-import type { DmuRunOptions, InferredAssembly, MechanismDiagnosis } from './dmuTypes'
+import type { DmuReport, DmuRunOptions, InferredAssembly, MechanismDiagnosis } from './dmuTypes'
 import './assembly.css'
 
 type Link = {
@@ -71,6 +71,8 @@ export function AssemblyPanel({
   inspect,
   disabled,
   dmuRunning = false,
+  dmuReport,
+  onOpenDmuReport,
   onRunDmu,
   onCancelDmu,
   onInferDmu,
@@ -85,6 +87,8 @@ export function AssemblyPanel({
   inspect: (v: Inspection | null) => void
   disabled: boolean
   dmuRunning?: boolean
+  dmuReport?: DmuReport | null
+  onOpenDmuReport?: () => void
   onRunDmu?: (opts: DmuRunOptions) => void
   onCancelDmu?: () => void
   onInferDmu?: () => Promise<InferredAssembly | null>
@@ -106,8 +110,11 @@ export function AssemblyPanel({
   const [optEnvelope, setOptEnvelope] = useState(true)
   const [optDisassembly, setOptDisassembly] = useState(false)
   const [optDynamics, setOptDynamics] = useState(false)
+  const [optSingleJoint, setOptSingleJoint] = useState(false)
   const link = active?.link
+  const activeJointIndex = active?.id.startsWith('j') ? Number(active.id.slice(1)) : null
   const canDrive = link?.kind === 'revolute' || link?.kind === 'slider'
+  const movableJointCount = (assembly?.joints || []).filter((j) => j.kind === 'revolute' || j.kind === 'slider').length
   const angular = link?.kind === 'revolute'
   const units = angular ? '°' : ' mm'
   const range = link?.limits || (angular ? [-90, 90] : [-25, 25])
@@ -311,6 +318,95 @@ export function AssemblyPanel({
               )}
             </div>
           )}
+          {dmuRunning && (
+            <div
+              data-dmu-live-progress=""
+              role="status"
+              style={{
+                display: 'grid',
+                gap: 5,
+                padding: '7px 8px',
+                marginBottom: 6,
+                borderRadius: 6,
+                background: 'rgba(59, 130, 246, 0.1)',
+                border: '1px solid rgba(59, 130, 246, 0.35)',
+                fontSize: 11,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <LoaderCircle className="spin" style={{ width: 12, height: 12, flexShrink: 0, color: 'var(--accent, #3b82f6)' }} />
+                <span style={{ flex: 1, minWidth: 0, wordBreak: 'break-word' }}>
+                  {dmuReport?.progress?.detail || '正在启动运动仿真计算…'}
+                </span>
+                {dmuReport?.progress?.fraction != null && (
+                  <strong style={{ flexShrink: 0 }}>{Math.round(dmuReport.progress.fraction * 100)}%</strong>
+                )}
+              </div>
+              <div
+                style={{
+                  height: 4,
+                  borderRadius: 99,
+                  background: 'rgba(59, 130, 246, 0.2)',
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  style={{
+                    height: '100%',
+                    width: `${Math.max(8, Math.round((dmuReport?.progress?.fraction ?? 0.08) * 100))}%`,
+                    background: 'var(--accent, #3b82f6)',
+                    transition: 'width 200ms ease',
+                  }}
+                />
+              </div>
+            </div>
+          )}
+          {!dmuRunning && dmuReport && (dmuReport.status === 'done' || dmuReport.status === 'partial') && (
+            <div
+              data-dmu-summary-card=""
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 6,
+                padding: '6px 8px',
+                marginBottom: 6,
+                borderRadius: 6,
+                fontSize: 11,
+                background: dmuReport.sweeps?.some((s) => s.has_collision)
+                  ? 'rgba(239, 68, 68, 0.12)'
+                  : 'rgba(16, 185, 129, 0.12)',
+                border: dmuReport.sweeps?.some((s) => s.has_collision)
+                  ? '1px solid rgba(239, 68, 68, 0.35)'
+                  : '1px solid rgba(16, 185, 129, 0.35)',
+              }}
+            >
+              <span>
+                {dmuReport.sweeps?.length
+                  ? dmuReport.sweeps.some((s) => s.has_collision)
+                    ? `仿真完成 · 检出 ${dmuReport.sweeps.filter((s) => s.has_collision).length} 处碰撞`
+                    : `仿真完成 · ${dmuReport.sweeps.length} 个运动副无碰撞`
+                  : '拆装与仿真检查已完成'}
+              </span>
+              {onOpenDmuReport && (
+                <button
+                  type="button"
+                  onClick={onOpenDmuReport}
+                  style={{
+                    height: 22,
+                    padding: '0 7px',
+                    borderRadius: 4,
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    background: 'var(--slot)',
+                    border: '1px solid var(--rule-strong)',
+                  }}
+                >
+                  查看报告
+                </button>
+              )}
+            </div>
+          )}
           {dmuMenuOpen && onRunDmu && (
             <div
               data-dmu-options=""
@@ -325,6 +421,16 @@ export function AssemblyPanel({
                 fontSize: 11.5,
               }}
             >
+              {canDrive && activeJointIndex != null && movableJointCount > 1 && (
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', paddingBottom: 4, borderBottom: '1px solid var(--rule)' }}>
+                  <input
+                    type="checkbox"
+                    checked={optSingleJoint}
+                    onChange={(e) => setOptSingleJoint(e.target.checked)}
+                  />
+                  <span>仅检查当前运动副（{link?.label || `#${activeJointIndex}`}）</span>
+                </label>
+              )}
               <label style={{ display: 'flex', alignItems: 'flex-start', gap: 6, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -379,6 +485,7 @@ export function AssemblyPanel({
                 onClick={() => {
                   setDmuMenuOpen(false)
                   onRunDmu({
+                    joint: optSingleJoint && canDrive && activeJointIndex != null ? activeJointIndex : null,
                     sweep: optSweep,
                     find_stop: optSweep,
                     envelope: optSweep && optEnvelope,

@@ -103,6 +103,7 @@ def check_disassembly(
     assembly: dict[str, Any] | None = None,
     *,
     part_keys: list[str] | None = None,
+    coal_metas: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Check collision-free axial/principal extraction paths (DFA) for assembly parts."""
     keys = sorted(shapes.keys())
@@ -124,7 +125,10 @@ def check_disassembly(
 
     targets = [k for k in (part_keys or keys) if k in shapes]
     raw_shapes = {k: (shapes[k].wrapped if hasattr(shapes[k], "wrapped") else shapes[k]) for k in keys}
-    coal_metas = {k: build_coal_bvh(raw_shapes[k]) for k in keys}
+    if coal_metas is None:
+        coal_metas = {k: build_coal_bvh(raw_shapes[k]) for k in keys}
+    else:
+        coal_metas = {k: (coal_metas[k] if k in coal_metas else build_coal_bvh(raw_shapes[k])) for k in keys}
     boxes = {k: _shape_box(raw_shapes[k]) for k in keys}
     eye4 = np.eye(4)
 
@@ -143,21 +147,44 @@ def check_disassembly(
 
         for u in dirs:
             escape = _escape_distance(p_min, p_max, o_min, o_max, u)
+            # Swept AABB pre-filter: only other parts whose AABB overlaps the swept extraction prism can block
+            delta = u * escape
+            swept_min = np.minimum(p_min, p_min + delta) - (MESH_SAFETY_MARGIN + 0.2)
+            swept_max = np.maximum(p_max, p_max + delta) + (MESH_SAFETY_MARGIN + 0.2)
+            cand_others = [
+                ok
+                for ok in active_others
+                if bool(np.all(boxes[ok][1] >= swept_min) and np.all(boxes[ok][0] <= swept_max))
+            ]
+            if not cand_others:
+                travel = round(float(escape), 2)
+                if best_travel is None or travel < best_travel:
+                    best_travel = travel
+                    best_dir = [round(float(x), 6) for x in u]
+                continue
+
             s = 0.25
-            min_step = 0.4
-            max_step = max(1.5, escape / 24.0)
+            min_step = max(0.5, min(2.0, escape / 32.0))
+            max_step = max(2.0, escape / 16.0)
             blocked_by_key: str | None = None
             blocked_at_mm: float | None = None
-            max_iters = 260
+            max_iters = 80
             it = 0
+            c_key = coal_metas[key]["center"]
+            r_key = coal_metas[key]["radius"]
 
             while s <= escape and it < max_iters:
                 it += 1
+                shift = u * s
                 pose_p = np.eye(4)
-                pose_p[:3, 3] = u * s
+                pose_p[:3, 3] = shift
+                c_moved = c_key + shift
                 min_coal_d = float("inf")
                 near_others: list[str] = []
-                for ok in active_others:
+                for ok in cand_others:
+                    sd = float(np.linalg.norm(c_moved - coal_metas[ok]["center"])) - r_key - coal_metas[ok]["radius"]
+                    if sd > MESH_SAFETY_MARGIN + 0.05 and sd >= min_coal_d:
+                        continue
                     cd = coal_pair_distance(coal_metas[key], pose_p, coal_metas[ok], eye4)
                     if cd < min_coal_d:
                         min_coal_d = cd
@@ -188,6 +215,8 @@ def check_disassembly(
                 if best_travel is None or travel < best_travel:
                     best_travel = travel
                     best_dir = [round(float(x), 6) for x in u]
+                # Stop searching remaining directions once a clean extraction axis is proven
+                break
             else:
                 blocked_details.append(
                     {

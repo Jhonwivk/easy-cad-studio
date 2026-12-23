@@ -93,6 +93,48 @@ def _resolve_density_kg_m3(
     return DEFAULT_DENSITY_KG_M3, "aluminum (default)"
 
 
+def _find_loop_chain_joints(model: KinematicChainModel) -> set[int]:
+    """Identify tree joints that participate in kinematic closed loops or mate cycles.
+
+    Independent open-chain branch DOFs (e.g., J2..J6 when driving J1 of a 6-axis arm) are NOT in any
+    loop and must be locked by their own actuators during single-joint quasi-static Exudyn evaluation
+    so the KKT Jacobian stays full-rank.
+    """
+    if not model.loop_joints and not model.mates:
+        return set()
+    # Build undirected spanning-tree adjacency: part -> list[(neighbor, joint_idx)]
+    adj: dict[str, list[tuple[str, int]]] = {}
+    for j_idx, parent, child, _ in model.tree_edges:
+        adj.setdefault(parent, []).append((child, j_idx))
+        adj.setdefault(child, []).append((parent, j_idx))
+
+    def _path_edges(src: str, dst: str) -> list[int]:
+        if src == dst:
+            return []
+        visited = {src}
+        queue: list[tuple[str, list[int]]] = [(src, [])]
+        while queue:
+            node, path = queue.pop(0)
+            for nb, e_idx in adj.get(node, ()):
+                if nb in visited:
+                    continue
+                next_path = [*path, e_idx]
+                if nb == dst:
+                    return next_path
+                visited.add(nb)
+                queue.append((nb, next_path))
+        return []
+
+    passive: set[int] = set(model.loop_joints)
+    for l_idx in model.loop_joints:
+        j = model.joints[l_idx]
+        passive.update(_path_edges(j["a"], j["b"]))
+    for m in model.mates:
+        if m.get("a") and m.get("b"):
+            passive.update(_path_edges(m["a"], m["b"]))
+    return passive
+
+
 def _solve_exudyn_pose_loads(
     assembly: dict[str, Any],
     driver_index: int,
@@ -101,6 +143,7 @@ def _solve_exudyn_pose_loads(
     gravity_m_s2: np.ndarray,
     external_torque_nm: float = 0.0,
     loop_joints: set[int] | None = None,
+    passive_joints: set[int] | None = None,
 ) -> dict[str, Any]:
     """Build an Exudyn multi-body DAE system at the given pose and solve exact static equilibrium loads."""
     exu.config.suppressWarnings = True
@@ -111,6 +154,7 @@ def _solve_exudyn_pose_loads(
     grounds = set(assembly.get("grounded") or [])
     joints = assembly.get("joints") or []
     loop_set = loop_joints or set()
+    passive_set = passive_joints if passive_joints is not None else loop_set
 
     # Create rigid bodies for every active non-grounded part at its current pose
     body_ids: dict[str, int] = {}
@@ -160,8 +204,10 @@ def _solve_exudyn_pose_loads(
         kind = j["kind"]
         is_driver = idx == driver_index
         is_loop_cut = idx in loop_set and not is_driver
-        if is_driver or kind == "rigid":
+        is_locked_actuator = (not is_driver) and (idx not in passive_set) and (kind != "rigid")
+        if is_driver or kind == "rigid" or is_locked_actuator:
             # Lock all 6 axes (local Z aligned with joint axis) so TorqueLocal[2] / ForceLocal[2] is exact drive load
+            # and non-driven independent branch actuators hold their posed angles statically.
             constrained = [1, 1, 1, 1, 1, 1]
         elif is_loop_cut and kind == "revolute":
             # In-plane pin closure (local X & Y translations perpendicular to revolute axis Z) eliminates 3 redundant 3D constraints
@@ -247,9 +293,11 @@ def run_dynamics(
     rpm: float = 0.0,
     external_torque_nmm: float = 0.0,
     samples: int = 17,
+    mass_props_cache: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute full-stroke Exudyn multi-body driving torque, bearing reactions, and mass properties."""
     model = KinematicChainModel(assembly, driver_index=joint_index)
+    passive_joints = _find_loop_chain_joints(model)
     joint = assembly["joints"][joint_index]
     unit = "deg" if joint["kind"] == "revolute" else "mm"
     lo, hi = joint.get("limits") or ((-45.0, 45.0) if unit == "deg" else (-20.0, 20.0))
@@ -259,10 +307,16 @@ def run_dynamics(
     mass_props: dict[str, dict[str, Any]] = {}
     mass_summary: list[dict[str, Any]] = []
     for k, shp in shapes.items():
-        raw = shp.wrapped if hasattr(shp, "wrapped") else shp
-        rho, mat_source = _resolve_density_kg_m3(k, meta_by_key.get(k), density_overrides)
-        mp = compute_brep_mass_properties(raw, rho)
-        mp["material_source"] = mat_source
+        if mass_props_cache is not None and k in mass_props_cache:
+            mp = mass_props_cache[k]
+            mat_source = mp.get("material_source", "aluminum (default)")
+        else:
+            raw = shp.wrapped if hasattr(shp, "wrapped") else shp
+            rho, mat_source = _resolve_density_kg_m3(k, meta_by_key.get(k), density_overrides)
+            mp = compute_brep_mass_properties(raw, rho)
+            mp["material_source"] = mat_source
+            if mass_props_cache is not None:
+                mass_props_cache[k] = mp
         mass_props[k] = mp
         mass_summary.append(
             {
@@ -305,6 +359,7 @@ def run_dynamics(
             gravity_m_s2,
             external_torque_nm=ext_torque_nm,
             loop_joints=set(model.loop_joints),
+            passive_joints=passive_joints,
         )
         # Power estimate at constant operating RPM: P = |tau| * |omega|
         power_w = abs(loads["drive_torque_nm"]) * abs(omega_rad_s) if joint["kind"] == "revolute" else 0.0

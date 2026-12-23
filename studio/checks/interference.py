@@ -878,20 +878,54 @@ def run_inspection():
                 i for i, j in enumerate(joints) if j.get("kind") in ("revolute", "slider")
             ]
 
+        shared_coal_metas: dict | None = None
+        if dmu_spec.get("sweep") or dmu_spec.get("disassembly"):
+            from studio.checks.swept_dmu import build_coal_bvh
+
+            save(
+                "state.json",
+                {
+                    "phase": "dmu",
+                    "stage": "prepare",
+                    "fraction": 0.05,
+                    "detail": f"正在准备 {len(shapes)} 个零件的碰撞几何索引…",
+                },
+            )
+            shared_coal_metas = {
+                k: build_coal_bvh(s.wrapped if hasattr(s, "wrapped") else s)
+                for k, s in sorted(shapes.items())
+            }
+
         if dmu_spec.get("sweep") and assembly and joint_indices:
             from studio.checks.swept_dmu import run_swept_dmu
 
-            for j_idx in joint_indices:
+            total_j = len(joint_indices)
+            for idx_pos, j_idx in enumerate(joint_indices):
+                j_label = (joints[j_idx].get("label") if 0 <= j_idx < len(joints) else None) or f"#{j_idx}"
                 save(
                     "state.json",
                     {
                         "phase": "dmu",
                         "stage": "sweep",
                         "joint": j_idx,
-                        "detail": f"正在准备运动副 #{j_idx} 全行程扫掠…",
+                        "label": j_label,
+                        "fraction": round(idx_pos / max(1, total_j), 3),
+                        "detail": f"正在检查运动碰撞 ({idx_pos + 1}/{total_j})：{j_label}…",
                     },
                 )
                 try:
+                    def _sweep_cb(p: dict, _pos: int = idx_pos, _tot: int = total_j, _lbl: str = j_label) -> None:
+                        sub_frac = float(p.get("fraction") or 0.0)
+                        overall = (_pos + sub_frac) / max(1, _tot)
+                        save(
+                            "state.json",
+                            {
+                                **p,
+                                "fraction": round(overall, 3),
+                                "detail": f"运动碰撞检查 ({_pos + 1}/{_tot}) · {_lbl} @ {p.get('value', 0)}{'°' if p.get('unit') == 'deg' else 'mm'}",
+                            },
+                        )
+
                     sw = run_swept_dmu(
                         shapes,
                         assembly,
@@ -901,11 +935,12 @@ def run_inspection():
                         envelope=bool(dmu_spec.get("envelope", False)),
                         out_dir=out_dir,
                         dynamic_targets=dmu_spec.get("dynamic_targets") or [],
-                        progress_cb=lambda p: save("state.json", p),
+                        progress_cb=_sweep_cb,
+                        coal_metas=shared_coal_metas,
                     )
                     dmu_out["sweeps"].append(sw)
                 except Exception as exc:
-                    dmu_out["sweeps"].append({"joint": j_idx, "error": str(exc)[:240]})
+                    dmu_out["sweeps"].append({"joint": j_idx, "label": j_label, "error": str(exc)[:240]})
                     dmu_out["status"] = "partial"
 
         if dmu_spec.get("disassembly"):
@@ -916,27 +951,34 @@ def run_inspection():
                 {
                     "phase": "dmu",
                     "stage": "disassembly",
-                    "detail": "正在计算 DFA 多步可拆装顺序与抽离通道…",
+                    "fraction": 0.75,
+                    "detail": f"正在检查 {len(shapes)} 个零件的拆装顺序与抽离通道…",
                 },
             )
             dmu_out["disassembly"] = check_disassembly(
                 shapes,
                 assembly or None,
                 part_keys=dmu_spec.get("part_keys"),
+                coal_metas=shared_coal_metas,
             )
 
         if (dyn_cfg := dmu_spec.get("dynamics")) and assembly and joint_indices:
             from studio.assembly.dynamics import DEFAULT_GRAVITY_MM_S2, run_dynamics
 
             grav = tuple(float(x) for x in (dyn_cfg.get("gravity_mm_s2") or DEFAULT_GRAVITY_MM_S2))
-            for j_idx in joint_indices:
+            shared_mass_props: dict[str, dict] = {}
+            total_d = len(joint_indices)
+            for idx_pos, j_idx in enumerate(joint_indices):
+                j_label = (joints[j_idx].get("label") if 0 <= j_idx < len(joints) else None) or f"#{j_idx}"
                 save(
                     "state.json",
                     {
                         "phase": "dmu",
                         "stage": "dynamics",
                         "joint": j_idx,
-                        "detail": f"正在运行 Exudyn 多体动力学分析（运动副 #{j_idx}）…",
+                        "label": j_label,
+                        "fraction": round(0.8 + 0.2 * (idx_pos / max(1, total_d)), 3),
+                        "detail": f"正在计算驱动力矩 ({idx_pos + 1}/{total_d})：{j_label}…",
                     },
                 )
                 try:
@@ -950,10 +992,11 @@ def run_inspection():
                         rpm=float(dyn_cfg.get("rpm") or 0.0),
                         external_torque_nmm=float(dyn_cfg.get("external_torque_nmm") or 0.0),
                         samples=int(dyn_cfg.get("samples") or 17),
+                        mass_props_cache=shared_mass_props,
                     )
                     dmu_out["dynamics"].append(dyn)
                 except Exception as exc:
-                    dmu_out["dynamics"].append({"joint": j_idx, "error": str(exc)[:240]})
+                    dmu_out["dynamics"].append({"joint": j_idx, "label": j_label, "error": str(exc)[:240]})
                     dmu_out["status"] = "partial"
 
         if invalid:

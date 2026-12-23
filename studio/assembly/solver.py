@@ -591,10 +591,16 @@ class KinematicChainModel:
         q_free: np.ndarray,
         driver_value: float,
         part_radii: dict[str, float],
+        *,
+        part_centers: dict[str, np.ndarray] | None = None,
+        poses: dict[str, np.ndarray] | None = None,
     ) -> dict[str, float]:
         """Compute instantaneous linear speed upper bound (mm per unit driver) for each part.
 
         Uses exact implicit function theorem dq_free/dq_drv = -J_free^+ J_drv and part pose Jacobians.
+        When `part_centers` (zero-pose bounding-sphere centers) and `poses` are supplied, evaluates
+        the tight rigid-body bound ||v_origin + omega x (R c_0)|| + ||omega|| * r_local, avoiding
+        lever-arm inflation for parts far from the world origin.
         """
         dq_comb = np.zeros(self.n_free + 1, dtype=np.float64)
         dq_comb[-1] = 1.0
@@ -611,7 +617,12 @@ class KinematicChainModel:
             v_lin = np.asarray(dp_dq, dtype=np.float64) @ dq_comb
             w_ang = np.asarray(dw_dq, dtype=np.float64) @ dq_comb
             radius = float(part_radii.get(k, 100.0))
-            speed = float(np.linalg.norm(v_lin) + np.linalg.norm(w_ang) * radius)
+            if part_centers is not None and poses is not None and k in part_centers and k in poses:
+                rc0 = poses[k][:3, :3] @ part_centers[k]
+                v_center = v_lin + np.cross(w_ang, rc0)
+                speed = float(np.linalg.norm(v_center) + np.linalg.norm(w_ang) * radius)
+            else:
+                speed = float(np.linalg.norm(v_lin) + np.linalg.norm(w_ang) * radius)
             speeds[k] = speed if isfinite(speed) else 0.0
         return speeds
 

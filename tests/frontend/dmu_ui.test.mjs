@@ -250,3 +250,86 @@ test('ChecksPanel renders live DMU progress with cancel button and multi-step DF
   assert.match(seqHtml, /data-dmu-dfa-sequence=""/)
   assert.match(seqHtml, /① 上盖 → ② 内芯/)
 })
+
+test('AssemblyPanel renders inline live DMU progress bar and completed summary card', async () => {
+  const { JointIcon } = await loadTsx('web/assembly/JointIcon.tsx')
+  const typesMod = await loadTsx('web/shared/types.ts')
+  const { AssemblyPanel } = await loadTsx('web/assembly/assembly.tsx', {
+    '../shared/types': typesMod,
+    '../shared/PrecisionUI': { VernierSlider: () => null },
+    './JointIcon': { JointIcon },
+    './dmuTypes': dmuTypes,
+    './assembly.css': {},
+  })
+  const noop = () => {}
+  const baseProps = {
+    project: 'p1',
+    version: 'v1',
+    parts: [
+      { key: 'a', label: '底座', color: '#888', box: [0, 0, 0, 10, 10, 10], role: 'solid' },
+      { key: 'b', label: '摆臂', color: '#888', box: [0, 0, 10, 10, 10, 20], role: 'solid' },
+    ],
+    assembly: {
+      grounded: ['a'],
+      joints: [{ a: 'a', b: 'b', kind: 'revolute', label: 'J1_腰座回转', limits: [-90, 90] }],
+      constraints: [],
+      issues: [],
+      unlinked: [],
+    },
+    members: new Set(),
+    active: null,
+    inspect: noop,
+    disabled: false,
+    onRunDmu: noop,
+    onCancelDmu: noop,
+    onOpenDmuReport: noop,
+  }
+
+  const runningHtml = renderToStaticMarkup(
+    React.createElement(AssemblyPanel, {
+      ...baseProps,
+      dmuRunning: true,
+      dmuReport: {
+        status: 'running',
+        progress: { stage: 'sweep', detail: '运动碰撞检查 (1/8) · J1_腰座回转 @ 30°', fraction: 0.42 },
+      },
+    }),
+  )
+  assert.match(runningHtml, /data-dmu-live-progress=""/)
+  assert.match(runningHtml, /运动碰撞检查 \(1\/8\)/)
+  assert.match(runningHtml, /42%/)
+
+  const doneHtml = renderToStaticMarkup(
+    React.createElement(AssemblyPanel, {
+      ...baseProps,
+      dmuRunning: false,
+      dmuReport: {
+        status: 'done',
+        sweeps: [
+          {
+            joint: 0,
+            kind: 'revolute',
+            label: 'J1_腰座回转',
+            limits: [-90, 90],
+            unit: 'deg',
+            samples_count: 20,
+            has_collision: false,
+            min_clearance_mm: 4.5,
+            min_clearance_at: 0,
+            min_clearance_pair: ['a', 'b'],
+            hard_stops: [],
+            overlap_meshes: [],
+            envelope_mesh: null,
+            max_pos_residual_mm: 0,
+            max_rot_residual_rad: 0,
+            spectrum: [],
+          },
+        ],
+        dynamics: [],
+      },
+    }),
+  )
+  assert.match(doneHtml, /data-dmu-summary-card=""/)
+  assert.match(doneHtml, /1 个运动副无碰撞/)
+  assert.match(doneHtml, /查看报告/)
+})
