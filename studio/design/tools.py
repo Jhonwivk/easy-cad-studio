@@ -24,6 +24,7 @@ from studio.assembly.relations import drive as solve_drive
 from studio.assembly.solver import solve_multi_pose
 from studio.checks.review import prepare_targets
 from studio.design.memory import list_memories, search_memories
+from studio.design.playbooks import get_playbook, list_playbooks
 from studio.geometry.materials import MATERIAL_PRESET_LIST
 from studio.geometry.measure import angle_between, axis_distance, enclosed_area, minimum_distance
 from studio.geometry.project_graph import (
@@ -106,17 +107,39 @@ TOOL_SPECS: dict[str, dict] = {
         "example": "easycad drive --joint 0 --sweep --steps 11 --clearance stop_block:rocker_arm",
     },
     "render": {
-        "summary": "渲染当前几何的多视角正交/等轴测 PNG 图片到工作目录，用于视觉自检形态与干涉。",
-        "usage": "easycad render [--views iso,front,right,top] [--parts k1,k2] [--overlaps] [--out preview.png]",
+        "summary": "渲染当前几何的多视角正交/等轴测 PNG 图片到工作目录并内联推送至思考流，支持局部聚焦放大与周边半透明虚化。",
+        "usage": "easycad render [--views iso,front,right,top] [--parts k1,k2] [--focus KEY|mate:N] [--ghost-others] [--overlaps] [--out preview.png]",
         "args": {
             "--views": f"逗号分隔的 1-4 个视角，可选: {', '.join(VIEWS)}",
             "--parts": "逗号分隔的零件 key 子集；省略时渲染全部零件",
+            "--focus": "可选；聚焦放大目标（零件 key、逗号分隔多 key 或 mate:N / joint:N）",
+            "--ghost-others": "配合 --focus 使用，将其余零件虚化保留上下文",
             "--overlaps": "若最近一次 check 检出重叠，红色高亮叠加重叠实体",
             "--out": "输出到工作目录的 PNG 文件名（默认 preview.png）",
         },
         "units": "比例尺 mm，像素 px",
-        "output": "revision, path, views, parts, overlaps_highlighted, width, height, bounds_mm",
-        "example": "easycad render --views iso,front,top --overlaps --out check.png",
+        "output": "revision, path, image_url, views, parts, focus, ghost_others, overlaps_highlighted, width, height, bounds_mm",
+        "example": "easycad render --views iso,front --focus l_knuckle --ghost-others --out focus.png",
+    },
+    "probe": {
+        "summary": "在隔离沙箱中运行独立几何微探针脚本（验证扫掠/放样/圆角/Connector 等），不创建版本或修改当前模型。",
+        "usage": "easycad probe SCRIPT.py",
+        "args": {
+            "SCRIPT.py": "工作目录内的 Python 探测脚本文件名（可赋值 RESULT 返回结构化证据）",
+        },
+        "units": "mm / deg",
+        "output": "stdout, result",
+        "example": "easycad probe test_fillet.py",
+    },
+    "guidance": {
+        "summary": "按需查阅通用复杂装配与工程建模最佳实践指南（模块化结构、Mate Connector、复杂实体、四层核验、DMU 闭环）。",
+        "usage": "easycad guidance [skeleton|mates|complex_solids|assembly_audit|dmu_loop]",
+        "args": {
+            "TOPIC": "可选主题名；省略时列出全部可用指南主题与摘要",
+        },
+        "units": "无",
+        "output": "topics 列表或单主题完整指南 body",
+        "example": "easycad guidance mates",
     },
     "sim": {
         "summary": "在隔离沙箱中自由运行自定义工程仿真脚本（直接调用 build123d/OCP/casadi/coal/exudyn/scipy/numpy），并可选通过 publish_dmu() / save_dmu_mesh() 将结果曲线与三维包络挂回工作台展示。",
@@ -325,6 +348,7 @@ def parse_args(argv):
         if tok in (
             "--force",
             "--overlaps",
+            "--ghost-others",
             "--sweep",
             "--graceful",
             "--diagnose",
@@ -1529,6 +1553,8 @@ class ToolSession:
         *,
         views: str | list[str] | None = None,
         parts: str | list[str] | None = None,
+        focus: str | list[str] | None = None,
+        ghost_others: bool = False,
         overlaps: bool = False,
         out: str = "preview.png",
     ) -> dict:
@@ -1552,24 +1578,113 @@ class ToolSession:
             overlap_files = list(getattr(self, "_last_overlap_meshes", []))
 
         geo = _geometry_dir(self.root, ident)
+        work_png = self.work / out
         info = render_views(
             geo,
             report,
-            self.work / out,
+            work_png,
             views=view_list,
             part_keys=part_list,
             overlap_files=overlap_files,
+            focus=focus,
+            ghost_others=ghost_others,
         )
+        served_name = f"view-{out}"
+        served_path = self.root / ident / served_name
+        served_path.parent.mkdir(parents=True, exist_ok=True)
+        served_tmp = served_path.with_suffix(".png.tmp")
+        served_tmp.write_bytes(work_png.read_bytes())
+        os.replace(served_tmp, served_path)
+        image_url = f"/geometry/{ident}/{served_name}"
+
+        focus_desc = f" · 聚焦 {focus}" if focus else ""
+        caption = f"{' / '.join(view_list)}{focus_desc}"
         self.progress(
             step={
                 "id": self._next_step_id("render"),
                 "kind": "render",
                 "title": "渲染多视角视觉自检图",
-                "detail": f"{'/'.join(view_list)} → {out}",
+                "detail": f"{'/'.join(view_list)}{focus_desc} → {out}",
                 "state": "done",
+            },
+            thinking_entry={
+                "id": self._next_step_id("think-view"),
+                "title": "视觉检查模型视图",
+                "text": caption,
+                "active": False,
+                "group_key": "render",
+                "images": [{"url": image_url, "caption": caption}],
+            },
+        )
+        result = {"revision": ident, **info, "image_url": image_url}
+        if focus is not None:
+            result["focus"] = focus
+        return result
+
+    def probe(self, *, script: str) -> dict:
+        """Execute an isolated geometry micro-probe script in SandboxRunner without touching revisions."""
+        clean = str(script or "").strip()
+        if not clean or "/" in clean or "\\" in clean or not clean.endswith(".py"):
+            raise ValueError("probe 脚本必须是工作目录内的普通 .py 文件名")
+        script_path = self.work / clean
+        if script_path.is_symlink() or not script_path.is_file():
+            raise ValueError(f"找不到探测脚本: {clean}")
+        if script_path.stat().st_size > 300_000:
+            raise ValueError("探测脚本过大")
+        source = script_path.read_text(encoding="utf-8")
+        compile(source, clean, "exec")
+
+        out = Path(self._scratch.name) / f"probe-{uuid4().hex[:10]}"
+        res = SandboxRunner().run(
+            "",
+            out,
+            self.stop,
+            inspection=({}, {"targets": [], "probe": {"name": clean, "source": source}}),
+        )
+        self.progress(
+            step={
+                "id": self._next_step_id("probe"),
+                "kind": "tool",
+                "title": "沙箱几何微探针验证",
+                "detail": clean,
+                "state": "done",
+            },
+            thinking_entry={
+                "id": self._next_step_id("think-probe"),
+                "title": "在几何内核中验证局部构造",
+                "text": clean,
+                "active": False,
+                "group_key": "probe",
+            },
+        )
+        return {"script": clean, "stdout": res.get("stdout") or "", "result": res.get("result")}
+
+    def guidance(self, *, topic: str | None = None) -> dict:
+        """Return on-demand modeling playbook list or a specific engineering topic."""
+        clean = str(topic or "").strip()
+        if not clean:
+            topics = list_playbooks()
+            self.progress(
+                thinking_entry={
+                    "id": self._next_step_id("think-guide"),
+                    "title": "查阅建模工程指南",
+                    "text": " · ".join(t["topic"] for t in topics),
+                    "active": False,
+                    "group_key": "guidance",
+                }
+            )
+            return {"topics": topics}
+        doc = get_playbook(clean)
+        self.progress(
+            thinking_entry={
+                "id": self._next_step_id("think-guide"),
+                "title": "查阅建模工程指南",
+                "text": f"{doc['topic']} · {doc['title']}",
+                "active": False,
+                "group_key": "guidance",
             }
         )
-        return {"revision": ident, **info}
+        return doc
 
     def memory(
         self,
@@ -1816,10 +1931,20 @@ class ToolSession:
                 **self.render(
                     views=params.get("views"),
                     parts=params.get("parts"),
+                    focus=params.get("focus"),
+                    ghost_others=bool(params.get("ghost-others", False)),
                     overlaps=bool(params.get("overlaps", False)),
                     out=str(params.get("out", "preview.png")),
                 ),
             }
+        if cmd == "probe":
+            targets = params.get("targets") or []
+            script_name = str(params.get("script") or (targets[0] if targets else "")).strip()
+            return {"ok": True, **self.probe(script=script_name)}
+        if cmd == "guidance":
+            targets = params.get("targets") or []
+            topic = str(params.get("topic") or (targets[0] if targets else "")).strip() or None
+            return {"ok": True, **self.guidance(topic=topic)}
         if cmd == "sim":
             targets = params.get("targets") or []
             script_name = str(params.get("script") or (targets[0] if targets else "")).strip()

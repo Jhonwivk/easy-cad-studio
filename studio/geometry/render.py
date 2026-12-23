@@ -258,6 +258,43 @@ def _render_panel(
     return img
 
 
+def _ghost_rgb(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Blend non-focus parts strongly toward neutral light background for visual clarity."""
+    bg = (232, 236, 241)
+    alpha = 0.24
+    return (
+        int(round(rgb[0] * alpha + bg[0] * (1.0 - alpha))),
+        int(round(rgb[1] * alpha + bg[1] * (1.0 - alpha))),
+        int(round(rgb[2] * alpha + bg[2] * (1.0 - alpha))),
+    )
+
+
+def _resolve_focus_keys(focus: str | list[str] | None, report: dict) -> list[str]:
+    if not focus:
+        return []
+    raw_tokens = [t.strip() for t in focus.split(",") if t.strip()] if isinstance(focus, str) else [str(t).strip() for t in focus if str(t).strip()]
+    resolved: list[str] = []
+    valid = {p["key"] for p in report.get("parts") or []}
+    joints = (report.get("assembly") or {}).get("joints") or []
+    mate_specs = report.get("mate_specs") or []
+    for tok in raw_tokens:
+        if tok.lower().startswith("mate:") or tok.lower().startswith("joint:"):
+            idx = int(tok.split(":", 1)[1])
+            src = mate_specs if tok.lower().startswith("mate:") and idx < len(mate_specs) else joints
+            if not 0 <= idx < len(src):
+                raise ValueError(f"找不到聚焦索引: {tok}")
+            link = src[idx]
+            for end in (link.get("a"), link.get("b")):
+                if end in valid and end not in resolved:
+                    resolved.append(end)
+        else:
+            if tok not in valid:
+                raise ValueError(f"找不到聚焦零件 {tok}；可用零件: {', '.join(sorted(valid))}")
+            if tok not in resolved:
+                resolved.append(tok)
+    return resolved
+
+
 def render_views(
     geometry_dir: Path,
     report: dict,
@@ -266,8 +303,10 @@ def render_views(
     views: list[str] | tuple[str, ...] = DEFAULT_VIEWS,
     part_keys: list[str] | None = None,
     overlap_files: list[Path] | None = None,
+    focus: str | list[str] | None = None,
+    ghost_others: bool = False,
 ) -> dict:
-    """Render 1 to 4 views of the indexed geometry to a PNG file."""
+    """Render 1 to 4 views of the indexed geometry to a PNG file (optionally zoomed & ghosted)."""
     selected_views = list(views or DEFAULT_VIEWS)
     if not selected_views or len(selected_views) > 4:
         raise ValueError("views 需包含 1 到 4 个视角")
@@ -275,26 +314,47 @@ def render_views(
     if invalid_views:
         raise ValueError(f"不支持的视角: {', '.join(invalid_views)}；可选: {', '.join(VIEWS)}")
 
-    parts = report.get("parts") or []
+    all_parts = report.get("parts") or []
+    focus_keys = _resolve_focus_keys(focus, report)
+    focus_set = set(focus_keys)
     if part_keys is not None:
-        wanted = set(part_keys)
-        parts = [p for p in parts if p["key"] in wanted]
+        wanted = set(part_keys) | focus_set
+        parts = [p for p in all_parts if p["key"] in wanted]
+    elif focus_set and not ghost_others:
+        parts = [p for p in all_parts if p["key"] in focus_set]
+    else:
+        parts = list(all_parts)
     if not parts:
         raise ValueError("没有可渲染的零件")
 
     meshes = []
     lo_all, hi_all = [], []
+    lo_focus, hi_focus = [], []
     rendered_parts = []
-    for part in parts:
+    # Put ghosted parts first, focus parts last so focused geometry is crisp in the painter order
+    ordered_parts = (
+        [p for p in parts if p["key"] not in focus_set] + [p for p in parts if p["key"] in focus_set]
+        if (focus_set and ghost_others)
+        else parts
+    )
+    for part in ordered_parts:
         mesh_file = geometry_dir / f"p-{part['key']}.json"
         if not mesh_file.is_file():
             continue
         verts, tris, _ = _load_mesh(mesh_file)
         if len(verts) == 0:
             continue
-        meshes.append((verts, tris, _hex_rgb(part.get("color"))))
-        lo_all.append(verts.min(axis=0))
-        hi_all.append(verts.max(axis=0))
+        rgb = _hex_rgb(part.get("color"))
+        if focus_set and ghost_others and part["key"] not in focus_set:
+            rgb = _ghost_rgb(rgb)
+        meshes.append((verts, tris, rgb))
+        vmin = verts.min(axis=0)
+        vmax = verts.max(axis=0)
+        lo_all.append(vmin)
+        hi_all.append(vmax)
+        if part["key"] in focus_set:
+            lo_focus.append(vmin)
+            hi_focus.append(vmax)
         rendered_parts.append(part["key"])
 
     if not meshes:
@@ -307,8 +367,15 @@ def render_views(
             if len(verts):
                 overlaps.append((verts, tris, edges))
 
-    bounds_min = np.min(np.stack(lo_all, axis=0), axis=0)
-    bounds_max = np.max(np.stack(hi_all, axis=0), axis=0)
+    if lo_focus:
+        bounds_min = np.min(np.stack(lo_focus, axis=0), axis=0)
+        bounds_max = np.max(np.stack(hi_focus, axis=0), axis=0)
+        pad = np.maximum((bounds_max - bounds_min) * 0.18, 2.0)
+        bounds_min = bounds_min - pad
+        bounds_max = bounds_max + pad
+    else:
+        bounds_min = np.min(np.stack(lo_all, axis=0), axis=0)
+        bounds_max = np.max(np.stack(hi_all, axis=0), axis=0)
 
     count = len(selected_views)
     if count == 1:
@@ -350,6 +417,8 @@ def render_views(
         "path": out_path.name,
         "views": selected_views,
         "parts": rendered_parts,
+        "focus": focus_keys if focus_keys else None,
+        "ghost_others": bool(ghost_others and focus_keys),
         "overlaps_highlighted": len(overlaps),
         "width": canvas.width,
         "height": canvas.height,

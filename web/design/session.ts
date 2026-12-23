@@ -38,6 +38,11 @@ export type ActionStep = {
   parts?: string[]
 }
 
+export type ThinkingImage = {
+  url: string
+  caption?: string
+}
+
 export type ThinkingEntry = {
   id: string
   title?: string
@@ -45,6 +50,8 @@ export type ThinkingEntry = {
   active?: boolean
   duration_ms?: number
   seq: number
+  group_key?: string
+  images?: ThinkingImage[]
 }
 
 export type MemoryItem = {

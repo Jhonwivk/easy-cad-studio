@@ -1314,3 +1314,82 @@
   color: var(--subtle);
   margin-left: auto;
 }
+
+.think-count-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+  background: var(--active);
+  color: var(--accent);
+  flex: none;
+}
+.think-thumbs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+}
+.think-thumb-btn {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-md);
+  background: var(--panel-solid);
+  text-align: left;
+  cursor: zoom-in;
+}
+.think-thumb-btn:hover {
+  border-color: var(--accent);
+}
+.think-thumb {
+  width: 100%;
+  height: auto;
+  border-radius: var(--r-sm);
+  display: block;
+}
+.think-thumb-caption {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.think-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(15, 20, 28, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.think-lightbox-card {
+  max-width: min(92vw, 1040px);
+  max-height: 90vh;
+  background: var(--panel-solid);
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-lg);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.think-lightbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--rule);
+  font-size: 12px;
+  font-weight: 550;
+}
+.think-lightbox-card img {
+  max-width: 100%;
+  max-height: calc(90vh - 42px);
+  object-fit: contain;
+  display: block;
+}

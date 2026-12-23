@@ -102,7 +102,7 @@ def design(project, request):
             final_thinking_entries = [
                 dict(e)
                 for e in (ws.job.get("thinking_entries") or [])
-                if isinstance(e, dict) and str(e.get("text") or "").strip()
+                if isinstance(e, dict) and (str(e.get("text") or "").strip() or e.get("images"))
             ]
             final_proposals = [
                 dict(p) for p in (ws.job.get("memory_proposals") or []) if isinstance(p, dict)

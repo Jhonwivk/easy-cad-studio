@@ -329,3 +329,44 @@ test('DesignPanel integrates ThinkingStream, proposal cards, and memory drawer t
   assert.ok(html.includes('正在执行步骤一检查'))
   assert.ok(html.includes('正在执行步骤二复核'))
 })
+
+test('ThinkingStream aggregates consecutive grouped entries (×N) and renders inline view thumbnails', () => {
+  const entries = [
+    {
+      id: 'g-1',
+      seq: 1,
+      title: '查阅建模工程指南',
+      text: 'skeleton · 模块化工程组织',
+      active: false,
+      group_key: 'guidance',
+      duration_ms: 120,
+    },
+    {
+      id: 'g-2',
+      seq: 2,
+      title: '查阅建模工程指南',
+      text: 'mates · Mate Connector 装配',
+      active: false,
+      group_key: 'guidance',
+      duration_ms: 80,
+    },
+    {
+      id: 'v-1',
+      seq: 3,
+      title: '视觉检查模型视图',
+      text: 'iso / front · 聚焦 knuckle',
+      active: false,
+      group_key: 'render',
+      images: [{ url: '/geometry/rev1/view-focus.png', caption: 'iso / front · 聚焦 knuckle' }],
+    },
+  ]
+
+  const html = renderToStaticMarkup(
+    React.createElement(ThinkingStream, { entries, hasReply: true }),
+  )
+
+  assert.ok(html.includes('data-thinking-count="2"'), '2 consecutive guidance entries should collapse into 1')
+  assert.ok(html.includes('×2'), 'collapsed guidance card should display ×2 badge')
+  assert.ok(html.includes('/geometry/rev1/view-focus.png'), 'inline verification thumbnail must render')
+  assert.ok(html.includes('think-thumb'), 'thumbnail image class must be present')
+})

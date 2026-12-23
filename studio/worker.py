@@ -22,6 +22,7 @@ def main():
         import exudyn  # noqa: F401
         import exudyn.utilities  # noqa: F401
 
+        import studio.assembly.connectors  # noqa: F401
         import studio.assembly.contact_graph  # noqa: F401
         import studio.assembly.disassembly  # noqa: F401
         import studio.assembly.dynamics  # noqa: F401

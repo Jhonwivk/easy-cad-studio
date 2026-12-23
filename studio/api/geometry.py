@@ -204,7 +204,9 @@ def geometry(ident: str, name: str):
             known = any(ident in ws.valid_project_versions(project) for project in ws.data["projects"].values())
         if not known or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", ident):
             raise HTTPException(404)
-    if re.fullmatch(r"check-[0-9a-f]{32}-x-\d+\.json", name):
+    if re.fullmatch(r"check-[0-9a-f]{32}-x-\d+\.json", name) or re.fullmatch(
+        r"view-[A-Za-z0-9][A-Za-z0-9._-]{0,60}\.png", name
+    ):
         path = ws.ROOT / ident / name
     elif re.fullmatch(r"model\.step|report\.json|p-[A-Za-z][A-Za-z0-9_-]{0,79}\.json|x-\d+\.json", name):
         path = mesh_path(ident, name)

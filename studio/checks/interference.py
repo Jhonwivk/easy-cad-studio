@@ -708,6 +708,38 @@ def run_inspection():
             shapes[key], boxes[key] = shape, box
         except Exception:
             invalid.append(key)
+    if probe_spec := spec.get("probe"):
+        import contextlib
+        import io
+
+        import build123d
+        import scipy
+
+        from studio.assembly.connectors import AssemblyBuilder, Connector, PartDef, define_part
+
+        ns: dict = {
+            "__name__": "__easycad_probe__",
+            "build123d": build123d,
+            "np": np,
+            "scipy": scipy,
+            "Connector": Connector,
+            "PartDef": PartDef,
+            "AssemblyBuilder": AssemblyBuilder,
+            "define_part": define_part,
+        }
+        buf = io.StringIO()
+        code_obj = compile(str(probe_spec.get("source") or ""), str(probe_spec.get("name") or "probe.py"), "exec")
+        with contextlib.redirect_stdout(buf):
+            exec(code_obj, ns)
+        res_val = ns.get("RESULT", ns.get("result"))
+        save(
+            "report.json",
+            {
+                "stdout": buf.getvalue()[-8000:],
+                "result": res_val,
+            },
+        )
+        return
     if sim_spec := spec.get("sim"):
         import contextlib
         import io
