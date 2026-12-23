@@ -39,9 +39,13 @@ export function ChecksPanel({
     dmu = model.dmu,
     e = model.exchange
   const pairs = c?.pairs?.filter((p) => p.state === 'overlap' || p.state === 'unknown') ?? []
+  const floatingParts = c?.floating_parts ?? []
+  const unclosedMates = c?.mate_closure?.filter((m) => !m.closed) ?? []
   const review = c?.recheck
   const warn =
     pairs.length > 0 ||
+    floatingParts.length > 0 ||
+    unclosedMates.length > 0 ||
     !!a?.issues.length ||
     !!c?.targets?.some((t) => t.met === false) ||
     c?.status === 'error' ||
@@ -109,6 +113,44 @@ export function ChecksPanel({
                   重新检查
                 </button>
               )}
+              {!!c.expected_overlaps?.length && (
+                <small>已豁免 {c.expected_overlaps.length} 对柔性件/允许过盈接触</small>
+              )}
+            </>
+          )}
+          {(floatingParts.length > 0 || unclosedMates.length > 0) && (
+            <>
+              <h4>连通与配合闭合</h4>
+              {floatingParts.map((f) => (
+                <button
+                  key={'float-' + f.key}
+                  className="finding fail"
+                  onClick={() => choose([f.key])}
+                >
+                  <span>
+                    <Crosshair />
+                    {label(f.key)} · {f.reason === 'isolated' ? '悬空孤立件' : '未连接至固定基准'}
+                  </span>
+                  {f.nearest_part && f.nearest_distance_mm != null && (
+                    <small>
+                      最近邻 {label(f.nearest_part)} ({number(f.nearest_distance_mm)} mm)
+                    </small>
+                  )}
+                </button>
+              ))}
+              {unclosedMates.map((m, idx) => (
+                <button
+                  key={`mate-${m.a}-${m.b}-${idx}`}
+                  className="finding fail"
+                  onClick={() => choose([m.a, m.b])}
+                >
+                  <span>
+                    <Crosshair />
+                    {m.label || `${label(m.a)} ↔ ${label(m.b)}`} · 未闭合
+                  </span>
+                  <small>{m.issue || `实测间隙 ${number(m.brep_gap_mm ?? 0)} mm`}</small>
+                </button>
+              ))}
             </>
           )}
           <h4>尺寸与间隙</h4>

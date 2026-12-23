@@ -99,6 +99,15 @@ def _proven_clear(shape_a: Compound, shape_b: Compound, meta_a: dict, meta_b: di
         prox = BRepExtrema_ShapeProximity(_PROX_TOL)
         if not (prox.LoadShape1(shape_a.wrapped) and prox.LoadShape2(shape_b.wrapped)):
             return False
+        if prox.ElementSet1().Size() == 0 or prox.ElementSet2().Size() == 0:
+            # Re-tessellate if an earlier OCCT boolean cleared cached face triangulations
+            BRepMesh_IncrementalMesh(shape_a.wrapped, _PROX_DEFL, False, 0.25, True)
+            BRepMesh_IncrementalMesh(shape_b.wrapped, _PROX_DEFL, False, 0.25, True)
+            prox = BRepExtrema_ShapeProximity(_PROX_TOL)
+            if not (prox.LoadShape1(shape_a.wrapped) and prox.LoadShape2(shape_b.wrapped)):
+                return False
+            if prox.ElementSet1().Size() == 0 or prox.ElementSet2().Size() == 0:
+                return False
         prox.Perform()
         n1 = prox.OverlapSubShapes1().Size()
         n2 = prox.OverlapSubShapes2().Size()
@@ -150,6 +159,10 @@ def inspect_pair(shapes, a, b, index, measure=False, *, write_mesh=True, clash_m
         op.SetArguments(args)
         op.SetTools(tools)
         op.Build()
+        if clash_meta is not None:
+            # BRepAlgoAPI_Common can clear cached face triangulations even in non-destructive mode
+            BRepMesh_IncrementalMesh(one.wrapped, _PROX_DEFL, False, 0.25, True)
+            BRepMesh_IncrementalMesh(two.wrapped, _PROX_DEFL, False, 0.25, True)
         if not op.IsDone() or op.Shape().IsNull():
             raise ValueError("实体求交未完成")
         common = Compound.cast(op.Shape())
@@ -164,7 +177,27 @@ def inspect_pair(shapes, a, b, index, measure=False, *, write_mesh=True, clash_m
         return dict(result, state="unknown", error=str(exc)[:160])
     if volume > VOLUME_EPS:
         box = common.bounding_box()
-        result.update(state="overlap", distance=0, bounds=[list(box.min), list(box.max)])
+        pen = [
+            round(float(box.max.X - box.min.X), 4),
+            round(float(box.max.Y - box.min.Y), 4),
+            round(float(box.max.Z - box.min.Z), 4),
+        ]
+        # Minimum-penetration separation vector (moving b by +separation_mm clears overlap)
+        ba = one.bounding_box()
+        bb = two.bounding_box()
+        ca = [0.5 * (ba.min.X + ba.max.X), 0.5 * (ba.min.Y + ba.max.Y), 0.5 * (ba.min.Z + ba.max.Z)]
+        cb = [0.5 * (bb.min.X + bb.max.X), 0.5 * (bb.min.Y + bb.max.Y), 0.5 * (bb.min.Z + bb.max.Z)]
+        min_axis = int(np.argmin(pen))
+        sign = 1.0 if cb[min_axis] >= ca[min_axis] else -1.0
+        sep = [0.0, 0.0, 0.0]
+        sep[min_axis] = round(sign * pen[min_axis], 4)
+        result.update(
+            state="overlap",
+            distance=0,
+            bounds=[list(box.min), list(box.max)],
+            penetration_mm=pen,
+            separation_mm=sep,
+        )
         if write_mesh:
             try:
                 filename = f"x-{index}.json"
@@ -296,6 +329,213 @@ def _transform_shape(shape, flat_matrix: list[float]):
     return Compound.cast(moved), True
 
 
+def _allow_pair_set(raw_allow: list | None) -> set[tuple[str, str]]:
+    out: set[tuple[str, str]] = set()
+    for pair in raw_allow or []:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            a, b = str(pair[0]), str(pair[1])
+            if a and b and a != b:
+                out.add(tuple(sorted((a, b))))
+    return out
+
+
+def _expected_overlap_reason(
+    a: str,
+    b: str,
+    part_roles: dict[str, str],
+    allow_pairs: set[tuple[str, str]],
+) -> str | None:
+    if part_roles.get(a) == "flexible" or part_roles.get(b) == "flexible":
+        return "flexible"
+    if tuple(sorted((a, b))) in allow_pairs:
+        return "allowed"
+    return None
+
+
+def _box_gap_lower_bound(ba: tuple[float, ...], bb: tuple[float, ...]) -> float:
+    dx = max(0.0, ba[0] - bb[3], bb[0] - ba[3])
+    dy = max(0.0, ba[1] - bb[4], bb[1] - ba[4])
+    dz = max(0.0, ba[2] - bb[5], bb[2] - ba[5])
+    return float(np.sqrt(dx * dx + dy * dy + dz * dz))
+
+
+def _check_floating_parts(
+    shapes: dict[str, Compound],
+    aabb_bounds: dict[str, tuple[float, ...]],
+    assembly: dict | None,
+    contact_edges: set[tuple[str, str]],
+    *,
+    contact_tol_mm: float = 0.5,
+) -> list[dict]:
+    """L2 spatial connectivity audit: detect isolated or ungrounded floating parts."""
+    keys = sorted(shapes)
+    if len(keys) <= 1:
+        return []
+    adj: dict[str, set[str]] = {k: set() for k in keys}
+    for a, b in contact_edges:
+        if a in adj and b in adj:
+            adj[a].add(b)
+            adj[b].add(a)
+    if isinstance(assembly, dict):
+        for j in assembly.get("joints") or []:
+            a, b = j.get("a"), j.get("b")
+            if a in adj and b in adj:
+                adj[a].add(b)
+                adj[b].add(a)
+        for c in assembly.get("constraints") or []:
+            a, b = c.get("a"), c.get("b")
+            if a in adj and b in adj:
+                adj[a].add(b)
+                adj[b].add(a)
+    # Also check near-touching pairs (AABB gap <= contact_tol_mm) not yet linked
+    for a, b in combinations(keys, 2):
+        if b in adj[a]:
+            continue
+        if _box_gap_lower_bound(aabb_bounds[a], aabb_bounds[b]) > contact_tol_mm + 0.05:
+            continue
+        try:
+            d = float(minimum_distance_shapes(shapes[a].wrapped, shapes[b].wrapped)["distance"])
+            if isfinite(d) and d <= contact_tol_mm:
+                adj[a].add(b)
+                adj[b].add(a)
+        except Exception:
+            continue
+
+    grounded = [
+        k for k in ((assembly or {}).get("grounded") or []) if isinstance(k, str) and k in adj
+    ]
+    flagged: list[tuple[str, str]] = []
+    if grounded:
+        visited = set(grounded)
+        queue = list(grounded)
+        while queue:
+            cur = queue.pop(0)
+            for nb in adj[cur]:
+                if nb not in visited:
+                    visited.add(nb)
+                    queue.append(nb)
+        for k in keys:
+            if k not in visited:
+                reason = "isolated" if not adj[k] else "ungrounded_component"
+                flagged.append((k, reason))
+    else:
+        for k in keys:
+            if not adj[k]:
+                flagged.append((k, "isolated"))
+
+    results: list[dict] = []
+    for k, reason in flagged:
+        # Find nearest other part by AABB lower bound first, then exact OCCT distance
+        others = sorted(
+            (o for o in keys if o != k),
+            key=lambda o: _box_gap_lower_bound(aabb_bounds[k], aabb_bounds[o]),
+        )
+        nearest_key = None
+        nearest_dist = float("inf")
+        for o in others[:8]:
+            lb = _box_gap_lower_bound(aabb_bounds[k], aabb_bounds[o])
+            if lb >= nearest_dist:
+                break
+            try:
+                d = float(minimum_distance_shapes(shapes[k].wrapped, shapes[o].wrapped)["distance"])
+                if isfinite(d) and d < nearest_dist:
+                    nearest_dist = d
+                    nearest_key = o
+            except Exception:
+                continue
+        results.append(
+            {
+                "key": k,
+                "reason": reason,
+                "nearest_part": nearest_key,
+                "nearest_distance_mm": round(nearest_dist, 4) if isfinite(nearest_dist) else None,
+            }
+        )
+    return results
+
+
+def _check_mate_closure(
+    shapes: dict[str, Compound],
+    assembly: dict | None,
+    mate_specs: list[dict] | None,
+    *,
+    gap_tol_mm: float = 0.5,
+) -> list[dict]:
+    """L3 mate closure audit: verify declared mates & joints actually touch/align in B-Rep."""
+    records: list[dict] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    def _eval_link(
+        a: str,
+        b: str,
+        kind: str,
+        label: str,
+        pos_err: float = 0.0,
+        ang_err: float = 0.0,
+        offset_mm: float = 0.0,
+    ) -> dict:
+        brep_gap: float | None = None
+        if a in shapes and b in shapes:
+            try:
+                d = float(minimum_distance_shapes(shapes[a].wrapped, shapes[b].wrapped)["distance"])
+                brep_gap = round(d, 4) if isfinite(d) else None
+            except Exception:
+                brep_gap = None
+        issues: list[str] = []
+        if pos_err > 0.05:
+            issues.append(f"基准点错位 {pos_err:.3f} mm")
+        if ang_err > 0.2:
+            issues.append(f"轴向偏角 {ang_err:.2f}°")
+        if brep_gap is None:
+            issues.append("缺少有效实体无法核验贴合")
+        elif abs(offset_mm) <= 1e-4 and brep_gap > gap_tol_mm:
+            issues.append(f"声称配合的两零件实际相距 {brep_gap:.2f} mm")
+        return {
+            "a": a,
+            "b": b,
+            "kind": kind,
+            "label": label,
+            "pos_error_mm": round(pos_err, 5),
+            "angle_error_deg": round(ang_err, 4),
+            "offset_mm": round(offset_mm, 4),
+            "brep_gap_mm": brep_gap,
+            "closed": len(issues) == 0,
+            "issue": "；".join(issues) if issues else None,
+        }
+
+    for ms in mate_specs or []:
+        a, b = str(ms.get("a") or ""), str(ms.get("b") or "")
+        if not a or not b:
+            continue
+        seen_pairs.add(tuple(sorted((a, b))))
+        records.append(
+            _eval_link(
+                a,
+                b,
+                str(ms.get("kind") or "rigid"),
+                str(ms.get("label") or f"{a}-{b}"),
+                pos_err=float(ms.get("pos_error_mm") or 0.0),
+                ang_err=float(ms.get("angle_error_deg") or 0.0),
+                offset_mm=float(ms.get("offset_mm") or 0.0),
+            )
+        )
+
+    for j in (assembly or {}).get("joints") or []:
+        a, b = str(j.get("a") or ""), str(j.get("b") or "")
+        if not a or not b or tuple(sorted((a, b))) in seen_pairs:
+            continue
+        seen_pairs.add(tuple(sorted((a, b))))
+        records.append(
+            _eval_link(
+                a,
+                b,
+                str(j.get("kind") or "rigid"),
+                str(j.get("label") or f"{a}-{b}"),
+            )
+        )
+    return records
+
+
 def sweep_interference(
     shapes: dict,
     assembly: dict,
@@ -303,6 +543,8 @@ def sweep_interference(
     *,
     steps: int = 5,
     clearance_pairs: list[tuple[str, str]] | None = None,
+    part_roles: dict[str, str] | None = None,
+    allow_interference: list | None = None,
 ) -> dict:
     """Sample rigid poses along a 1-DOF joint's limits and detect swept collisions and optional clearances."""
     if not assembly or assembly.get("issues"):
@@ -327,6 +569,8 @@ def sweep_interference(
             tracked_pairs.append((a, b))
 
     keys = sorted(shapes)
+    roles_map = part_roles or {}
+    allow_pairs = _allow_pair_set(allow_interference)
     unit = "deg" if joint.get("kind") == "revolute" else "mm"
     samples = []
     any_collision = False
@@ -364,6 +608,8 @@ def sweep_interference(
                 posed_shapes, a, b, len(overlaps), measure=False, write_mesh=False, clash_meta=posed_meta
             )
             if pair.get("state") == "overlap":
+                if _expected_overlap_reason(a, b, roles_map, allow_pairs) is not None:
+                    continue
                 overlap_set.add(tuple(sorted((a, b))))
                 overlaps.append(
                     {
@@ -371,6 +617,8 @@ def sweep_interference(
                         "b": b,
                         "overlap_mm3": round(pair["overlap"], 6),
                         "bounds_mm": pair.get("bounds"),
+                        "penetration_mm": pair.get("penetration_mm"),
+                        "separation_mm": pair.get("separation_mm"),
                     }
                 )
             elif pair.get("state") == "unknown":
@@ -649,6 +897,8 @@ def run_inspection():
             int(sweep_spec["joint"]),
             steps=int(sweep_spec.get("steps", 5)),
             clearance_pairs=sweep_spec.get("clearance_pairs"),
+            part_roles=spec.get("part_roles"),
+            allow_interference=spec.get("allow_interference"),
         )
         result["invalid"] = invalid
         if invalid:
@@ -656,6 +906,8 @@ def run_inspection():
         save("report.json", result)
         return
     focus = spec.get("focus")
+    part_roles = {str(k): str(v) for k, v in (spec.get("part_roles") or {}).items()}
+    allow_pairs = _allow_pair_set(spec.get("allow_interference"))
     requested = {
         tuple(sorted(row["keys"]))
         for row in spec["targets"]
@@ -665,8 +917,21 @@ def run_inspection():
     if focus:
         requested.add(tuple(sorted(focus)))
     total = len(keys) * (len(keys) - 1) // 2
-    report = dict(total=total, excluded=0, tested=0, unknown=0, pairs=[], invalid=invalid, targets=[])
+    report = dict(
+        total=total,
+        excluded=0,
+        tested=0,
+        unknown=0,
+        pairs=[],
+        expected_overlaps=[],
+        floating_parts=[],
+        mate_closure=[],
+        invalid=invalid,
+        targets=[],
+    )
     clash_meta = {k: _prepare_clash_meta(shp) for k, shp in shapes.items()}
+    aabb_bounds = {k: _aabb_tuple(shp.wrapped)[1] for k, shp in shapes.items()}
+    contact_edges: set[tuple[str, str]] = set()
     measured = {}
     last_emit = time.monotonic()
     overlap_cnt = 0
@@ -683,12 +948,25 @@ def run_inspection():
             report["unknown"] += 1
         else:
             report["tested"] += 1
-        if pair["state"] == "overlap":
-            overlap_cnt += 1
-        if key in requested:
-            measured[key] = pair
-        if pair["state"] in ("unknown", "overlap") or key in requested:
-            report["pairs"].append(pair)
+        if pair["state"] in ("overlap", "touch"):
+            contact_edges.add(key)
+        expected_reason = (
+            _expected_overlap_reason(a, b, part_roles, allow_pairs) if pair["state"] == "overlap" else None
+        )
+        if expected_reason is not None:
+            exp_entry = dict(pair, state="expected_overlap", reason=expected_reason)
+            exp_entry.pop("mesh", None)
+            report["expected_overlaps"].append(exp_entry)
+            if key in requested:
+                measured[key] = exp_entry
+                report["pairs"].append(exp_entry)
+        else:
+            if pair["state"] == "overlap":
+                overlap_cnt += 1
+            if key in requested:
+                measured[key] = pair
+            if pair["state"] in ("unknown", "overlap") or key in requested:
+                report["pairs"].append(pair)
         now = time.monotonic()
         if now - last_emit >= 0.25:
             last_emit = now
@@ -703,6 +981,17 @@ def run_inspection():
                     "overlaps": overlap_cnt,
                 },
             )
+    report["floating_parts"] = _check_floating_parts(
+        shapes,
+        aabb_bounds,
+        spec.get("assembly"),
+        contact_edges,
+    )
+    report["mate_closure"] = _check_mate_closure(
+        shapes,
+        spec.get("assembly"),
+        spec.get("mate_specs"),
+    )
     report["targets"] = evaluate_targets(
         shapes,
         spec["targets"],

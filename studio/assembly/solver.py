@@ -197,21 +197,37 @@ def _coupling_residual_sx(
 class KinematicChainModel:
     """Compiled CasADi symbolic kinematics + analytical Jacobian for a connected assembly chain."""
 
-    def __init__(self, assembly: dict, driver_index: int | None = None) -> None:
+    def __init__(
+        self,
+        assembly: dict,
+        driver_index: int | None = None,
+        *,
+        driver_indices: list[int] | None = None,
+    ) -> None:
         if not assembly or assembly.get("issues"):
             raise ValueError("缺少有效关系或存在冲突，请先检查装配")
         self.assembly = assembly
         self.joints: list[dict] = list(assembly.get("joints") or [])
         self.couplings: list[dict] = list(assembly.get("couplings") or [])
-        self.driver_index = driver_index
 
-        if driver_index is not None:
-            if not 0 <= driver_index < len(self.joints):
-                raise ValueError("运动副序号不存在")
-            if self.joints[driver_index]["kind"] not in ("slider", "revolute"):
-                raise ValueError("仅可直接驱动移动副或转动副")
-            driver = self.joints[driver_index]
-            active = {driver["a"], driver["b"]}
+        if driver_indices is not None:
+            ordered = list(dict.fromkeys(int(idx) for idx in driver_indices))
+        elif driver_index is not None:
+            ordered = [int(driver_index)]
+        else:
+            ordered = []
+        self.driver_indices: list[int] = ordered
+        self.driver_index: int | None = ordered[0] if len(ordered) == 1 else None
+
+        if self.driver_indices:
+            active: set[str] = set()
+            for idx in self.driver_indices:
+                if not 0 <= idx < len(self.joints):
+                    raise ValueError("运动副序号不存在")
+                if self.joints[idx]["kind"] not in ("slider", "revolute"):
+                    raise ValueError("仅可直接驱动移动副或转动副")
+                drv = self.joints[idx]
+                active.update((drv["a"], drv["b"]))
             while True:
                 prev = len(active)
                 for j in self.joints:
@@ -219,7 +235,12 @@ class KinematicChainModel:
                         active.update((j["a"], j["b"]))
                 for c in self.couplings:
                     ja, jb = c.get("joint_a"), c.get("joint_b")
-                    if ja is not None and jb is not None and 0 <= int(ja) < len(self.joints) and 0 <= int(jb) < len(self.joints):
+                    if (
+                        ja is not None
+                        and jb is not None
+                        and 0 <= int(ja) < len(self.joints)
+                        and 0 <= int(jb) < len(self.joints)
+                    ):
                         j_a, j_b = self.joints[int(ja)], self.joints[int(jb)]
                         if ({j_a["a"], j_a["b"]} & active) or ({j_b["a"], j_b["b"]} & active):
                             active.update((j_a["a"], j_a["b"], j_b["a"], j_b["b"]))
@@ -264,14 +285,14 @@ class KinematicChainModel:
             i for i in pending if self.joints[i]["a"] in connected and self.joints[i]["b"] in connected
         ]
         # Filter active parts/mates/joints to grounded component when diagnosing full assembly
-        if driver_index is None:
+        if not self.driver_indices:
             active = connected
             self.active_parts = sorted(active)
             self.mates = [
                 m for m in self.mates if m["a"] in active and m["b"] in active
             ]
 
-        # Build symbolic variables: all joint coordinates (for full Jacobian) and free coordinates (given driver)
+        # Build symbolic variables: all joint coordinates (for full Jacobian) and free coordinates (given driver(s))
         self.all_var_slices: dict[int, slice] = {}
         self.free_var_slices: dict[int, slice] = {}
         self.free_lower: list[float] = []
@@ -281,8 +302,10 @@ class KinematicChainModel:
 
         all_sx_list: list[ca.SX] = []
         free_sx_list: list[ca.SX] = []
-        driver_sx = ca.SX.sym("q_driver", 1)
+        n_drv = max(1, len(self.driver_indices))
+        driver_sx = ca.SX.sym("q_driver", n_drv)
         self.driver_sx = driver_sx
+        driver_pos_map = {idx: pos for pos, idx in enumerate(self.driver_indices)}
 
         joint_sx_map_full: dict[int, ca.SX] = {}
         joint_sx_map_driven: dict[int, ca.SX] = {}
@@ -307,8 +330,8 @@ class KinematicChainModel:
                 self.all_lower.append(float(lo))
                 self.all_upper.append(float(hi))
 
-            if driver_index is not None and i == driver_index:
-                joint_sx_map_driven[i] = driver_sx
+            if i in driver_pos_map:
+                joint_sx_map_driven[i] = driver_sx[driver_pos_map[i]]
             else:
                 v_free = ca.SX.sym(f"qf_{i}", dof)
                 free_sx_list.append(v_free)
@@ -396,8 +419,9 @@ class KinematicChainModel:
             dw_dq = ca.horzcat(*cols) if cols else ca.SX.zeros(3, 0)
             self._part_pose_jacs[k] = ca.Function(f"jpose_{k}", [self.q_free_sx, driver_sx], [dp_dq, dw_dq])
 
-    def eval_poses(self, q_free: np.ndarray, driver_value: float) -> dict[str, np.ndarray]:
-        raw = np.asarray(self._f_poses(q_free.tolist(), [float(driver_value)]), dtype=np.float64).reshape(-1)
+    def eval_poses(self, q_free: np.ndarray, driver_value: float | list[float]) -> dict[str, np.ndarray]:
+        drv_vec = [float(v) for v in driver_value] if isinstance(driver_value, (list, tuple, np.ndarray)) else [float(driver_value)]
+        raw = np.asarray(self._f_poses(q_free.tolist(), drv_vec), dtype=np.float64).reshape(-1)
         out: dict[str, np.ndarray] = {}
         for idx, k in enumerate(self.part_keys):
             out[k] = raw[idx * 16 : (idx + 1) * 16].reshape(4, 4)
@@ -411,26 +435,49 @@ class KinematicChainModel:
         ignore_limits: bool = False,
     ) -> dict[str, Any]:
         if self.driver_index is None:
+            raise ValueError("未指定单个驱动运动副")
+        return self.solve_multi(
+            {self.driver_index: float(driver_value)},
+            initial_guess=initial_guess,
+            ignore_limits=ignore_limits,
+        )
+
+    def solve_multi(
+        self,
+        driver_values: dict[int, float],
+        *,
+        initial_guess: np.ndarray | None = None,
+        ignore_limits: bool = False,
+    ) -> dict[str, Any]:
+        if not self.driver_indices:
             raise ValueError("未指定驱动运动副")
-        driver = self.joints[self.driver_index]
-        if not ignore_limits and driver.get("limits") is not None:
-            lo, hi = driver["limits"]
-            if not (float(lo) - 1e-9 <= driver_value <= float(hi) + 1e-9):
-                raise ValueError("驱动值超出定义的行程")
+        drv_vec: list[float] = []
+        for idx in self.driver_indices:
+            if idx not in driver_values:
+                raise ValueError(f"缺少运动副 #{idx} 的驱动值")
+            val = float(driver_values[idx])
+            driver = self.joints[idx]
+            if not ignore_limits and driver.get("limits") is not None:
+                lo_d, hi_d = driver["limits"]
+                if not (float(lo_d) - 1e-9 <= val <= float(hi_d) + 1e-9):
+                    raise ValueError(f"运动副 #{idx} 的驱动值超出定义的行程")
+            drv_vec.append(val)
 
         if self.n_free == 0:
             q_sol = np.zeros(0, dtype=np.float64)
-            res_w, res_p, res_r = self._f_res([], [driver_value])
+            res_w, res_p, res_r = self._f_res([], drv_vec)
             pos_err = float(np.max(np.abs(np.asarray(res_p, dtype=np.float64)))) if self.n_pos_res else 0.0
             rot_err = float(np.max(np.abs(np.asarray(res_r, dtype=np.float64)))) if self.n_rot_res else 0.0
             if pos_err > POS_TOL_MM or rot_err > ROT_TOL_RAD:
                 raise ValueError("该位置未能满足全部已定义的连接与配合，保留上一姿态")
             return {
-                "poses": self.eval_poses(q_sol, driver_value),
+                "poses": self.eval_poses(q_sol, drv_vec),
                 "q_free": q_sol,
                 "pos_residual_mm": pos_err,
                 "rot_residual_rad": rot_err,
                 "min_singular_value": inf,
+                "degraded": False,
+                "degraded_joints": [],
             }
 
         x0 = (
@@ -447,7 +494,7 @@ class KinematicChainModel:
             x0 = np.clip(x0, lo, hi)
 
         def eval_err(x_vec: np.ndarray) -> tuple[np.ndarray, float, float]:
-            rw, rp, rr = self._f_res(x_vec.tolist(), [driver_value])
+            rw, rp, rr = self._f_res(x_vec.tolist(), drv_vec)
             rw_np = np.asarray(rw, dtype=np.float64).reshape(-1)
             rp_np = np.asarray(rp, dtype=np.float64).reshape(-1)
             rr_np = np.asarray(rr, dtype=np.float64).reshape(-1)
@@ -467,7 +514,7 @@ class KinematicChainModel:
                 if pe_c <= POS_TOL_MM * 0.1 and re_c <= ROT_TOL_RAD * 0.1:
                     q_sol, pe, re = x_cur, pe_c, re_c
                     break
-                J = np.asarray(self._f_jac_free(x_cur.tolist(), [driver_value]), dtype=np.float64)
+                J = np.asarray(self._f_jac_free(x_cur.tolist(), drv_vec), dtype=np.float64)
                 # Solve min ||J dx + r||^2 + lambda ||dx||^2
                 JTJ = J.T @ J + 1e-10 * np.eye(self.n_free)
                 try:
@@ -496,9 +543,9 @@ class KinematicChainModel:
             # Trust-region least_squares with exact analytical Jacobian as robust fallback
             if pe > POS_TOL_MM or re > ROT_TOL_RAD:
                 sol = least_squares(
-                    lambda xv: np.asarray(self._f_res(xv.tolist(), [driver_value])[0], dtype=np.float64).reshape(-1),
+                    lambda xv: np.asarray(self._f_res(xv.tolist(), drv_vec)[0], dtype=np.float64).reshape(-1),
                     q_sol,
-                    jac=lambda xv: np.asarray(self._f_jac_free(xv.tolist(), [driver_value]), dtype=np.float64),
+                    jac=lambda xv: np.asarray(self._f_jac_free(xv.tolist(), drv_vec), dtype=np.float64),
                     bounds=(lo, hi),
                     ftol=1e-13,
                     xtol=1e-13,
@@ -515,18 +562,20 @@ class KinematicChainModel:
         # Evaluate passive-joint Jacobian singular value for dead-center detection
         min_sv = inf
         if self.n_free > 0 and (self.n_pos_res + self.n_rot_res) > 0:
-            J_free = np.asarray(self._f_jac_free(q_sol.tolist(), [driver_value]), dtype=np.float64)
+            J_free = np.asarray(self._f_jac_free(q_sol.tolist(), drv_vec), dtype=np.float64)
             if J_free.size > 0:
                 svals = np.linalg.svd(J_free, compute_uv=False)
                 if svals.size > 0:
                     min_sv = float(svals[-1])
 
         return {
-            "poses": self.eval_poses(q_sol, driver_value),
+            "poses": self.eval_poses(q_sol, drv_vec),
             "q_free": q_sol,
             "pos_residual_mm": pe,
             "rot_residual_rad": re,
             "min_singular_value": min_sv,
+            "degraded": False,
+            "degraded_joints": [],
         }
 
     def part_velocity_bounds(
@@ -653,6 +702,83 @@ class KinematicChainModel:
         }
 
 
+def _remap_and_solve_without(
+    assembly: dict,
+    driver_values: dict[int, float],
+    drop_indices: set[int],
+    *,
+    ignore_limits: bool = False,
+) -> dict[str, Any]:
+    """Rebuild assembly dropping selected over-constrained loop joints and solve truthfully."""
+    orig_joints = list(assembly.get("joints") or [])
+    old_to_new: dict[int, int] = {}
+    new_joints: list[dict] = []
+    for old_idx, j in enumerate(orig_joints):
+        if old_idx in drop_indices:
+            continue
+        old_to_new[old_idx] = len(new_joints)
+        new_joints.append(j)
+    new_couplings = []
+    for c in assembly.get("couplings") or []:
+        ja, jb = int(c.get("joint_a", -1)), int(c.get("joint_b", -1))
+        if ja in old_to_new and jb in old_to_new:
+            new_couplings.append({**c, "joint_a": old_to_new[ja], "joint_b": old_to_new[jb]})
+    sub_asm = {
+        **assembly,
+        "joints": new_joints,
+        "couplings": new_couplings,
+    }
+    remapped_drivers = {old_to_new[k]: float(v) for k, v in driver_values.items() if k in old_to_new}
+    if len(remapped_drivers) != len(driver_values):
+        raise ValueError("无法降级当前主动驱动副")
+    model = KinematicChainModel(sub_asm, driver_indices=list(remapped_drivers.keys()))
+    res = model.solve_multi(remapped_drivers, ignore_limits=ignore_limits)
+    res["poses_flat"] = {k: mat.flatten().tolist() for k, mat in res["poses"].items()}
+    res["degraded"] = True
+    res["degraded_joints"] = sorted(drop_indices)
+    labels = [
+        orig_joints[idx].get("label") or f"#{idx}"
+        for idx in sorted(drop_indices)
+        if 0 <= idx < len(orig_joints)
+    ]
+    res["warning"] = f"闭链过约束或冲突，已临时放开闭环副（{', '.join(labels)}）以继续求解，请核查装配闭环"
+    return res
+
+
+def solve_multi_pose(
+    assembly: dict,
+    driver_values: dict[int, float],
+    *,
+    initial_guess: np.ndarray | None = None,
+    ignore_limits: bool = False,
+    graceful: bool = False,
+) -> dict[str, Any]:
+    """Solve coupled multi-DOF rigid pose using CasADi symbolic kinematics."""
+    if not driver_values:
+        raise ValueError("请至少提供一个驱动运动副")
+    clean_drivers = {int(k): float(v) for k, v in driver_values.items()}
+    model = KinematicChainModel(assembly, driver_indices=list(clean_drivers.keys()))
+    try:
+        res = model.solve_multi(clean_drivers, initial_guess=initial_guess, ignore_limits=ignore_limits)
+        res["poses_flat"] = {k: mat.flatten().tolist() for k, mat in res["poses"].items()}
+        return res
+    except ValueError:
+        if not graceful or not model.loop_joints:
+            raise
+        # Try dropping single conflicting loop-closing joints first, then all loop joints
+        for lj in model.loop_joints:
+            if lj in clean_drivers:
+                continue
+            try:
+                return _remap_and_solve_without(assembly, clean_drivers, {lj}, ignore_limits=ignore_limits)
+            except ValueError:
+                continue
+        droppable = {lj for lj in model.loop_joints if lj not in clean_drivers}
+        if len(droppable) > 1:
+            return _remap_and_solve_without(assembly, clean_drivers, droppable, ignore_limits=ignore_limits)
+        raise
+
+
 def solve_pose(
     assembly: dict,
     index: int,
@@ -660,12 +786,16 @@ def solve_pose(
     *,
     initial_guess: np.ndarray | None = None,
     ignore_limits: bool = False,
+    graceful: bool = False,
 ) -> dict[str, Any]:
     """Solve single rigid pose using CasADi symbolic kinematics."""
-    model = KinematicChainModel(assembly, driver_index=index)
-    res = model.solve(float(value), initial_guess=initial_guess, ignore_limits=ignore_limits)
-    res["poses_flat"] = {k: mat.flatten().tolist() for k, mat in res["poses"].items()}
-    return res
+    return solve_multi_pose(
+        assembly,
+        {int(index): float(value)},
+        initial_guess=initial_guess,
+        ignore_limits=ignore_limits,
+        graceful=graceful,
+    )
 
 
 def diagnose_assembly(assembly: dict) -> dict[str, Any]:

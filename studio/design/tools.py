@@ -21,6 +21,7 @@ from uuid import uuid4
 import numpy as np
 
 from studio.assembly.relations import drive as solve_drive
+from studio.assembly.solver import solve_multi_pose
 from studio.checks.review import prepare_targets
 from studio.design.memory import list_memories, search_memories
 from studio.geometry.materials import MATERIAL_PRESET_LIST
@@ -79,11 +80,13 @@ TOOL_SPECS: dict[str, dict] = {
         "example": "easycad measure --op distance --joint 0 --value 45 stop_block rocker_arm",
     },
     "drive": {
-        "summary": "按 ASSEMBLY 中声明的运动副试动求解刚体姿态，或加 --sweep 在行程范围内多姿态抽检干涉与精确最小间隙。",
-        "usage": "easycad drive --joint INDEX (--value NUMBER | --sweep [--steps 5] [--clearance a:b,c:d])",
+        "summary": "按 ASSEMBLY 中声明的运动副试动求解刚体姿态（支持单副或 --drivers 多自由度耦合），或加 --sweep 在行程范围内多姿态抽检干涉与精确最小间隙。",
+        "usage": "easycad drive (--joint INDEX (--value NUMBER | --sweep [--steps 5] [--clearance a:b,c:d]) | --drivers 0:15,1:20) [--graceful]",
         "args": {
             "--joint": "ASSEMBLY.joints 中的 0-based 序号",
             "--value": "相对零位的驱动值（转动副为度 deg，移动副为 mm）",
+            "--drivers": "多自由度耦合驱动，逗号分隔 idx:val（例如 0:15,1:20 同时驱动上跳与转向）",
+            "--graceful": "闭链过约束冲突时降级放开冲突闭环副并显式报告 degraded_joints",
             "--sweep": "沿 limits 行程均匀采样多姿态并检测运动干涉",
             "--steps": "行程采样点数（2~11，默认 5）",
             "--clearance": "仅配合 --sweep；逗号分隔的零件对（如 stop_block:rocker_arm,stop_block:handle），返回各姿态精确 OCCT 最小间隙与全行程最小值",
@@ -313,6 +316,7 @@ def parse_args(argv):
             "--force",
             "--overlaps",
             "--sweep",
+            "--graceful",
             "--diagnose",
             "--verify",
             "--find-stop",
@@ -861,11 +865,17 @@ class ToolSession:
         if not force and self._last_check_rev == ident and self._last_check is not None:
             return dict(self._last_check, reused=True)
 
-        parts = [p for p in report.get("parts") or [] if p.get("role", "solid") == "solid"]
+        parts = [p for p in report.get("parts") or [] if p.get("role", "solid") in ("solid", "flexible")]
         if not parts:
             raise ValueError("当前版本没有可检查的实体")
         geo = _geometry_dir(self.root, ident)
         files = {p["key"]: geo / f"p-{p['key']}.brep" for p in parts}
+        part_roles = {p["key"]: p.get("role", "solid") for p in parts}
+        allow_interference = [
+            [p["key"], other]
+            for p in parts
+            for other in (p.get("allow_interference_with") or [])
+        ]
         base_report = None
         if self.base_revision:
             try:
@@ -880,7 +890,15 @@ class ToolSession:
         )
         issue = self.context.get("issue")
         focus = [issue["a"], issue["b"]] if issue else None
-        spec = {"targets": rows, "focus": focus, "baseline_fingerprints": baseline_fps}
+        spec = {
+            "targets": rows,
+            "focus": focus,
+            "baseline_fingerprints": baseline_fps,
+            "part_roles": part_roles,
+            "allow_interference": allow_interference,
+            "assembly": report.get("assembly"),
+            "mate_specs": report.get("mate_specs"),
+        }
 
         step_id = self._next_step_id("check")
         self.progress(
@@ -920,18 +938,33 @@ class ToolSession:
         overlap_meshes: list[Path] = []
         for pair in raw.get("pairs", []):
             if pair.get("state") == "overlap":
-                overlaps.append(
-                    {
-                        "a": pair["a"],
-                        "b": pair["b"],
-                        "overlap_mm3": round(pair["overlap"], 6),
-                        "bounds_mm": pair.get("bounds"),
-                    }
-                )
+                entry = {
+                    "a": pair["a"],
+                    "b": pair["b"],
+                    "overlap_mm3": round(pair["overlap"], 6),
+                    "bounds_mm": pair.get("bounds"),
+                }
+                if pair.get("penetration_mm") is not None:
+                    entry["penetration_mm"] = pair["penetration_mm"]
+                if pair.get("separation_mm") is not None:
+                    entry["separation_mm"] = pair["separation_mm"]
+                overlaps.append(entry)
                 if pair.get("mesh"):
                     mesh_file = out / "geometry" / pair["mesh"]
                     if mesh_file.is_file():
                         overlap_meshes.append(mesh_file)
+
+        expected_overlaps = [
+            {
+                "a": p["a"],
+                "b": p["b"],
+                "overlap_mm3": round(p["overlap"], 6),
+                "reason": p.get("reason", "flexible"),
+            }
+            for p in raw.get("expected_overlaps", [])
+        ]
+        floating_parts = raw.get("floating_parts", [])
+        mate_closure = raw.get("mate_closure", [])
 
         recheck = raw.get("recheck")
         if recheck and issue:
@@ -951,6 +984,9 @@ class ToolSession:
             "unread_requirements": unread,
             "overlap_count": len(overlaps),
             "overlaps": overlaps,
+            "expected_overlaps": expected_overlaps,
+            "floating_parts": floating_parts,
+            "mate_closure": mate_closure,
             "targets": raw.get("targets", []),
             "recheck": recheck,
             "part_diff": summarize_revision_diff(base_report, report) if base_report else None,
@@ -960,8 +996,18 @@ class ToolSession:
         self._last_overlap_meshes = overlap_meshes
         targets_out = result["targets"]
         met_cnt = sum(1 for t in targets_out if t.get("met") is True)
-        has_warn = bool(overlaps) or (bool(targets_out) and met_cnt < len(targets_out))
+        unclosed_cnt = sum(1 for m in mate_closure if not m.get("closed"))
+        has_warn = (
+            bool(overlaps)
+            or bool(floating_parts)
+            or unclosed_cnt > 0
+            or (bool(targets_out) and met_cnt < len(targets_out))
+        )
         check_detail = f"{len(overlaps)} 对重叠"
+        if floating_parts:
+            check_detail += f" · {len(floating_parts)} 悬空"
+        if unclosed_cnt:
+            check_detail += f" · {unclosed_cnt} 配合未闭合"
         if targets_out:
             check_detail += f" · {met_cnt}/{len(targets_out)} 项达标"
         self.progress(
@@ -1189,8 +1235,10 @@ class ToolSession:
     def drive(
         self,
         *,
-        joint: int,
+        joint: int | None = None,
         value: float | None = None,
+        drivers: dict[int, float] | None = None,
+        graceful: bool = False,
         sweep: bool = False,
         steps: int = 5,
         clearance: str | list | None = None,
@@ -1200,8 +1248,10 @@ class ToolSession:
         if not assembly:
             raise ValueError("当前模型未声明 ASSEMBLY 运动副")
         if sweep:
+            if joint is None:
+                raise ValueError("--sweep 需要指定 --joint INDEX")
             geo = _geometry_dir(self.root, ident)
-            parts = [p for p in report.get("parts") or [] if p.get("role", "solid") == "solid"]
+            parts = [p for p in report.get("parts") or [] if p.get("role", "solid") in ("solid", "flexible")]
             files = {p["key"]: geo / f"p-{p['key']}.brep" for p in parts}
             if not files:
                 raise ValueError("当前版本没有可抽检的实体")
@@ -1222,7 +1272,16 @@ class ToolSession:
             sweep_spec: dict = {"assembly": assembly, "joint": int(joint), "steps": int(steps)}
             if clearance_pairs:
                 sweep_spec["clearance_pairs"] = [[a, b] for a, b in clearance_pairs]
-            spec = {"targets": [], "sweep": sweep_spec}
+            spec = {
+                "targets": [],
+                "sweep": sweep_spec,
+                "part_roles": {p["key"]: p.get("role", "solid") for p in parts},
+                "allow_interference": [
+                    [p["key"], other]
+                    for p in parts
+                    for other in (p.get("allow_interference_with") or [])
+                ],
+            }
             res = SandboxRunner().run("", out, self.stop, inspection=(files, spec))
             lims = res.get("limits") or [0, 0]
             unit = res.get("unit") or ""
@@ -1248,9 +1307,50 @@ class ToolSession:
             return {"revision": ident, **res}
         if clearance:
             raise ValueError("--clearance 仅配合 --sweep 使用；单姿态精确测量请用 easycad measure --joint ... --value ...")
-        if value is None or not math.isfinite(float(value)):
-            raise ValueError("drive 需要有限数值的 --value NUMBER 或 --sweep")
-        poses = solve_drive(assembly, int(joint), float(value))
+        if drivers:
+            clean_drivers = {int(k): float(v) for k, v in drivers.items()}
+            if any(not math.isfinite(v) for v in clean_drivers.values()):
+                raise ValueError("--drivers 包含非有限数值")
+            solved = solve_multi_pose(assembly, clean_drivers, graceful=graceful)
+            poses = solved["poses_flat"]
+            moved = []
+            for key, flat in poses.items():
+                mat = np.asarray(flat, dtype=np.float64).reshape(4, 4)
+                trans = mat[:3, 3]
+                trace = float(np.clip((np.trace(mat[:3, :3]) - 1.0) * 0.5, -1.0, 1.0))
+                angle_deg = math.degrees(math.acos(trace))
+                if np.linalg.norm(trans) > 1e-6 or angle_deg > 1e-5:
+                    moved.append(
+                        {
+                            "key": key,
+                            "translation_mm": [round(float(x), 5) for x in trans],
+                            "rotation_deg": round(angle_deg, 5),
+                        }
+                    )
+            out_multi = {
+                "revision": ident,
+                "drivers": clean_drivers,
+                "moved_parts": moved,
+                "degraded": bool(solved.get("degraded")),
+                "degraded_joints": solved.get("degraded_joints") or [],
+            }
+            if solved.get("warning"):
+                out_multi["warning"] = solved["warning"]
+            self.progress(
+                step={
+                    "id": self._next_step_id("drive"),
+                    "kind": "drive",
+                    "title": f"多自由度耦合试动 ({len(clean_drivers)} 副)",
+                    "detail": f"带动 {len(moved)} 件" + (" · 已降级闭环" if out_multi["degraded"] else ""),
+                    "parts": [m["key"] for m in moved[:4]],
+                    "state": "warn" if out_multi["degraded"] else "done",
+                }
+            )
+            return out_multi
+        if joint is None or value is None or not math.isfinite(float(value)):
+            raise ValueError("drive 需要 --joint INDEX 和有限数值的 --value NUMBER、--sweep 或 --drivers")
+        solved = solve_multi_pose(assembly, {int(joint): float(value)}, graceful=graceful)
+        poses = solved["poses_flat"]
         joints = assembly.get("joints") or []
         meta = joints[int(joint)]
         moved = []
@@ -1275,10 +1375,10 @@ class ToolSession:
                 "title": f"试动运动副 ({meta.get('label') or f'#{int(joint)}'})",
                 "detail": f"{float(value):g} {unit_str} · 带动 {len(moved)} 件",
                 "parts": [m["key"] for m in moved[:4]],
-                "state": "done",
+                "state": "warn" if solved.get("degraded") else "done",
             }
         )
-        return {
+        out_single = {
             "revision": ident,
             "joint": int(joint),
             "kind": meta.get("kind"),
@@ -1286,7 +1386,12 @@ class ToolSession:
             "value": float(value),
             "unit": unit_str,
             "moved_parts": moved,
+            "degraded": bool(solved.get("degraded")),
+            "degraded_joints": solved.get("degraded_joints") or [],
         }
+        if solved.get("warning"):
+            out_single["warning"] = solved["warning"]
+        return out_single
 
     def render(
         self,
@@ -1536,8 +1641,21 @@ class ToolSession:
                 ),
             }
         if cmd == "drive":
+            graceful = bool(params.get("graceful", False))
+            if "drivers" in params:
+                raw_drv = str(params["drivers"]).strip()
+                drv_map: dict[int, float] = {}
+                for tok in raw_drv.split(","):
+                    tok = tok.strip()
+                    if not tok:
+                        continue
+                    if ":" not in tok:
+                        raise ValueError(f"--drivers 格式应为 idx:val,idx:val，收到: {tok}")
+                    k_s, v_s = tok.split(":", 1)
+                    drv_map[int(k_s.strip())] = float(v_s.strip())
+                return {"ok": True, **self.drive(drivers=drv_map, graceful=graceful)}
             if "joint" not in params:
-                raise ValueError("drive 需要 --joint INDEX 以及 --value NUMBER 或 --sweep")
+                raise ValueError("drive 需要 --joint INDEX 以及 --value NUMBER / --sweep，或 --drivers idx:val,...")
             if params.get("sweep"):
                 return {
                     "ok": True,
@@ -1555,6 +1673,7 @@ class ToolSession:
                 **self.drive(
                     joint=int(params["joint"]),
                     value=float(params["value"]),
+                    graceful=graceful,
                     clearance=params.get("clearance"),
                 ),
             }

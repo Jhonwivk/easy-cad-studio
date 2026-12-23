@@ -194,15 +194,26 @@ def _review(folder, report, issue, locked=(), baseline_fingerprints=None):
     token = uuid4().hex
     try:
         with _slot, TemporaryDirectory(dir=folder) as tmp:
-            keys = [p["key"] for p in report["parts"] if p.get("role", "solid") == "solid"]
+            parts_checked = [p for p in report["parts"] if p.get("role", "solid") in ("solid", "flexible")]
+            keys = [p["key"] for p in parts_checked]
             if not keys or any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,79}", k) for k in keys):
                 raise ValueError("零件标识不可用")
             files = {k: mesh_path(folder.name, f"p-{k}.json").with_suffix(".brep") for k in keys}
+            part_roles = {p["key"]: p.get("role", "solid") for p in parts_checked}
+            allow_interference = [
+                [p["key"], other]
+                for p in parts_checked
+                for other in (p.get("allow_interference_with") or [])
+            ]
             rows, unread, _ = prepare_targets(report, locked=locked)
             spec = dict(
                 targets=rows,
                 focus=[issue["a"], issue["b"]] if issue else None,
                 baseline_fingerprints=baseline_fingerprints or {},
+                part_roles=part_roles,
+                allow_interference=allow_interference,
+                assembly=report.get("assembly"),
+                mate_specs=report.get("mate_specs"),
             )
             out = Path(tmp) / "scan"
             result = SandboxRunner().run("", out, Event(), inspection=(files, spec))
