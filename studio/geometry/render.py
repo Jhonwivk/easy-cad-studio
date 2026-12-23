@@ -105,6 +105,8 @@ def _render_panel(
     height: int,
     bounds_min: np.ndarray,
     bounds_max: np.ndarray,
+    *,
+    ghost_meshes: list[tuple[np.ndarray, np.ndarray, tuple[int, int, int]]] | None = None,
 ) -> Image.Image:
     title, direction, up_hint = VIEWS[view_key]
     right, up, fwd = _camera_basis(direction, up_hint)
@@ -143,81 +145,86 @@ def _render_panel(
     light_fill = np.array([0.55, -0.30, 0.78], dtype=np.float64)
     light_fill /= np.linalg.norm(light_fill)
 
-    all_polys = []
-    all_depths = []
-    all_colors = []
-    all_areas = []
-
     mat = np.stack([right, up, fwd], axis=1)  # (3, 3)
 
-    for verts, tris, rgb in meshes:
-        if len(verts) == 0 or len(tris) == 0:
-            continue
-        cam = (verts - center) @ mat  # (V, 3): x, y, depth(along fwd)
-        tri_cam = cam[tris]  # (T, 3, 3)
-        e1 = tri_cam[:, 1, :] - tri_cam[:, 0, :]
-        e2 = tri_cam[:, 2, :] - tri_cam[:, 0, :]
-        normals = np.cross(e1, e2)
-        norms = np.linalg.norm(normals, axis=1)
-        valid = norms > 1e-10
-        if not np.any(valid):
-            continue
-        tri_cam = tri_cam[valid]
-        normals = normals[valid] / norms[valid, None]
+    def _draw_mesh_pass(pass_meshes: list[tuple[np.ndarray, np.ndarray, tuple[int, int, int]]]) -> None:
+        all_polys = []
+        all_depths = []
+        all_colors = []
+        all_areas = []
+        for verts, tris, rgb in pass_meshes:
+            if len(verts) == 0 or len(tris) == 0:
+                continue
+            cam = (verts - center) @ mat  # (V, 3): x, y, depth(along fwd)
+            tri_cam = cam[tris]  # (T, 3, 3)
+            e1 = tri_cam[:, 1, :] - tri_cam[:, 0, :]
+            e2 = tri_cam[:, 2, :] - tri_cam[:, 0, :]
+            normals = np.cross(e1, e2)
+            norms = np.linalg.norm(normals, axis=1)
+            valid = norms > 1e-10
+            if not np.any(valid):
+                continue
+            tri_cam = tri_cam[valid]
+            normals = normals[valid] / norms[valid, None]
 
-        # Back-face culling (keep triangles facing camera, fwd > 0)
-        facing = normals[:, 2] >= -0.05
-        if not np.any(facing):
-            continue
-        tri_cam = tri_cam[facing]
-        normals = normals[facing]
+            # Back-face culling (keep triangles facing camera, fwd > 0)
+            facing = normals[:, 2] >= -0.05
+            if not np.any(facing):
+                continue
+            tri_cam = tri_cam[facing]
+            normals = normals[facing]
 
-        sx = tri_cam[:, :, 0] * scale + ox
-        sy = -tri_cam[:, :, 1] * scale + oy
-        dx = sx.max(axis=1) - sx.min(axis=1)
-        dy = sy.max(axis=1) - sy.min(axis=1)
-        visible = (dx >= 0.45) | (dy >= 0.45)
-        if not np.any(visible):
-            continue
-        sx = sx[visible]
-        sy = sy[visible]
-        tri_cam = tri_cam[visible]
-        normals = normals[visible]
-        area = dx[visible] * dy[visible]
+            sx = tri_cam[:, :, 0] * scale + ox
+            sy = -tri_cam[:, :, 1] * scale + oy
+            dx = sx.max(axis=1) - sx.min(axis=1)
+            dy = sy.max(axis=1) - sy.min(axis=1)
+            visible = (dx >= 0.45) | (dy >= 0.45)
+            if not np.any(visible):
+                continue
+            sx = sx[visible]
+            sy = sy[visible]
+            tri_cam = tri_cam[visible]
+            normals = normals[visible]
+            area = dx[visible] * dy[visible]
 
-        ndot1 = np.clip(normals @ light_key, 0.0, 1.0)
-        ndot2 = np.clip(normals @ light_fill, 0.0, 1.0)
-        shade = np.clip(0.32 + 0.56 * ndot1 + 0.16 * ndot2, 0.18, 1.05)
+            ndot1 = np.clip(normals @ light_key, 0.0, 1.0)
+            ndot2 = np.clip(normals @ light_fill, 0.0, 1.0)
+            shade = np.clip(0.32 + 0.56 * ndot1 + 0.16 * ndot2, 0.18, 1.05)
 
-        base = np.asarray(rgb, dtype=np.float64)
-        shaded = np.clip(base[None, :] * shade[:, None], 0, 255).astype(np.uint8)
-        depths = tri_cam[:, :, 2].mean(axis=1)
+            base = np.asarray(rgb, dtype=np.float64)
+            shaded = np.clip(base[None, :] * shade[:, None], 0, 255).astype(np.uint8)
+            depths = tri_cam[:, :, 2].mean(axis=1)
 
-        polys = np.stack([sx, sy], axis=2)  # (K, 3, 2)
-        all_polys.append(polys)
-        all_depths.append(depths)
-        all_colors.append(shaded)
-        all_areas.append(area)
+            polys = np.stack([sx, sy], axis=2)  # (K, 3, 2)
+            all_polys.append(polys)
+            all_depths.append(depths)
+            all_colors.append(shaded)
+            all_areas.append(area)
 
-    if all_polys:
-        polys = np.concatenate(all_polys, axis=0)
-        depths = np.concatenate(all_depths, axis=0)
-        colors = np.concatenate(all_colors, axis=0)
-        areas = np.concatenate(all_areas, axis=0)
+        if all_polys:
+            polys = np.concatenate(all_polys, axis=0)
+            depths = np.concatenate(all_depths, axis=0)
+            colors = np.concatenate(all_colors, axis=0)
+            areas = np.concatenate(all_areas, axis=0)
 
-        if len(polys) > MAX_TRIANGLES_PER_PANEL:
-            keep = np.argpartition(areas, -MAX_TRIANGLES_PER_PANEL)[-MAX_TRIANGLES_PER_PANEL:]
-            polys = polys[keep]
-            depths = depths[keep]
-            colors = colors[keep]
+            if len(polys) > MAX_TRIANGLES_PER_PANEL:
+                keep = np.argpartition(areas, -MAX_TRIANGLES_PER_PANEL)[-MAX_TRIANGLES_PER_PANEL:]
+                polys = polys[keep]
+                depths = depths[keep]
+                colors = colors[keep]
 
-        order = np.argsort(depths, kind="mergesort")
-        polys = polys[order]
-        colors = colors[order]
-        pts_list = polys.reshape(-1, 6).tolist()
-        col_list = colors.tolist()
-        for p, c in zip(pts_list, col_list, strict=True):
-            draw.polygon([(p[0], p[1]), (p[2], p[3]), (p[4], p[5])], fill=(c[0], c[1], c[2]))
+            order = np.argsort(depths, kind="mergesort")
+            polys = polys[order]
+            colors = colors[order]
+            pts_list = polys.reshape(-1, 6).tolist()
+            col_list = colors.tolist()
+            for p, c in zip(pts_list, col_list, strict=True):
+                draw.polygon([(p[0], p[1]), (p[2], p[3]), (p[4], p[5])], fill=(c[0], c[1], c[2]))
+
+    # Render ghosted context pass first so focused parts always render visibly on top (x-ray clarity)
+    if ghost_meshes:
+        _draw_mesh_pass(ghost_meshes)
+    _draw_mesh_pass(meshes)
 
     # Overlay overlap meshes on top with bold red fill + dark red outline so interference is unmistakable.
     for verts, tris, edges in overlap_meshes:
@@ -280,7 +287,7 @@ def _resolve_focus_keys(focus: str | list[str] | None, report: dict) -> list[str
     for tok in raw_tokens:
         if tok.lower().startswith("mate:") or tok.lower().startswith("joint:"):
             idx = int(tok.split(":", 1)[1])
-            src = mate_specs if tok.lower().startswith("mate:") and idx < len(mate_specs) else joints
+            src = mate_specs if (tok.lower().startswith("mate:") and mate_specs) else joints
             if not 0 <= idx < len(src):
                 raise ValueError(f"找不到聚焦索引: {tok}")
             link = src[idx]
@@ -328,16 +335,11 @@ def render_views(
         raise ValueError("没有可渲染的零件")
 
     meshes = []
+    ghost_meshes = []
     lo_all, hi_all = [], []
     lo_focus, hi_focus = [], []
     rendered_parts = []
-    # Put ghosted parts first, focus parts last so focused geometry is crisp in the painter order
-    ordered_parts = (
-        [p for p in parts if p["key"] not in focus_set] + [p for p in parts if p["key"] in focus_set]
-        if (focus_set and ghost_others)
-        else parts
-    )
-    for part in ordered_parts:
+    for part in parts:
         mesh_file = geometry_dir / f"p-{part['key']}.json"
         if not mesh_file.is_file():
             continue
@@ -346,8 +348,9 @@ def render_views(
             continue
         rgb = _hex_rgb(part.get("color"))
         if focus_set and ghost_others and part["key"] not in focus_set:
-            rgb = _ghost_rgb(rgb)
-        meshes.append((verts, tris, rgb))
+            ghost_meshes.append((verts, tris, _ghost_rgb(rgb)))
+        else:
+            meshes.append((verts, tris, rgb))
         vmin = verts.min(axis=0)
         vmax = verts.max(axis=0)
         lo_all.append(vmin)
@@ -357,7 +360,7 @@ def render_views(
             hi_focus.append(vmax)
         rendered_parts.append(part["key"])
 
-    if not meshes:
+    if not meshes and not ghost_meshes:
         raise ValueError("未找到可用的零件网格文件")
 
     overlaps = []
@@ -388,7 +391,16 @@ def render_views(
     legend_h = 34 if len(rendered_parts) <= 10 else 0
     canvas = Image.new("RGB", (cols * pw, rows * ph + legend_h), (255, 255, 255))
     for i, view_key in enumerate(selected_views):
-        panel = _render_panel(meshes, overlaps, view_key, pw, ph, bounds_min, bounds_max)
+        panel = _render_panel(
+            meshes,
+            overlaps,
+            view_key,
+            pw,
+            ph,
+            bounds_min,
+            bounds_max,
+            ghost_meshes=ghost_meshes,
+        )
         canvas.paste(panel, ((i % cols) * pw, (i // cols) * ph))
 
     if legend_h:

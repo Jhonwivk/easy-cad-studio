@@ -339,7 +339,6 @@ def run_design(
                     "id": entry_id,
                     "text": clean_text,
                     "active": active,
-                    "seq": think_seqs[entry_id],
                 }
                 if title:
                     entry_payload["title"] = title

@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 from pathlib import Path
+from uuid import uuid4
 
 CACHE_SCHEMA_VERSION = "part-cache-v1"
 _SAFE_SLUG = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,79}$")
@@ -127,33 +129,57 @@ def stage_part_cache(cache_dir: Path | None, cache_keys: dict[str, str], run_fol
     return hits
 
 
+def _atomic_copy(src: Path, dst: Path) -> None:
+    tmp = dst.with_name(f".{dst.name}.{uuid4().hex[:8]}.tmp")
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
+
 def harvest_part_cache(work_geo: Path, cache_keys: dict[str, str], cache_dir: Path | None) -> int:
-    """Persist newly built PartDef B-Reps/metadata from sandbox `geometry/.cache/` into host cache."""
+    """Atomically persist validated PartDef B-Reps/metadata from sandbox `geometry/.cache/` into host cache."""
     if cache_dir is None:
         return 0
     src_dir = work_geo / ".cache"
-    if not src_dir.is_dir():
+    if src_dir.is_symlink() or not src_dir.is_dir():
         return 0
     cache_dir.mkdir(parents=True, exist_ok=True)
     saved = 0
     for slug, digest in cache_keys.items():
         brep = src_dir / f"{slug}.brep"
         meta = src_dir / f"{slug}.meta.json"
-        if brep.is_file() and not brep.is_symlink() and meta.is_file() and not meta.is_symlink():
-            shutil.copyfile(brep, cache_dir / f"{digest}.brep")
-            shutil.copyfile(meta, cache_dir / f"{digest}.meta.json")
+        if (
+            brep.is_file()
+            and not brep.is_symlink()
+            and brep.stat().st_nlink == 1
+            and meta.is_file()
+            and not meta.is_symlink()
+            and meta.stat().st_nlink == 1
+        ):
+            try:
+                parsed = json.loads(meta.read_bytes())
+                if not isinstance(parsed, dict):
+                    continue
+            except Exception:
+                continue
+            _atomic_copy(brep, cache_dir / f"{digest}.brep")
+            _atomic_copy(meta, cache_dir / f"{digest}.meta.json")
             saved += 1
     return saved
 
 
 def save_modular_sources(dest_folder: Path, project_files: dict[str, str]) -> None:
-    """Persist modular sources alongside a revision so follow-up turns inherit the exact file layout."""
+    """Persist modular sources alongside a revision with path-traversal protection."""
+    root = dest_folder.resolve()
     for rel, content in project_files.items():
-        target = dest_folder / rel
+        if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            raise ValueError(f"非法工程相对路径: {rel}")
+        target = (root / rel).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError(f"工程路径越界: {rel}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
     manifest = {"mode": "modular", "files": sorted(project_files)}
-    (dest_folder / "project_files.json").write_text(
+    (root / "project_files.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 

@@ -19,6 +19,10 @@ POS_TOL_MM = 1e-6
 ROT_TOL_RAD = 1e-7
 _SVD_TOL = 1e-6
 
+
+class _LimitExceededError(ValueError):
+    """Raised when an explicit driver value exceeds declared joint limits (never trigger graceful loop drop)."""
+
 JOINT_DOF = {
     "rigid": 0,
     "revolute": 1,
@@ -281,6 +285,10 @@ class KinematicChainModel:
                 break
         self.connected_parts = sorted(connected)
         self.ungrounded_parts = sorted(active - connected)
+        if self.driver_indices and self.ungrounded_parts:
+            raise ValueError(
+                f"存在未连接至固定基准的驱动运动链（未接地零件: {', '.join(self.ungrounded_parts[:6])}）"
+            )
         self.loop_joints: list[int] = [
             i for i in pending if self.joints[i]["a"] in connected and self.joints[i]["b"] in connected
         ]
@@ -460,7 +468,7 @@ class KinematicChainModel:
             if not ignore_limits and driver.get("limits") is not None:
                 lo_d, hi_d = driver["limits"]
                 if not (float(lo_d) - 1e-9 <= val <= float(hi_d) + 1e-9):
-                    raise ValueError(f"运动副 #{idx} 的驱动值超出定义的行程")
+                    raise _LimitExceededError(f"运动副 #{idx} 的驱动值超出定义的行程")
             drv_vec.append(val)
 
         if self.n_free == 0:
@@ -553,7 +561,7 @@ class KinematicChainModel:
                     max_nfev=150,
                 )
                 _, pe_s, re_s = eval_err(sol.x)
-                if pe_s <= pe and re_s <= re:
+                if (pe_s <= POS_TOL_MM and re_s <= ROT_TOL_RAD) or (pe_s <= pe and re_s <= re):
                     q_sol, pe, re = sol.x, pe_s, re_s
 
         if pe > POS_TOL_MM or re > ROT_TOL_RAD:
@@ -762,6 +770,8 @@ def solve_multi_pose(
         res = model.solve_multi(clean_drivers, initial_guess=initial_guess, ignore_limits=ignore_limits)
         res["poses_flat"] = {k: mat.flatten().tolist() for k, mat in res["poses"].items()}
         return res
+    except _LimitExceededError:
+        raise
     except ValueError:
         if not graceful or not model.loop_joints:
             raise

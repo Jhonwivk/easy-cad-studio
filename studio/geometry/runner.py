@@ -129,8 +129,13 @@ class SandboxRunner:
                 if proc.poll() is None:
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
-                if cache_keys and cache_dir is not None:
+                cache_subdir = work / ".cache"
+                if cache_keys and cache_dir is not None and not cancel.is_set():
                     harvest_part_cache(work, cache_keys, cache_dir)
+                if cache_subdir.is_symlink():
+                    cache_subdir.unlink(missing_ok=True)
+                elif cache_subdir.is_dir():
+                    shutil.rmtree(cache_subdir, ignore_errors=True)
                 # Final state.json flush in case worker emitted partial preview right before exiting
                 state = work / "state.json"
                 if state.is_file() and not state.is_symlink() and current != state.stat().st_mtime_ns:
@@ -148,7 +153,6 @@ class SandboxRunner:
         if any(
             p.is_symlink() or not p.is_file() or p.stat().st_nlink != 1
             for p in work.iterdir()
-            if p.name != ".cache"
         ):
             raise ValueError("生成目录中存在非普通文件")
         result = json.loads((work / "report.json").read_bytes())

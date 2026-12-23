@@ -454,6 +454,42 @@ def _check_floating_parts(
     return results
 
 
+def _json_safe(val):
+    """Convert Shape / numpy / non-finite / arbitrary Python objects into safe JSON-serializable data."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        return val if isfinite(val) else None
+    if isinstance(val, np.generic):
+        py = val.item()
+        return py if (not isinstance(py, float) or isfinite(py)) else None
+    if isinstance(val, np.ndarray):
+        return _json_safe(val.tolist())
+    if isinstance(val, dict):
+        return {str(k): _json_safe(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_json_safe(v) for v in val]
+    if hasattr(val, "wrapped") and hasattr(val, "bounding_box"):
+        try:
+            bb = val.bounding_box()
+            solids = val.solids() if hasattr(val, "solids") else []
+            faces = val.faces() if hasattr(val, "faces") else []
+            return {
+                "type": type(val).__name__,
+                "is_valid": bool(val.is_valid) if hasattr(val, "is_valid") else None,
+                "solids": len(solids),
+                "faces": len(faces),
+                "volume_mm3": round(sum(abs(float(s.volume)) for s in solids), 5) if solids else 0.0,
+                "bounds_mm": [
+                    [round(float(bb.min.X), 5), round(float(bb.min.Y), 5), round(float(bb.min.Z), 5)],
+                    [round(float(bb.max.X), 5), round(float(bb.max.Y), 5), round(float(bb.max.Z), 5)],
+                ],
+            }
+        except Exception:
+            return repr(val)[:300]
+    return repr(val)[:300]
+
+
 def _check_mate_closure(
     shapes: dict[str, Compound],
     assembly: dict | None,
@@ -463,7 +499,7 @@ def _check_mate_closure(
 ) -> list[dict]:
     """L3 mate closure audit: verify declared mates & joints actually touch/align in B-Rep."""
     records: list[dict] = []
-    seen_pairs: set[tuple[str, str]] = set()
+    seen_links: set[tuple[str, str, str, str]] = set()
 
     def _eval_link(
         a: str,
@@ -488,7 +524,7 @@ def _check_mate_closure(
             issues.append(f"轴向偏角 {ang_err:.2f}°")
         if brep_gap is None:
             issues.append("缺少有效实体无法核验贴合")
-        elif abs(offset_mm) <= 1e-4 and brep_gap > gap_tol_mm:
+        elif brep_gap > abs(offset_mm) + gap_tol_mm:
             issues.append(f"声称配合的两零件实际相距 {brep_gap:.2f} mm")
         return {
             "a": a,
@@ -507,13 +543,16 @@ def _check_mate_closure(
         a, b = str(ms.get("a") or ""), str(ms.get("b") or "")
         if not a or not b:
             continue
-        seen_pairs.add(tuple(sorted((a, b))))
+        kind = str(ms.get("kind") or "rigid")
+        label = str(ms.get("label") or f"{a}-{b}")
+        pair_k = tuple(sorted((a, b)))
+        seen_links.add((pair_k[0], pair_k[1], kind, label))
         records.append(
             _eval_link(
                 a,
                 b,
-                str(ms.get("kind") or "rigid"),
-                str(ms.get("label") or f"{a}-{b}"),
+                kind,
+                label,
                 pos_err=float(ms.get("pos_error_mm") or 0.0),
                 ang_err=float(ms.get("angle_error_deg") or 0.0),
                 offset_mm=float(ms.get("offset_mm") or 0.0),
@@ -522,17 +561,14 @@ def _check_mate_closure(
 
     for j in (assembly or {}).get("joints") or []:
         a, b = str(j.get("a") or ""), str(j.get("b") or "")
-        if not a or not b or tuple(sorted((a, b))) in seen_pairs:
+        kind = str(j.get("kind") or "rigid")
+        label = str(j.get("label") or f"{a}-{b}")
+        pair_k = tuple(sorted((a, b)))
+        sig = (pair_k[0], pair_k[1], kind, label)
+        if not a or not b or sig in seen_links:
             continue
-        seen_pairs.add(tuple(sorted((a, b))))
-        records.append(
-            _eval_link(
-                a,
-                b,
-                str(j.get("kind") or "rigid"),
-                str(j.get("label") or f"{a}-{b}"),
-            )
-        )
+        seen_links.add(sig)
+        records.append(_eval_link(a, b, kind, label))
     return records
 
 
@@ -728,10 +764,12 @@ def run_inspection():
             "define_part": define_part,
         }
         buf = io.StringIO()
+        if skel_src := probe_spec.get("skeleton"):
+            exec(compile(str(skel_src), "skeleton.py", "exec"), ns)
         code_obj = compile(str(probe_spec.get("source") or ""), str(probe_spec.get("name") or "probe.py"), "exec")
         with contextlib.redirect_stdout(buf):
             exec(code_obj, ns)
-        res_val = ns.get("RESULT", ns.get("result"))
+        res_val = _json_safe(ns.get("RESULT", ns.get("result")))
         save(
             "report.json",
             {
@@ -797,7 +835,7 @@ def run_inspection():
         finally:
             # Prevent Exudyn default solution/ subdir from tripping SandboxRunner regular-file guard
             _shutil.rmtree(out_dir / "solution", ignore_errors=True)
-        res_val = ns.get("RESULT", ns.get("result"))
+        res_val = _json_safe(ns.get("RESULT", ns.get("result")))
         save(
             "report.json",
             {

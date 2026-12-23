@@ -16,9 +16,7 @@ from typing import Any
 
 import numpy as np
 from build123d import Compound, Shape
-from OCP.Bnd import Bnd_Box
 from OCP.BRepAdaptor import BRepAdaptor_Surface
-from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
 from OCP.BRepGProp import BRepGProp
 from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere
@@ -204,24 +202,26 @@ class Connector:
             if stype in (GeomAbs_Cylinder, GeomAbs_Cone):
                 if stype == GeomAbs_Cylinder:
                     ax1 = adaptor.Cylinder().Axis()
+                    v_scale = 1.0
                 else:
-                    ax1 = adaptor.Cone().Axis()
+                    cone = adaptor.Cone()
+                    ax1 = cone.Axis()
+                    v_scale = math.cos(float(cone.SemiAngle()))
                 d = _unit(ax1.Direction().Coord())
+                flipped_d = False
                 if axis_ref is not None and abs(float(np.dot(d, axis_ref))) < 0.98:
                     exp.Next()
                     continue
                 if axis_ref is not None and float(np.dot(d, axis_ref)) < 0:
                     d = -d
+                    flipped_d = True
                 loc = np.asarray(ax1.Location().Coord(), dtype=np.float64)
-                # Compute face bounding span along axis using OCCT face AABB corners
-                box = Bnd_Box()
-                BRepBndLib.Add_s(face, box, False)
-                xmin, ymin, zmin = box.CornerMin().Coord()
-                xmax, ymax, zmax = box.CornerMax().Coord()
-                xs, ys, zs = (xmin, xmax), (ymin, ymax), (zmin, zmax)
-                corners = np.array([[x, y, z] for x in xs for y in ys for z in zs], dtype=np.float64)
-                projs = (corners - loc) @ d
-                p_min, p_max = float(np.min(projs)), float(np.max(projs))
+                # Exact axial bounds directly from OCCT surface V-parameters (invariant to 3D tilt!)
+                v0 = float(adaptor.FirstVParameter()) * v_scale
+                v1 = float(adaptor.LastVParameter()) * v_scale
+                if flipped_d:
+                    v0, v1 = -v0, -v1
+                p_min, p_max = (min(v0, v1), max(v0, v1))
                 p_mid = 0.5 * (p_min + p_max)
                 props = GProp_GProps()
                 BRepGProp.SurfaceProperties_s(face, props)
@@ -502,7 +502,7 @@ class AssemblyBuilder:
         *,
         kind: str = "fastened",
         label: str = "",
-        offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        offset: float | tuple[float, float, float] = (0.0, 0.0, 0.0),
         rotate_deg: float = 0.0,
         flip: bool = False,
         limits: tuple[float, float] | list[float] | None = None,
@@ -583,6 +583,11 @@ class AssemblyBuilder:
                 else np.eye(4, dtype=np.float64)
             )
             queue.append(r)
+        # Preserve any non-grounded instances placed with explicit `at=...` poses
+        for k, inst in self.instances.items():
+            if k not in transforms and inst.explicit_matrix is not None:
+                transforms[k] = inst.explicit_matrix.copy()
+                queue.append(k)
 
         # Also seed any instance with an explicit `at` location if disconnected
         adj_map: dict[str, list[dict[str, Any]]] = {k: [] for k in self.instances}
@@ -641,9 +646,22 @@ class AssemblyBuilder:
             z_a = wc_a[0:3, 2]
             z_b = wc_b[0:3, 2]
 
-            pos_err = float(np.linalg.norm(origin_b - origin_a))
-            dot_z = float(np.clip(np.dot(z_a, z_b), -1.0, 1.0))
-            ang_err_deg = math.degrees(math.acos(abs(dot_z) if m["kind"] in ("revolute", "cylindrical", "slider") else dot_z))
+            # DOF-aware zero-pose alignment error (only along constrained DOFs)
+            dp = origin_b - origin_a
+            mkind = m["kind"]
+            if mkind in ("slider", "cylindrical"):
+                pos_err = float(np.linalg.norm(dp - float(np.dot(dp, z_a)) * z_a))
+            elif mkind == "planar":
+                pos_err = abs(float(np.dot(dp, z_a)))
+            else:
+                pos_err = float(np.linalg.norm(dp))
+            if mkind == "ball":
+                ang_err_deg = 0.0
+            else:
+                dot_z = float(np.clip(np.dot(z_a, z_b), -1.0, 1.0))
+                ang_err_deg = math.degrees(
+                    math.acos(abs(dot_z) if mkind in ("revolute", "cylindrical", "slider", "planar") else dot_z)
+                )
 
             # Canonical joint definition in world zero frame (skip flexible parts from locking kinematics)
             joint_entry: dict[str, Any] = {

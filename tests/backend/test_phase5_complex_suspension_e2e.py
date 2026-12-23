@@ -1,4 +1,4 @@
-"""Phase 5 End-to-End Complex Mechanical Assembly Verification (54 parts, 3+ hierarchy levels,
+"""Phase 5 End-to-End Complex Mechanical Assembly Verification (55 parts, 3+ hierarchy levels,
 4 joint types, multi-DOF coupled kinematics, part-level edit preserving interfaces + cache hits,
 flexible exemption, intentional defect injection, and save/reopen persistence).
 """
@@ -323,7 +323,7 @@ def build():
         encoding="utf-8",
     )
 
-    # Assembly with 54 part instances across 3 hierarchy levels and 4 joint types + rack_pinion coupling!
+    # Assembly with 55 part instances across 3 hierarchy levels and 4 joint types + rack_pinion coupling!
     # Count:
     # 1 subframe + 4 subframe_bolts + 4 subframe_washers = 9
     # 1 steering_rack + 1 pinion + 2 tie_rods + 2 rack_boots = 6 (running total: 15)

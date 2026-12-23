@@ -61,6 +61,11 @@ RESULT = {
         res = session.probe(script="try_fillet.py")
         assert res["result"]["valid"] is True
         assert res["result"]["volume_mm3"] > 0
+        # Also verify raw build123d.Shape assigned to `result` is safely auto-summarized without JSON crash
+        (work / "try_shape.py").write_text("from build123d import Box\nresult = Box(10, 20, 30)\n", encoding="utf-8")
+        res_shape = session.probe(script="try_shape.py")
+        assert res_shape["result"]["is_valid"] is True
+        assert res_shape["result"]["volume_mm3"] == 6000.0
         # Must NOT have created or set an active revision in root!
         assert session.revision is None
         assert not list(root.iterdir())

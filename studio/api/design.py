@@ -241,12 +241,12 @@ def send(req: Design):
         reference = screenshot(req.reference) if req.reference else (ws.job["reference"] if ws.job else None)
         source = ""
         if req.version:
-            model_file = ws.ROOT / req.version / "model.py"
             asm_file = ws.ROOT / req.version / "assembly.py"
-            if model_file.is_file():
-                source = model_file.read_text(encoding="utf-8")
-            elif asm_file.is_file():
+            model_file = ws.ROOT / req.version / "model.py"
+            if asm_file.is_file():
                 source = asm_file.read_text(encoding="utf-8")
+            elif model_file.is_file():
+                source = model_file.read_text(encoding="utf-8")
         text = req.text.strip()
         line = dict(
             role="user",

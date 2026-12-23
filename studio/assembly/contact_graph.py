@@ -34,7 +34,7 @@ _AABB_PAD = 2.0  # mm broadphase padding for direct contacts
 _CLEVIS_AXIAL_GAP_TOL = 18.0  # mm max axial gap for pinless coaxial clevis ear bores
 _COAXIAL_DIST_TOL = 0.2  # mm max axis-to-axis offset
 _RADIAL_BAND_TOL = 0.6  # mm max |r_a - r_b| direct contact fit band
-_AIR_GAP_RADIAL_TOL = 1.2  # mm max |r_a - r_b| air-gap coaxial tolerance
+_AIR_GAP_RADIAL_TOL = 1.5  # mm max |r_a - r_b| air-gap coaxial tolerance
 _CONE_ANGLE_TOL_RAD = float(np.radians(1.8))
 _PLANE_GAP_TOL = 0.3  # mm max opposing plane separation
 _SPHERE_CENTER_TOL = 0.25  # mm max concentric sphere center offset
@@ -268,14 +268,17 @@ def _extract_part_features(key: str, raw_shape) -> dict[str, Any]:
                 origin = np.asarray(cone.Location().Coord(), dtype=np.float64)
                 proj = (corners - origin) @ axis
                 z_min, z_max = float(np.min(proj)), float(np.max(proj))
-                semi = abs(float(cone.SemiAngle()))
+                semi_signed = float(cone.SemiAngle())
+                semi = abs(semi_signed)
+                taper_dir = axis if semi_signed >= 0.0 else -axis
                 ref_r = float(cone.RefRadius())
-                r_mid = max(0.0, ref_r + 0.5 * (z_min + z_max) * float(np.tan(float(cone.SemiAngle()))))
+                r_mid = max(0.0, ref_r + 0.5 * (z_min + z_max) * float(np.tan(semi_signed)))
                 cones.append(
                     {
                         "face_index": face_idx,
                         "origin": origin,
                         "axis": axis,
+                        "taper_dir": taper_dir,
                         "semi_angle": semi,
                         "radius": r_mid,
                         "z_min": z_min,
@@ -433,7 +436,8 @@ def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None
         for cb in fb.get("cones") or []:
             if not _boxes_near(ca["box"], cb["box"], pad=_AABB_PAD):
                 continue
-            if abs(float(np.dot(ca["axis"], cb["axis"]))) < _COS_1DEG:
+            # Cones must widen in the same direction (reject oppositely tapered hourglass pairs)
+            if float(np.dot(ca["taper_dir"], cb["taper_dir"])) < _COS_1DEG:
                 continue
             offset = _axis_offset(ca["origin"], ca["axis"], cb["origin"])
             if offset > _COAXIAL_DIST_TOL:

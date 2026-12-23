@@ -433,7 +433,7 @@ export function Header({
           ref={input}
           type="file"
           hidden
-          accept=".step,.stp"
+          accept=".step,.stp,.zip"
           onChange={(e) => {
             const file = e.target.files?.[0]
             if (file) open(file)

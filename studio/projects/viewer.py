@@ -115,21 +115,22 @@ def read_step_package(zip_path: Path, ident: str):
                     rel = Path(info.filename)
                     if rel.is_absolute() or ".." in rel.parts or rel.name.startswith(".") or "__MACOSX" in rel.parts:
                         continue
-                    total_bytes += info.file_size
-                    if total_bytes > 240 * 1024 * 1024:
-                        raise HTTPException(413, "解压后的 STEP 装配包超过 240 MB 限制")
                     dest = (extract_root / rel).resolve()
                     if not dest.is_relative_to(extract_root):
                         continue
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(info, "r") as src, dest.open("wb") as out:
-                        shutil.copyfileobj(src, out)
+                        while chunk := src.read(65536):
+                            total_bytes += len(chunk)
+                            if total_bytes > 240 * 1024 * 1024:
+                                raise HTTPException(413, "解压后的 STEP 装配包超过 240 MB 限制")
+                            out.write(chunk)
                     if dest.suffix.lower() in (".step", ".stp"):
                         with dest.open("rb") as fh:
                             if b"ISO-10303-21" in fh.read(4096).upper():
                                 step_files.append(dest)
-        except zipfile.BadZipFile as exc:
-            raise HTTPException(422, "无法解压 ZIP 装配包，请检查文件是否损坏") from exc
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise HTTPException(422, "无法解压 ZIP 装配包，请检查文件是否损坏或路径冲突") from exc
 
         if not step_files:
             raise HTTPException(422, "ZIP 装配包内未找到有效的 STEP / STP 文件")

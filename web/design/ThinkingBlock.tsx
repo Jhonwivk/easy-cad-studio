@@ -50,6 +50,15 @@ export function ThinkingBlock({
     }
   }, [content, open, active])
 
+  useEffect(() => {
+    if (!lightbox) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightbox(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [lightbox])
+
   if (!content && !active && thumbs.length === 0) return null
 
   const timeLabel = fmtSeconds(durationMs)

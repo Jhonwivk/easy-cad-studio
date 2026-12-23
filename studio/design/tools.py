@@ -52,7 +52,7 @@ TOOL_SPECS: dict[str, dict] = {
         "usage": "easycad check [--force]",
         "args": {"--force": "强制重新执行静态干涉检查"},
         "units": "重叠体积 mm³（> 1e-6 记为重叠），间隙 mm",
-        "output": "revision, status, total, excluded, tested, unknown, invalid, overlaps, targets, recheck",
+        "output": "revision, status, total, excluded, tested, unknown, invalid, overlaps (含 penetration_mm/separation_mm), expected_overlaps, floating_parts, mate_closure, targets, recheck",
         "example": "easycad check",
     },
     "contacts": {
@@ -63,7 +63,7 @@ TOOL_SPECS: dict[str, dict] = {
         },
         "units": "mm / deg",
         "output": "revision, grounded, inferred_joints, 或 part 级修改影响分析",
-        "example": "easycad contacts --part l_control_arm",
+        "example": "easycad contacts --part arm_left",
     },
     "inspect": {
         "summary": "读取零件拓扑与精确几何参数（面/边/实体索引、法向、轴线、直径、面积、边长、包围盒）。",
@@ -119,7 +119,7 @@ TOOL_SPECS: dict[str, dict] = {
         },
         "units": "比例尺 mm，像素 px",
         "output": "revision, path, image_url, views, parts, focus, ghost_others, overlaps_highlighted, width, height, bounds_mm",
-        "example": "easycad render --views iso,front --focus l_knuckle --ghost-others --out focus.png",
+        "example": "easycad render --views iso,front --focus hub_left --ghost-others --out focus.png",
     },
     "probe": {
         "summary": "在隔离沙箱中运行独立几何微探针脚本（验证扫掠/放样/圆角/Connector 等），不创建版本或修改当前模型。",
@@ -1591,6 +1591,9 @@ class ToolSession:
         )
         served_name = f"view-{out}"
         served_path = self.root / ident / served_name
+        if served_path.exists():
+            served_name = f"view-{Path(out).stem}-{uuid4().hex[:6]}.png"
+            served_path = self.root / ident / served_name
         served_path.parent.mkdir(parents=True, exist_ok=True)
         served_tmp = served_path.with_suffix(".png.tmp")
         served_tmp.write_bytes(work_png.read_bytes())
@@ -1635,11 +1638,15 @@ class ToolSession:
         compile(source, clean, "exec")
 
         out = Path(self._scratch.name) / f"probe-{uuid4().hex[:10]}"
+        probe_payload: dict = {"name": clean, "source": source}
+        skel_path = self.work / "skeleton.py"
+        if skel_path.is_file() and not skel_path.is_symlink() and skel_path.stat().st_size <= 200_000:
+            probe_payload["skeleton"] = skel_path.read_text(encoding="utf-8")
         res = SandboxRunner().run(
             "",
             out,
             self.stop,
-            inspection=({}, {"targets": [], "probe": {"name": clean, "source": source}}),
+            inspection=({}, {"targets": [], "probe": probe_payload}),
         )
         self.progress(
             step={
@@ -1761,7 +1768,7 @@ class ToolSession:
             diag = diagnose_assembly(assembly)
             return {"revision": ident, "diagnosis": diag}
 
-        parts = [p for p in report.get("parts") or [] if p.get("role", "solid") == "solid"]
+        parts = [p for p in report.get("parts") or [] if p.get("role", "solid") in ("solid", "flexible")]
         if not parts:
             raise ValueError("当前版本没有可分析的实体零件")
         geo = _geometry_dir(self.root, ident)
@@ -1817,7 +1824,7 @@ class ToolSession:
             raise ValueError("仿真脚本过大")
         code = script_path.read_text(encoding="utf-8")
         ident, report = self._active_revision(auto_build=True)
-        parts = [p for p in report.get("parts") or [] if p.get("role", "solid") == "solid"]
+        parts = [p for p in report.get("parts") or [] if p.get("role", "solid") in ("solid", "flexible")]
         if not parts:
             raise ValueError("当前版本没有可仿真的实体零件")
         geo = _geometry_dir(self.root, ident)
@@ -2000,6 +2007,7 @@ class ToolSession:
             req_id = match.group(1)
             res_tmp = self.rpc_dir / f"res-{req_id}.json.tmp"
             res_path = self.rpc_dir / f"res-{req_id}.json"
+            cmd = ""
             try:
                 if entry.is_symlink() or not entry.is_file() or entry.stat().st_size > 262_144:
                     raise ValueError("非法 RPC 请求文件")
