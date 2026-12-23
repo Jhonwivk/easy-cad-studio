@@ -46,6 +46,10 @@ def main():
     error = ctypes.c_char_p()
     if lib.sandbox_init(sys.argv[1].encode(), 0, ctypes.byref(error)) != 0:
         raise RuntimeError(error.value)
+    # Allow standard Python `import` of user modules inside the isolated task folder (never overriding studio.*)
+    task_root = str(Path("..").resolve())
+    if task_root not in sys.path:
+        sys.path.append(task_root)
     sys.argv = ["model.py"]
     run()
 

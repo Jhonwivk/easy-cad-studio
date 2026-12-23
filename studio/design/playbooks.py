@@ -13,15 +13,12 @@ PLAYBOOKS: dict[str, dict[str, str]] = {
         "title": "复杂装配模块化工程组织（Skeleton + Parts + Assembly）",
         "summary": "何时将单文件 model.py 拆分为 skeleton.py + parts/<slug>.py + assembly.py，启用单零件缓存与错误隔离。",
         "body": (
-            "当装配超过 ~6 个零件、存在左右镜像/重复标准件、或需要多轮局部修改时，优先采用模块化目录：\n"
-            "1. skeleton.py：仅放全局关键尺寸、硬点坐标与装配基准常量（纯 Python / math / numpy），作为单一真值源。\n"
-            "2. parts/<slug>.py：每个独立零件定义 build() -> define_part(slug, shape, connectors={...}, material=..., role='solid|flexible')。\n"
-            "   - 零件在自身最简单的局部坐标系（原点/主轴对齐）建模，不手算世界旋转矩阵。\n"
-            "   - 任何对外装配接口（孔轴线、安装平面、球心）都通过 Connector 命名挂出。\n"
-            "3. assembly.py：通过 load_part(slug) 加载零件，place(part, key, label, group=[...], mirror='YZ'|'XZ'|'XY') 实例部署，"
-            "ground(key) 固定基准件，再用 mate(...) 自动计算精确世界姿态。\n"
-            "4. 分批渐进上屏（强交互最佳实践）：切忌把 20+ 个零件全写完才第一次构建！先写完 skeleton.py + 第 1 个核心子装配（3~6 个基础件）与初版 assembly.py，立即运行一次 easycad build 让工程师在三维视口看到基础结构成型，再分 2~3 批追加其余子装配与紧固件（先前零件自动命中 .part_cache 毫秒复用）。\n"
-            "收益：工程师可实时看着模型逐层长出；修改单个 parts/<slug>.py 仅重算该零件；若某零件报错，已构建的其余零件仍会先上屏预览。"
+            "当装配零件较多、存在对称镜像/重复标准件或需要多轮局部改型时，可选用多文件组织（也支持任意自定义 Python 模块与标准 import）：\n"
+            "1. 共享参数模块（如 skeleton.py 或任意自定义辅助模块）：存放关键尺寸、硬点或可复用几何构造函数。\n"
+            "2. parts/<slug>.py：可选用 define_part(slug, shape, connectors={...}, material=..., role='solid|flexible') 获得单零件 .part_cache 增量缓存与单件故障隔离。\n"
+            "   - 零件可在自身局部坐标系建模，对外装配接口通过 Connector 命名挂出。\n"
+            "3. assembly.py（或 model.py）：既可直接 import 自定义模块，也可通过 load_part(slug)、place(...)、ground(...)、mate(...) 自动计算世界姿态。\n"
+            "4. 渐进预览提示（可选）：大型装配可在关键阶段运行 easycad build --fast 快速上屏预览（跳过耗时的全量 STEP 往返），定稿时运行 easycad build 完成完整导出核验。"
         ),
     },
     "mates": {
@@ -36,7 +33,7 @@ PLAYBOOKS: dict[str, dict[str, str]] = {
             "- place(part_def, 'arm_l', '左连杆', group=['主机构', '左侧'])\n"
             "- place(part_def, 'arm_r', '右连杆', group=['主机构', '右侧'], mirror='XZ')  # 自动镜像实体与全部 Connector\n"
             "- mate(a, conn_a, b, conn_b, kind='fastened|revolute|slider|cylindrical|ball|planar', offset=0, rotate_deg=0, flip=False, limits=(lo, hi), label='...')\n"
-            "- couple(kind='gear|rack_pinion|screw', joint_a=0, joint_b=1, ratio=..., radius_mm=..., pitch_mm=...)\n"
+            "- couple(kind='gear|rack_pinion|screw|planetary|phase|linear', joint_a=0, joint_b=1, ratio=..., phase_deg=..., terms=[{'joint':0,'coeff':1}, ...])\n"
             "要点：零件外形改版时保持命名 Connector 语义不变，原有装配与运动副自动保持；若确需移动硬点，先用 easycad contacts --part KEY 评估邻件影响。"
         ),
     },
@@ -72,7 +69,7 @@ PLAYBOOKS: dict[str, dict[str, str]] = {
             "2. 单/多自由度耦合试动：\n"
             "   - 单副行程抽检：easycad drive --joint 0 --sweep --steps 9 --clearance partA:partB\n"
             "   - 多自由度耦合姿态（如轮跳+转向）：easycad drive --drivers 0:15,1:20（闭链过约束排障可加 --graceful 查看 degraded_joints）。\n"
-            "3. 全行程防漏检扫掠 / 撞停 / 拆装 / 动力学：在用户要求或确认后调用 easycad dmu --verify --find-stop --envelope --disassembly --dynamics，或用 easycad sim script.py 自定义 Exudyn/CasADi/Coal 仿真。\n"
+            "3. 全行程防漏检扫掠 / 撞停 / 拆装 / 动力学：可自主调用 easycad dmu --verify --find-stop --envelope --disassembly --dynamics，或用 easycad sim script.py 编写任意 Exudyn/CasADi/Coal/OCP Python 脚本做定制运动学与力学验证。\n"
             "4. 发现碰撞或干涉时，结合 separation_mm、撞停姿态角与包络间隙定位具体零件尺寸并局部修正，严禁静默删减约束或缩小目标行程。"
         ),
     },

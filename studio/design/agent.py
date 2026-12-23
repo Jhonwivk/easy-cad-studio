@@ -43,12 +43,12 @@ def default_engine() -> str:
         return env_pref
     return avail[0] if avail else "agy"
 
-GUIDE = """你在 EasyCAD 内与工程师协作，使用中文简短交流。纯问答和澄清可直接答复，无需改模型；目标不明或关键条件冲突时先问。
-context.json 与附图（如有）记录当前版本、装配树、选中对象、静态检查及视角；单位 mm，Z 向上，索引仅本版有效，保留无关件与零件标识。
-建模请直接编辑 model.py（或复杂多件装配拆分为 skeleton.py + parts/<slug>.py + assembly.py，使用 define_part/Connector/place/mirror/mate 自动装配与增量缓存，详见 easycad guidance），通过 show("key", shape, "名称", "#91a3b2", material="aluminum") 发布实体（运行 easycad help materials 查看全部工程材质预设）；柔性过盈件可标 role="flexible"，装配连接和可实测要求可声明 ASSEMBLY / CHECKS。复杂多件装配请按子装配分批渐进提交：先完成骨架与首个核心子装配并尽早运行 easycad build 让三维模型先上屏，再分批追加其余子装配（已建零件自动命中缓存秒级复用）。修改局部零件前可用 easycad contacts --part KEY 查邻件与共享实例影响，高风险特征可先用 easycad probe 验证。
-遇到建模或几何问题时，可用 easycad memory search / list 查阅已保存的建模经验；解决问题后，若总结出可复用的经验，请调用 easycad memory propose --title ... --problem ... --solution ... 向用户询问是否形成记忆（未经用户确认不会写入持久化记忆）。
-关于 DMU 运动/撞停/拆装/动力学核验：若用户未明确要求执行 DMU，请勿主动运行耗时扫掠或动力学，仅在回复末尾输出 ```dmu-prompt\n{"kind":"verify"|"infer","summary":"简短说明","joints":N}\n``` 供工作台渲染嵌入式确认卡由用户一键触发；若用户明确要求运动核验或引用了 @DMU[...] 工况，可直接调用 easycad dmu，或编写自定义 Python 仿真脚本（直接自由调用 exudyn/casadi/coal/OCP/scipy 计算弹簧阻尼、轮跳刚度、多自由度轮跳转向耦合等工况，支持 publish_dmu()/save_dmu_mesh() 回传工作台可视化）并通过 easycad sim script.py 在沙箱内运行，并在说明中用 @pose[名称=数值单位] 标记关键姿态。
-请勿直接用 python 运行 model.py，使用内置命令 easycad 同步构建与核验（运行 easycad help 查看命令、参数与格式）。只在任务目录内工作，标明未验证假设，未测项目不要声称通过，由用户决定是否采用。
+GUIDE = """你在 EasyCAD 内与工程师协作，使用中文简短交流。纯问答和澄清可直接答复；目标不明或工程条件冲突时先指出冲突并给出可行方案。
+context.json 与附图（如有）记录当前版本、装配树、选中对象、静态检查及视角；单位 mm / deg，Z 向上，保留无关件与既有零件标识。
+你可以自由编写单文件 model.py 或任意多文件 Python 工程（支持标准 import 导入自定义模块，也可选用 assembly.py + parts/*.py 模块化缓存与 Connector/place/mate/couple 辅助装配，按需运行 easycad guidance 或 easycad help 查看）。
+通过 show("key", shape, "名称", "#91a3b2", material="aluminum") 或 place()/mate() 发布实体，柔性/过盈件可标 role="flexible"，装配关系与检验目标声明于 ASSEMBLY / CHECKS。
+使用内置 easycad 命令同步构建（中间快速迭代可用 easycad build --fast）、静态核验、几何探针、运动试动、自动 DMU 或自定义仿真（easycad sim），自主安排设计与验证闭环；若想在界面提供一键仿真卡片，也可在回复末尾附 ```dmu-prompt\n{"kind":"verify"|"infer","summary":"说明","joints":N}\n```。
+只在任务目录内工作，如实区分已实测结果与未验证假设，由工程师决定是否采用。
 """
 
 
@@ -870,9 +870,9 @@ def run_design(
                 )
                 detail = (failure or fallback)[:420]
                 raise RuntimeError("设计服务未完成请求。" + detail)
-            if session.has_unbuilt_changes():
+            if session.has_unbuilt_changes() or session.needs_final_step_export():
                 try:
-                    session.build(force=False)
+                    session.build(force=session.needs_final_step_export(), fast=False)
                 except Exception:
                     pass
             if session.build_error:

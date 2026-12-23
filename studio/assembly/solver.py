@@ -158,13 +158,60 @@ def _mate_residual_sx(link: dict, poses: dict[str, ca.SX]) -> tuple[list[ca.SX],
     return [pos_err], [cross[0], cross[1], cross[2]]
 
 
+def _coupling_joint_indices(coupling: dict, n_joints: int) -> list[int]:
+    """Return all valid joint indices participating in a coupling relation."""
+    raw: list[int] = []
+    if coupling.get("terms"):
+        raw.extend(int(t["joint"]) for t in coupling["terms"] if isinstance(t, dict) and t.get("joint") is not None)
+    for field in ("joint_a", "joint_b", "joint_sun", "joint_ring", "joint_carrier"):
+        if coupling.get(field) is not None:
+            raw.append(int(coupling[field]))
+    out: list[int] = []
+    for idx in raw:
+        if 0 <= idx < n_joints and idx not in out:
+            out.append(idx)
+    return out
+
+
 def _coupling_residual_sx(
     coupling: dict,
     joint_vars: dict[int, ca.SX],
     joints: list[dict],
 ) -> ca.SX | None:
-    """Symbolic residual for mechanical couplings: gear, rack_pinion, screw."""
-    kind = coupling.get("kind")
+    """Symbolic residual for mechanical couplings: gear, phase, rack_pinion, screw, planetary, or general linear terms."""
+    kind = coupling.get("kind") or "gear"
+    offset = float(coupling.get("offset") or 0.0)
+
+    if coupling.get("terms"):
+        expr = ca.SX(offset)
+        used = False
+        for term in coupling["terms"]:
+            j_idx = int(term["joint"])
+            coeff = float(term.get("coeff", 1.0))
+            if j_idx in joint_vars and int(joint_vars[j_idx].shape[0]) >= 1:
+                expr = expr + coeff * joint_vars[j_idx][0]
+                used = True
+        return expr if used else None
+
+    if kind == "planetary" or (coupling.get("z_sun") is not None and coupling.get("z_ring") is not None):
+        zs = float(coupling.get("z_sun") or 1.0)
+        zr = float(coupling.get("z_ring") or 1.0)
+        expr = ca.SX(offset)
+        used = False
+        js = coupling.get("joint_sun")
+        jr = coupling.get("joint_ring")
+        jc = coupling.get("joint_carrier")
+        if js is not None and int(js) in joint_vars and int(joint_vars[int(js)].shape[0]) >= 1:
+            expr = expr + zs * joint_vars[int(js)][0]
+            used = True
+        if jr is not None and int(jr) in joint_vars and int(joint_vars[int(jr)].shape[0]) >= 1:
+            expr = expr + zr * joint_vars[int(jr)][0]
+            used = True
+        if jc is not None and int(jc) in joint_vars and int(joint_vars[int(jc)].shape[0]) >= 1:
+            expr = expr - (zs + zr) * joint_vars[int(jc)][0]
+            used = True
+        return expr if used else None
+
     ja = coupling.get("joint_a")
     jb = coupling.get("joint_b")
     if ja is None or jb is None:
@@ -172,30 +219,28 @@ def _coupling_residual_sx(
     ja, jb = int(ja), int(jb)
     if ja not in joint_vars or jb not in joint_vars:
         return None
+    if int(joint_vars[ja].shape[0]) < 1 or int(joint_vars[jb].shape[0]) < 1:
+        return None
     qa = joint_vars[ja][0]
     qb = joint_vars[jb][0]
     ratio = float(coupling.get("ratio", 1.0))
-    if kind == "gear":
-        # Default external spur gear reverses sign if ratio < 0; qb = ratio * qa
-        return qb - ratio * qa
+    if kind in ("gear", "phase", "linear"):
+        return qb - ratio * qa + offset
     if kind == "rack_pinion":
-        # radius_mm (or pitch_radius): linear mm = (angle_deg * pi/180) * radius_mm * sign
         radius = float(coupling.get("radius_mm") or coupling.get("pitch_radius") or ratio)
-        # Identify which joint is revolute vs slider
         if joints[ja]["kind"] == "revolute" and joints[jb]["kind"] == "slider":
-            return qb - (qa * (pi / 180.0)) * radius
+            return qb - (qa * (pi / 180.0)) * radius + offset
         if joints[jb]["kind"] == "revolute" and joints[ja]["kind"] == "slider":
-            return qa - (qb * (pi / 180.0)) * radius
-        return qb - ratio * qa
+            return qa - (qb * (pi / 180.0)) * radius + offset
+        return qb - ratio * qa + offset
     if kind == "screw":
-        # pitch_mm per 360 deg revolution: linear mm = (angle_deg / 360) * pitch_mm
         pitch = float(coupling.get("pitch_mm") or coupling.get("lead_mm") or ratio)
         if joints[ja]["kind"] == "revolute" and joints[jb]["kind"] == "slider":
-            return qb - (qa / 360.0) * pitch
+            return qb - (qa / 360.0) * pitch + offset
         if joints[jb]["kind"] == "revolute" and joints[ja]["kind"] == "slider":
-            return qa - (qb / 360.0) * pitch
-        return qb - ratio * qa
-    return None
+            return qa - (qb / 360.0) * pitch + offset
+        return qb - ratio * qa + offset
+    return qb - ratio * qa + offset
 
 
 class KinematicChainModel:
@@ -238,16 +283,11 @@ class KinematicChainModel:
                     if j["a"] in active or j["b"] in active:
                         active.update((j["a"], j["b"]))
                 for c in self.couplings:
-                    ja, jb = c.get("joint_a"), c.get("joint_b")
-                    if (
-                        ja is not None
-                        and jb is not None
-                        and 0 <= int(ja) < len(self.joints)
-                        and 0 <= int(jb) < len(self.joints)
-                    ):
-                        j_a, j_b = self.joints[int(ja)], self.joints[int(jb)]
-                        if ({j_a["a"], j_a["b"]} & active) or ({j_b["a"], j_b["b"]} & active):
-                            active.update((j_a["a"], j_a["b"], j_b["a"], j_b["b"]))
+                    c_idxs = _coupling_joint_indices(c, len(self.joints))
+                    if len(c_idxs) >= 2:
+                        c_parts = {pt for idx in c_idxs for pt in (self.joints[idx]["a"], self.joints[idx]["b"])}
+                        if c_parts & active:
+                            active.update(c_parts)
                 if len(active) == prev:
                     break
         else:

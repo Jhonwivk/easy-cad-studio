@@ -40,12 +40,15 @@ from studio.projects.workspace import summarize_revision_diff
 
 TOOL_SPECS: dict[str, dict] = {
     "build": {
-        "summary": "在隔离沙箱中同步执行 model.py，实时更新工作台三维预览并返回几何摘要。",
-        "usage": "easycad build [--force]",
-        "args": {"--force": "即使 model.py 与上次构建相同也重新计算"},
+        "summary": "在隔离沙箱中同步执行 model.py 或 assembly.py，实时更新工作台三维预览并返回几何摘要。",
+        "usage": "easycad build [--force] [--fast]",
+        "args": {
+            "--force": "即使源码与上次构建相同也重新计算",
+            "--fast": "中间快速迭代构建（跳过耗时的全量 STEP 导出回读；定稿构建会自动补齐 STEP 校验）",
+        },
         "units": "长度 mm，体积 mm³，直径 mm",
         "output": "revision, reused, parts, exchange, assembly, requirements_declared",
-        "example": "easycad build",
+        "example": "easycad build --fast",
     },
     "check": {
         "summary": "同步运行静态实体干涉求交与 CHECKS 要求实测；若 model.py 有改动则先自动构建。",
@@ -99,7 +102,7 @@ TOOL_SPECS: dict[str, dict] = {
             "--drivers": "多自由度耦合驱动，逗号分隔 idx:val（例如 0:15,1:20 同时驱动上跳与转向）",
             "--graceful": "闭链过约束冲突时降级放开冲突闭环副并显式报告 degraded_joints",
             "--sweep": "沿 limits 行程均匀采样多姿态并检测运动干涉",
-            "--steps": "行程采样点数（2~11，默认 5）",
+            "--steps": "行程采样点数（2~721，默认 5；例如 361 可按 1° 步长采样 0~360°）",
             "--clearance": "仅配合 --sweep；逗号分隔的零件对（如 stop_block:rocker_arm,stop_block:handle），返回各姿态精确 OCCT 最小间隙与全行程最小值",
         },
         "units": "转动副 deg，移动副 mm，位移 translation_mm (mm)，重叠 overlap_mm3 (mm³)，间隙 distance_mm (mm)",
@@ -152,7 +155,7 @@ TOOL_SPECS: dict[str, dict] = {
         "example": "easycad sim wheel_rate.py",
     },
     "dmu": {
-        "summary": "受控执行工业级 DMU 核验（雅可比 DOF/死点诊断、零漏报扫掠与二分撞停、纯 B-Rep 自动配副、DFA 拆装通道、Exudyn 动力学载荷）。仅在用户明确要求或确认后调用。",
+        "summary": "执行工业级 DMU 核验（雅可比 DOF/死点诊断、零漏报扫掠与二分撞停、纯 B-Rep 自动配副、DFA 拆装通道、Exudyn 动力学载荷），结果同步写入工作台 DMU 面板。",
         "usage": "easycad dmu (--diagnose | --verify [--joint N] [--min-gap MM] [--find-stop] [--envelope] | --infer | --disassembly [--part KEY] | --dynamics --joint N [--rpm 60] [--torque 500] [--gravity 0,0,-9806.65])",
         "args": {
             "--diagnose": "秒级运行解析雅可比 SVD 自由度、过约束、闭链残差与死点诊断",
@@ -347,6 +350,7 @@ def parse_args(argv):
         tok = rest[i]
         if tok in (
             "--force",
+            "--fast",
             "--overlaps",
             "--ghost-others",
             "--sweep",
@@ -690,6 +694,7 @@ class ToolSession:
                     design=True,
                     project_files=project_files,
                     cache_dir=self.cache_dir,
+                    skip_step=True,
                 )
                 if cancel.is_set() or self.stop.is_set():
                     return
@@ -725,16 +730,27 @@ class ToolSession:
         return self.model_path.read_text(encoding="utf-8")
 
     def _read_workspace_sources(self) -> tuple[str, str, dict[str, str] | None]:
-        """Return (fingerprint, single_file_code, modular_project_files_or_None)."""
+        """Return (fingerprint, entry_code, project_files_or_None)."""
         if is_modular_workspace(self.work):
             files = collect_project_files(self.work)
-            if not files.get("assembly.py", "").strip():
+            entry_code = files.get("assembly.py") or files.get("model.py") or ""
+            if not entry_code.strip():
                 return ("", "", files)
-            return (project_fingerprint(self.work), files["assembly.py"], files)
+            return (project_fingerprint(self.work), entry_code, files)
         code = self._read_model_source()
         if not code.strip():
             return ("", "", None)
         return (project_fingerprint(self.work), code, None)
+
+    def needs_final_step_export(self) -> bool:
+        """True if the current latest revision skipped full STEP export/readback (`--fast` or live preview)."""
+        if not self.revision:
+            return False
+        try:
+            rep = self._load_report(self.revision)
+        except Exception:
+            return False
+        return bool((rep.get("exchange") or {}).get("deferred"))
 
     def has_unbuilt_changes(self) -> bool:
         sig, _, _ = self._read_workspace_sources()
@@ -762,7 +778,7 @@ class ToolSession:
             raise ValueError("当前尚无已构建几何，请先编写 model.py 或 assembly.py 并运行 easycad build")
         return ident, self._load_report(ident)
 
-    def build(self, *, force: bool = False) -> dict:
+    def build(self, *, force: bool = False, fast: bool = False) -> dict:
         source_sig, code, project_files = self._read_workspace_sources()
         if not source_sig:
             raise ValueError("model.py 或 assembly.py 为空，无法构建几何")
@@ -772,36 +788,40 @@ class ToolSession:
             self._cancel_live_preview()
         if not force and self.revision and not self.finish_pending and source_sig == self.last_built_source:
             report = self._load_report(self.revision)
-            return self._build_response(self.revision, report, reused=True)
+            if fast or not (report.get("exchange") or {}).get("deferred"):
+                return self._build_response(self.revision, report, reused=True)
         with self._live_lock:
             if not force and not self.finish_pending and self._live_ready_rev and source_sig == self._live_ready_code:
-                ident = self._live_ready_rev
-                report = self._live_ready_report or self._load_report(ident)
-                self._live_ready_code = ""
-                self.finish_pending = False
-                self.last_built_source = source_sig
-                self.revision = ident
-                self.build_error = ""
-                self._last_report = report
-                self._last_check_rev = None
-                self._last_check = None
-                self._last_contacts_rev = None
-                self._last_contacts = None
-                ex = report.get("exchange") or {}
-                self.progress(
-                    status="已完成几何构建",
-                    preview={"id": ident, "report": report},
-                    step={
-                        "id": self._next_step_id("build"),
-                        "kind": "build",
-                        "title": "确认 B-Rep 实体与 STEP 回读",
-                        "detail": f"{len(report.get('parts') or [])} 件 · STEP {ex.get('read', 0)}/{ex.get('expected', 0)} 一致",
-                        "parts": [p["key"] for p in (report.get("parts") or [])[-4:]],
-                        "state": "done",
-                        "duration_ms": 1,
-                    },
-                )
-                return self._build_response(ident, report, reused=False)
+                live_rep = self._live_ready_report or self._load_report(self._live_ready_rev)
+                if fast or not (live_rep.get("exchange") or {}).get("deferred"):
+                    ident = self._live_ready_rev
+                    report = live_rep
+                    self._live_ready_code = ""
+                    self.finish_pending = False
+                    self.last_built_source = source_sig
+                    self.revision = ident
+                    self.build_error = ""
+                    self._last_report = report
+                    self._last_check_rev = None
+                    self._last_check = None
+                    self._last_contacts_rev = None
+                    self._last_contacts = None
+                    ex = report.get("exchange") or {}
+                    self.progress(
+                        status="已完成几何构建",
+                        preview={"id": ident, "report": report},
+                        step={
+                            "id": self._next_step_id("build"),
+                            "kind": "build",
+                            "title": "确认 B-Rep 实体预览" if ex.get("deferred") else "确认 B-Rep 实体与 STEP 回读",
+                            "detail": f"{len(report.get('parts') or [])} 件 · "
+                            + ("快速预览就绪" if ex.get("deferred") else f"STEP {ex.get('read', 0)}/{ex.get('expected', 0)} 一致"),
+                            "parts": [p["key"] for p in (report.get("parts") or [])[-4:]],
+                            "state": "done",
+                            "duration_ms": 1,
+                        },
+                    )
+                    return self._build_response(ident, report, reused=False)
 
         self.finish_pending = False
         self.last_built_source = source_sig
@@ -881,6 +901,7 @@ class ToolSession:
                 design=True,
                 project_files=project_files,
                 cache_dir=self.cache_dir,
+                skip_step=fast,
             )
             exchange = report["exchange"]
             if not exchange["valid"] or exchange["expected"] != exchange["read"]:
@@ -1685,12 +1706,12 @@ class ToolSession:
     def probe(self, *, script: str) -> dict:
         """Execute an isolated geometry micro-probe script in SandboxRunner without touching revisions."""
         clean = str(script or "").strip()
-        if not clean or "/" in clean or "\\" in clean or not clean.endswith(".py"):
-            raise ValueError("probe 脚本必须是工作目录内的普通 .py 文件名")
-        script_path = self.work / clean
-        if script_path.is_symlink() or not script_path.is_file():
+        if not clean or clean.startswith("/") or ".." in Path(clean).parts or not clean.endswith(".py"):
+            raise ValueError("probe 脚本必须是工作目录内的相对 .py 路径")
+        script_path = (self.work / clean).resolve()
+        if not script_path.is_relative_to(self.work.resolve()) or script_path.is_symlink() or not script_path.is_file():
             raise ValueError(f"找不到探测脚本: {clean}")
-        if script_path.stat().st_size > 300_000:
+        if script_path.stat().st_size > 500_000:
             raise ValueError("探测脚本过大")
         source = script_path.read_text(encoding="utf-8")
         compile(source, clean, "exec")
@@ -1700,11 +1721,13 @@ class ToolSession:
         skel_path = self.work / "skeleton.py"
         if skel_path.is_file() and not skel_path.is_symlink() and skel_path.stat().st_size <= 200_000:
             probe_payload["skeleton"] = skel_path.read_text(encoding="utf-8")
+        aux_files = collect_project_files(self.work)
         res = SandboxRunner().run(
             "",
             out,
             self.stop,
             inspection=({}, {"targets": [], "probe": probe_payload}),
+            aux_files=aux_files,
         )
         self.progress(
             step={
@@ -1868,16 +1891,47 @@ class ToolSession:
             "dynamics": dyn_cfg,
         }
         res = SandboxRunner().run("", out, self.stop, inspection=(files, {"targets": [], "dmu": dmu_spec}))
+        if verify or disassembly or dynamics:
+            import shutil
+
+            dmu_dir = self.root / ident / "dmu"
+            dmu_dir.mkdir(parents=True, exist_ok=True)
+            geo_out = out / "geometry"
+            if geo_out.is_dir():
+                for child in geo_out.iterdir():
+                    if child.is_file() and (child.name.startswith("x-dmu-") or child.name.startswith("env-")) and child.name.endswith(".json"):
+                        shutil.copy2(child, dmu_dir / child.name)
+            rep_doc = dict(res)
+            rep_doc["version"] = ident
+            rep_doc["generated_at"] = round(time.time(), 3)
+            write_json(dmu_dir / "dmu_report.json", rep_doc)
+            sweeps = res.get("sweeps") or []
+            col_cnt = sum(1 for s in sweeps if s.get("has_collision"))
+            summary_txt = (
+                f"{len(sweeps)} 个运动副扫掠 · " + (f"检出 {col_cnt} 处碰撞" if col_cnt else "全行程零碰撞")
+                if sweeps
+                else "DMU 拆装/力学分析完成"
+            )
+            self.progress(
+                thinking_entry={
+                    "id": self._next_step_id("think-dmu"),
+                    "title": "自动 DMU 运动与碰撞核验",
+                    "text": summary_txt,
+                    "active": False,
+                    "group_key": "dmu",
+                }
+            )
         return {"revision": ident, **res}
 
     def sim(self, *, script: str) -> dict:
         import shutil
 
-        if not script or "/" in script or "\\" in script or not script.endswith(".py"):
-            raise ValueError("sim 需要工作目录内的普通 .py 脚本名（如 wheel_rate.py）")
-        script_path = self.work / script
-        if script_path.is_symlink() or not script_path.is_file():
-            raise ValueError(f"找不到仿真脚本: {script}")
+        clean = str(script or "").strip()
+        if not clean or clean.startswith("/") or ".." in Path(clean).parts or not clean.endswith(".py"):
+            raise ValueError("sim 需要工作目录内的相对 .py 脚本路径（如 wheel_rate.py）")
+        script_path = (self.work / clean).resolve()
+        if not script_path.is_relative_to(self.work.resolve()) or script_path.is_symlink() or not script_path.is_file():
+            raise ValueError(f"找不到仿真脚本: {clean}")
         if script_path.stat().st_size > 1_000_000:
             raise ValueError("仿真脚本过大")
         code = script_path.read_text(encoding="utf-8")
@@ -1899,7 +1953,8 @@ class ToolSession:
                 },
             },
         }
-        res = SandboxRunner().run("", out, self.stop, inspection=(files, spec))
+        aux_files = collect_project_files(self.work)
+        res = SandboxRunner().run("", out, self.stop, inspection=(files, spec), aux_files=aux_files)
         published = False
         meshes = list(res.get("meshes") or [])
         if res.get("dmu_report") or meshes:
@@ -1927,7 +1982,13 @@ class ToolSession:
 
     def dispatch(self, cmd: str, params: dict) -> dict:
         if cmd == "build":
-            return {"ok": True, **self.build(force=bool(params.get("force", False)))}
+            return {
+                "ok": True,
+                **self.build(
+                    force=bool(params.get("force", False)),
+                    fast=bool(params.get("fast", False)),
+                ),
+            }
         if cmd == "check":
             return {"ok": True, **self.check(force=bool(params.get("force", False)))}
         if cmd == "contacts":

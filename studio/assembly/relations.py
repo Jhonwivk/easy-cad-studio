@@ -20,7 +20,7 @@ TOL = 1e-5
 
 
 class Link(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
     a: str
     b: str
     label: str = ""
@@ -41,19 +41,33 @@ class Mate(Link):
     value: FiniteFloat = 0
 
 
+class CouplingTerm(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    joint: int = Field(ge=0)
+    coeff: FiniteFloat = 1.0
+
+
 class Coupling(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    kind: Literal["gear", "rack_pinion", "screw"]
-    joint_a: int = Field(ge=0)
-    joint_b: int = Field(ge=0)
+    model_config = ConfigDict(extra="allow")
+    kind: str = "gear"
+    joint_a: int | None = Field(default=None, ge=0)
+    joint_b: int | None = Field(default=None, ge=0)
     ratio: FiniteFloat = 1.0
     radius_mm: FiniteFloat | None = None
     pitch_mm: FiniteFloat | None = None
+    phase_deg: FiniteFloat | None = None
+    offset: FiniteFloat = 0.0
+    terms: list[CouplingTerm] | None = None
+    joint_sun: int | None = Field(default=None, ge=0)
+    joint_ring: int | None = Field(default=None, ge=0)
+    joint_carrier: int | None = Field(default=None, ge=0)
+    z_sun: FiniteFloat | None = None
+    z_ring: FiniteFloat | None = None
     label: str = ""
 
 
 class Definition(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
     grounded: list[str] = Field(default_factory=list)
     joints: list[Joint] = Field(default_factory=list)
     constraints: list[Mate] = Field(default_factory=list)
@@ -162,11 +176,25 @@ def evaluate(raw, parts, folder: Path):
         except (IndexError, KeyError, ValueError, OSError):
             m["status"] = "invalid"
             checks.append(f"{m['a']} / {m['b']} · 请检查几何引用")
+    n_joints = len(result["joints"])
     for c in result.get("couplings") or []:
-        if c["joint_a"] == c["joint_b"] or not (
-            0 <= c["joint_a"] < len(result["joints"]) and 0 <= c["joint_b"] < len(result["joints"])
-        ):
-            checks.append(f"耦合副 {c.get('label') or c['kind']} 引用的运动副序号无效")
+        cname = c.get("label") or c.get("kind") or "coupling"
+        if c.get("terms"):
+            t_joints = [int(t["joint"]) for t in c["terms"]]
+            if len(t_joints) < 1 or any(not (0 <= idx < n_joints) for idx in t_joints):
+                checks.append(f"耦合副 {cname} 的 terms 引用了无效运动副序号")
+        elif c.get("kind") == "planetary" or (c.get("z_sun") is not None and c.get("z_ring") is not None):
+            ports = [
+                int(idx)
+                for idx in (c.get("joint_sun"), c.get("joint_ring"), c.get("joint_carrier"))
+                if idx is not None
+            ]
+            if len(ports) < 2 or len(set(ports)) != len(ports) or any(not (0 <= idx < n_joints) for idx in ports):
+                checks.append(f"行星耦合副 {cname} 需至少指定两个不重复的有效运动副序号")
+        else:
+            ja, jb = c.get("joint_a"), c.get("joint_b")
+            if ja is None or jb is None or ja == jb or not (0 <= ja < n_joints and 0 <= jb < n_joints):
+                checks.append(f"耦合副 {cname} 引用的运动副序号无效")
     result.update(issues=checks, unlinked=sorted(keys - linked - set(result["grounded"])))
     if not checks and result["joints"] and result["grounded"]:
         from studio.assembly.solver import diagnose_assembly

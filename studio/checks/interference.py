@@ -593,7 +593,7 @@ def sweep_interference(
     if not limits or len(limits) != 2:
         raise ValueError("该运动副未声明 limits 行程范围，无法自动采样")
     lo, hi = float(limits[0]), float(limits[1])
-    count = max(2, min(int(steps), 11))
+    count = max(2, min(int(steps), 721))
     values = sorted({round(v, 5) for v in np.linspace(lo, hi, count).tolist()} | ({0.0} if lo <= 0 <= hi else set()))
 
     tracked_pairs: list[tuple[str, str]] = []

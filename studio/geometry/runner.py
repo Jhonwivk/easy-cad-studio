@@ -41,6 +41,8 @@ class SandboxRunner:
         project_files: dict[str, str] | None = None,
         cache_dir: Path | None = None,
         package_dir: Path | None = None,
+        skip_step: bool = False,
+        aux_files: dict[str, str] | None = None,
     ):
         if sys.platform != "darwin":
             raise RuntimeError("当前版本的建模执行器需要 macOS")
@@ -54,6 +56,8 @@ class SandboxRunner:
             files, spec = inspection
             if source or viewer or snapshot or design or original:
                 raise ValueError("检查只读取当前版本的几何")
+            if aux_files:
+                save_modular_sources(folder, aux_files, write_manifest=False)
             for i, path in enumerate(files.values()):
                 if not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1:
                     raise ValueError("零件原始几何不可用")
@@ -84,7 +88,9 @@ class SandboxRunner:
         work = folder / "geometry"
         work.mkdir()
         if design:
-            (folder / "design.json").write_text(json.dumps({"roots": structure or []}))
+            (folder / "design.json").write_text(
+                json.dumps({"roots": structure or [], "skip_step": bool(skip_step)})
+            )
         if original:
             shutil.copyfile(original, work / "input.step")
         roots = [

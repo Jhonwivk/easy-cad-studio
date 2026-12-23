@@ -16,14 +16,66 @@ import shutil
 from pathlib import Path
 from uuid import uuid4
 
-CACHE_SCHEMA_VERSION = "part-cache-v1"
+CACHE_SCHEMA_VERSION = "part-cache-v2"
 _SAFE_SLUG = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,79}$")
+_SAFE_SEG = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,79}$")
 _MAX_FILE_BYTES = 2_000_000
+_RESERVED_TOP_NAMES = {
+    "studio",
+    "studio.py",
+    "worker.py",
+    "context.json",
+    "inputs.json",
+    "appearance.json",
+    "project_files.json",
+    "design.json",
+    "inspect.json",
+    "part_cache",
+    "geometry",
+}
+
+
+def _iter_user_project_paths(work: Path) -> list[tuple[str, Path]]:
+    """Discover all non-hidden user .py and .json modules in `work` (up to 4 directory levels)."""
+    if not work.is_dir() or work.is_symlink():
+        return []
+    found: list[tuple[str, Path]] = []
+
+    def _walk(cur: Path, rel_parts: tuple[str, ...]) -> None:
+        if len(rel_parts) > 4:
+            return
+        try:
+            entries = sorted(cur.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for entry in entries:
+            name = entry.name
+            if name.startswith(".") or name == "__pycache__" or entry.is_symlink():
+                continue
+            if not rel_parts and name in _RESERVED_TOP_NAMES:
+                continue
+            if not _SAFE_SEG.fullmatch(name):
+                continue
+            next_parts = (*rel_parts, name)
+            if entry.is_dir():
+                _walk(entry, next_parts)
+            elif entry.is_file() and entry.suffix.lower() in (".py", ".json"):
+                rel = "/".join(next_parts)
+                found.append((rel, entry))
+
+    _walk(work, ())
+    return found
 
 
 def is_modular_workspace(work: Path) -> bool:
+    """True when `assembly.py` exists OR auxiliary `.py`/`.json` modules exist alongside `model.py`."""
     asm = work / "assembly.py"
-    return asm.is_file() and not asm.is_symlink()
+    if asm.is_file() and not asm.is_symlink():
+        return True
+    for rel, _ in _iter_user_project_paths(work):
+        if rel != "model.py":
+            return True
+    return False
 
 
 def _safe_read_text(path: Path) -> str:
@@ -35,23 +87,10 @@ def _safe_read_text(path: Path) -> str:
 
 
 def collect_project_files(work: Path) -> dict[str, str]:
-    """Read modular project files (`assembly.py`, optional `skeleton.py`, `parts/*.py`) safely."""
+    """Read all user Python/JSON project files (`model.py`, `assembly.py`, `parts/*.py`, custom modules)."""
     files: dict[str, str] = {}
-    asm = work / "assembly.py"
-    if asm.is_file():
-        files["assembly.py"] = _safe_read_text(asm)
-    skel = work / "skeleton.py"
-    if skel.is_file():
-        files["skeleton.py"] = _safe_read_text(skel)
-    parts_dir = work / "parts"
-    if parts_dir.is_dir() and not parts_dir.is_symlink():
-        for entry in sorted(parts_dir.iterdir()):
-            if entry.suffix != ".py" or not entry.is_file():
-                continue
-            slug = entry.stem
-            if not _SAFE_SLUG.fullmatch(slug):
-                continue
-            files[f"parts/{slug}.py"] = _safe_read_text(entry)
+    for rel, path in _iter_user_project_paths(work):
+        files[rel] = _safe_read_text(path)
     return files
 
 
@@ -73,38 +112,33 @@ def project_fingerprint(work: Path) -> str:
 
 
 def project_mtime_signature(work: Path) -> tuple[tuple[str, int], ...]:
-    """Fast mtime_ns signature for debounced live-preview watching across modular or single files."""
+    """Fast mtime_ns signature for debounced live-preview watching across all user project files."""
     items: list[tuple[str, int]] = []
-    for name in ("assembly.py", "skeleton.py", "model.py"):
-        p = work / name
-        if p.is_file() and not p.is_symlink():
-            try:
-                items.append((name, p.stat().st_mtime_ns))
-            except OSError:
-                pass
-    parts_dir = work / "parts"
-    if parts_dir.is_dir() and not parts_dir.is_symlink():
-        for entry in sorted(parts_dir.iterdir()):
-            if entry.suffix == ".py" and entry.is_file() and not entry.is_symlink():
-                try:
-                    items.append((f"parts/{entry.name}", entry.stat().st_mtime_ns))
-                except OSError:
-                    pass
+    for rel, path in _iter_user_project_paths(work):
+        try:
+            items.append((rel, path.stat().st_mtime_ns))
+        except OSError:
+            pass
     return tuple(items)
 
 
 def compute_part_cache_keys(project_files: dict[str, str]) -> dict[str, str]:
-    """Compute dependency-aware cache hash for every `parts/<slug>.py` (invalidated by `skeleton.py`)."""
-    skeleton_src = project_files.get("skeleton.py", "")
+    """Compute dependency-aware cache hash for every `parts/<slug>.py` (invalidated by shared helpers)."""
+    shared_h = hashlib.sha256()
+    for rel in sorted(project_files):
+        if rel in ("assembly.py", "model.py") or rel.startswith("parts/"):
+            continue
+        shared_h.update(rel.encode("utf-8") + b"\0" + project_files[rel].encode("utf-8") + b"\0")
+    shared_sig = shared_h.hexdigest()
     keys: dict[str, str] = {}
     for rel, src in project_files.items():
-        if not rel.startswith("parts/") or not rel.endswith(".py"):
+        if not rel.startswith("parts/") or not rel.endswith(".py") or "/" in rel[len("parts/") :]:
             continue
         slug = rel[len("parts/") : -3]
         if not _SAFE_SLUG.fullmatch(slug):
             continue
         digest = hashlib.sha256(
-            f"{CACHE_SCHEMA_VERSION}\0{skeleton_src}\0{src}".encode("utf-8")
+            f"{CACHE_SCHEMA_VERSION}\0{shared_sig}\0{src}".encode("utf-8")
         ).hexdigest()[:24]
         keys[slug] = digest
     return keys
@@ -167,21 +201,27 @@ def harvest_part_cache(work_geo: Path, cache_keys: dict[str, str], cache_dir: Pa
     return saved
 
 
-def save_modular_sources(dest_folder: Path, project_files: dict[str, str]) -> None:
-    """Persist modular sources alongside a revision with path-traversal protection."""
+def save_modular_sources(dest_folder: Path, project_files: dict[str, str], *, write_manifest: bool = True) -> None:
+    """Persist modular sources alongside a revision with path-traversal and reserved-name protection."""
     root = dest_folder.resolve()
     for rel, content in project_files.items():
-        if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in Path(rel).parts:
+        if not isinstance(rel, str) or not rel or rel.startswith("/"):
             raise ValueError(f"非法工程相对路径: {rel}")
+        parts_rel = Path(rel).parts
+        if ".." in parts_rel or not parts_rel or parts_rel[0] in _RESERVED_TOP_NAMES:
+            raise ValueError(f"非法或受保护的工程相对路径: {rel}")
+        if any(seg.startswith(".") or not _SAFE_SEG.fullmatch(seg) for seg in parts_rel):
+            raise ValueError(f"非法工程路径段: {rel}")
         target = (root / rel).resolve()
         if not target.is_relative_to(root):
             raise ValueError(f"工程路径越界: {rel}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-    manifest = {"mode": "modular", "files": sorted(project_files)}
-    (root / "project_files.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    if write_manifest:
+        manifest = {"mode": "modular", "files": sorted(project_files)}
+        (root / "project_files.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
 
 
 def restore_modular_sources(rev_folder: Path, work: Path) -> bool:

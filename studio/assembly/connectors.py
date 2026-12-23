@@ -546,26 +546,38 @@ class AssemblyBuilder:
 
     def couple(
         self,
-        kind: str,
-        joint_a: int,
-        joint_b: int,
+        kind: str = "gear",
+        joint_a: int | None = None,
+        joint_b: int | None = None,
         *,
         ratio: float = 1.0,
         radius_mm: float | None = None,
         pitch_mm: float | None = None,
+        phase_deg: float | None = None,
+        offset: float = 0.0,
+        terms: list[dict[str, Any]] | None = None,
         label: str = "",
+        **extra: Any,
     ) -> None:
         item: dict[str, Any] = {
             "kind": kind,
-            "joint_a": int(joint_a),
-            "joint_b": int(joint_b),
             "ratio": float(ratio),
+            "offset": float(offset),
             "label": label,
+            **extra,
         }
+        if joint_a is not None:
+            item["joint_a"] = int(joint_a)
+        if joint_b is not None:
+            item["joint_b"] = int(joint_b)
         if radius_mm is not None:
             item["radius_mm"] = float(radius_mm)
         if pitch_mm is not None:
             item["pitch_mm"] = float(pitch_mm)
+        if phase_deg is not None:
+            item["phase_deg"] = float(phase_deg)
+        if terms is not None:
+            item["terms"] = [{"joint": int(t["joint"]), "coeff": float(t.get("coeff", 1.0))} for t in terms]
         self.couplings.append(item)
 
     def resolve(self) -> dict[str, Any]:

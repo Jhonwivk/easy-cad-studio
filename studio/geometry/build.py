@@ -248,8 +248,11 @@ def open_viewer_step():
 
 def build(inspect_pair=None):
     settings = Path("../design.json")
+    skip_step = False
     if settings.is_file():
-        original_roots.extend(json.loads(settings.read_bytes())["roots"])
+        design_cfg = json.loads(settings.read_bytes())
+        original_roots.extend(design_cfg.get("roots") or [])
+        skip_step = bool(design_cfg.get("skip_step"))
     pairs = []
     if Path("../view.step").is_file():
         open_viewer_step()
@@ -416,44 +419,48 @@ def build(inspect_pair=None):
             for b in list(shapes)[:i]:
                 pairs.append(inspect_pair(shapes, b, a, len(pairs), True))
     roots = output_tree()
-    meta_map = {part["key"]: part for part in parts}
-    # Use XCAF instanced STEP writer whenever shared PartDefs exist with rigid transforms
-    shared_def_counts: dict[str, int] = {}
-    for p in parts:
-        pd = p.get("part_def")
-        if pd and not p.get("mirror") and p.get("transform"):
-            shared_def_counts[pd] = shared_def_counts.get(pd, 0) + 1
-    has_shared_defs = any(c >= 2 for c in shared_def_counts.values())
-    def_shape_map = {slug: pd.shape for slug, pd in loaded_defs.items()}
-    if builder.instances:
-        for inst in builder.instances.values():
-            if inst.part_def.slug not in def_shape_map:
-                def_shape_map[inst.part_def.slug] = inst.part_def.shape
-    wrote_instanced = False
-    if has_shared_defs and def_shape_map:
-        try:
-            wrote_instanced = export_instanced_step(
-                roots,
-                shapes,
-                meta_map,
-                "model.step",
-                def_shapes=def_shape_map,
-            )
-        except Exception:
-            wrote_instanced = False
-    if not wrote_instanced:
-        products = [assembly_shape(node) for node in roots]
-        assembly = products[0] if len(products) == 1 else Compound(children=products)
-        if settings.is_file():
-            export_design(assembly, meta_map)
-        else:
-            export_step(assembly, "model.step")
-    loaded = import_step("model.step")
-    exchange = dict(
-        expected=sum(p["solids"] for p in parts if p.get("role", "solid") in ("solid", "flexible")),
-        read=len(loaded.solids()),
-        valid=loaded.is_valid,
-    )
+    expected_solids = sum(p["solids"] for p in parts if p.get("role", "solid") in ("solid", "flexible"))
+    if skip_step:
+        exchange = dict(expected=expected_solids, read=expected_solids, valid=True, deferred=True)
+    else:
+        meta_map = {part["key"]: part for part in parts}
+        # Use XCAF instanced STEP writer whenever shared PartDefs exist with rigid transforms
+        shared_def_counts: dict[str, int] = {}
+        for p in parts:
+            pd = p.get("part_def")
+            if pd and not p.get("mirror") and p.get("transform"):
+                shared_def_counts[pd] = shared_def_counts.get(pd, 0) + 1
+        has_shared_defs = any(c >= 2 for c in shared_def_counts.values())
+        def_shape_map = {slug: pd.shape for slug, pd in loaded_defs.items()}
+        if builder.instances:
+            for inst in builder.instances.values():
+                if inst.part_def.slug not in def_shape_map:
+                    def_shape_map[inst.part_def.slug] = inst.part_def.shape
+        wrote_instanced = False
+        if has_shared_defs and def_shape_map:
+            try:
+                wrote_instanced = export_instanced_step(
+                    roots,
+                    shapes,
+                    meta_map,
+                    "model.step",
+                    def_shapes=def_shape_map,
+                )
+            except Exception:
+                wrote_instanced = False
+        if not wrote_instanced:
+            products = [assembly_shape(node) for node in roots]
+            assembly = products[0] if len(products) == 1 else Compound(children=products)
+            if settings.is_file():
+                export_design(assembly, meta_map)
+            else:
+                export_step(assembly, "model.step")
+        loaded = import_step("model.step")
+        exchange = dict(
+            expected=expected_solids,
+            read=len(loaded.solids()),
+            valid=loaded.is_valid,
+        )
     report = dict(parts=parts, roots=roots, pairs=pairs, exchange=exchange, complete=True)
     if asm_file.is_file() or cache_stats["hits"] or cache_stats["misses"]:
         report["cache_stats"] = cache_stats
