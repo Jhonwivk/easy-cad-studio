@@ -910,12 +910,19 @@ class ToolSession:
             raise ValueError("当前版本没有可检查的实体")
         geo = _geometry_dir(self.root, ident)
         files = {p["key"]: geo / f"p-{p['key']}.brep" for p in parts}
-        part_roles = {p["key"]: p.get("role", "solid") for p in parts}
+        flex_override = {str(k) for k in (self.context.get("flexible_parts") or []) if isinstance(k, str)}
+        part_roles = {
+            p["key"]: ("flexible" if p["key"] in flex_override else p.get("role", "solid"))
+            for p in parts
+        }
         allow_interference = [
             [p["key"], other]
             for p in parts
             for other in (p.get("allow_interference_with") or [])
         ]
+        for ex in self.context.get("exempt_overlaps") or []:
+            if isinstance(ex, dict) and ex.get("a") and ex.get("b"):
+                allow_interference.append([str(ex["a"]), str(ex["b"])])
         base_report = None
         if self.base_revision:
             try:

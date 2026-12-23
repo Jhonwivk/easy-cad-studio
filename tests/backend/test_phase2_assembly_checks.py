@@ -175,3 +175,31 @@ def test_multi_dof_coupled_motion_and_graceful_closed_loop_fallback():
     assert 2 in degraded["degraded_joints"]
     assert "arm" in degraded["poses"]
     assert "knuckle" in degraded["poses"]
+
+
+def test_apply_exemptions_flexible_part_and_pair_reason():
+    """Verify project-level flexible_parts & exempt_overlaps overlay cleanly onto check snapshots."""
+    from studio.checks.review import apply_exemptions
+
+    raw = {
+        "status": "done",
+        "total": 3,
+        "pairs": [
+            {"a": "rack", "b": "l_boot", "state": "overlap", "overlap": 1200.0, "separation_mm": [0, 4, 0]},
+            {"a": "tie", "b": "l_boot", "state": "overlap", "overlap": 1300.0, "separation_mm": [12, 0, 0]},
+            {"a": "shaft", "b": "bearing", "state": "overlap", "overlap": 45.0, "separation_mm": [0.1, 0, 0]},
+        ],
+        "expected_overlaps": [],
+    }
+    res = apply_exemptions(
+        raw,
+        flexible_parts=["l_boot"],
+        exempt_overlaps=[{"a": "shaft", "b": "bearing", "kind": "press_fit", "reason": "轴承过盈压配"}],
+    )
+    assert res["pairs"] == []
+    assert len(res["expected_overlaps"]) == 3
+    by_pair = {tuple(sorted((e["a"], e["b"]))): e for e in res["expected_overlaps"]}
+    assert by_pair[("l_boot", "rack")]["source"] == "user_flexible"
+    assert by_pair[("l_boot", "tie")]["source"] == "user_flexible"
+    assert by_pair[("bearing", "shaft")]["source"] == "user_exempt"
+    assert by_pair[("bearing", "shaft")]["reason"] == "轴承过盈压配"

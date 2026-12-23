@@ -48,8 +48,8 @@ import { DesignPanel } from '../design/DesignPanel'
 import { EvolutionPlayer, type PlaybackSpeed } from '../design/EvolutionPlayer'
 import { useSession, type Model } from '../design/session'
 import { ModelTree } from '../assembly/ModelTree'
-import { ChecksPanel } from '../checks/ChecksPanel'
-import type { Pair, SelectedIssue } from '../checks/results'
+import { ChecksPanel, type ExemptionRequest } from '../checks/ChecksPanel'
+import type { Pair, SelectedIssue, TriagedIssue } from '../checks/results'
 import { Tool } from '../shared/Tool'
 import { AppearancePanel } from '../viewport/AppearancePanel'
 import type { RenderSettings } from '../viewport/viewport'
@@ -648,6 +648,85 @@ export function Workbench() {
     })
   }
 
+  async function handleExemptCheck(req: ExemptionRequest) {
+    if (!state?.active || pending || reviewing) return
+    const ok = await act('checks/exempt', { ...req, project: state.active, version: id || null })
+    if (!ok) return
+    if (req.mode === 'flexible_part') {
+      toast.success(
+        req.action === 'add'
+          ? `已将「${partLabel(req.key)}」标为柔性件，关联接触已自动豁免`
+          : `已取消「${partLabel(req.key)}」的柔性件标记`,
+      )
+    } else {
+      toast.success(
+        req.action === 'add'
+          ? `已豁免 ${partLabel(req.a)} ↔ ${partLabel(req.b)}（${req.reason || '允许过盈'}）`
+          : `已撤销 ${partLabel(req.a)} ↔ ${partLabel(req.b)} 的豁免`,
+      )
+    }
+  }
+
+  async function handleBatchFixIssues(issuesList: TriagedIssue[]) {
+    if (!issuesList.length || !state?.active) return
+    const uniqueKeys = Array.from(new Set(issuesList.flatMap((it) => it.keys)))
+    inspect(null)
+    setMenu('')
+    setCut(null)
+    setExpansion({ key: '', amount: 0 })
+    setPrior(null)
+    setHidden((old) => old.filter((k) => !uniqueKeys.includes(k)))
+    setSelected(uniqueKeys.map((key) => ({ key })))
+    setIssue(undefined)
+    setPanel(true)
+    if (innerWidth < 920) setTree(false)
+    requestAnimationFrame(() => view.current?.fit('focus'))
+
+    const lines = issuesList.slice(0, 15).map((it, i) => {
+      const names = it.keys.map(partLabel).join(' ↔ ')
+      return `${i + 1}. ${names}：${it.summaryText}`
+    })
+    const extra = issuesList.length > 15 ? `\n（其余 ${issuesList.length - 15} 项已随结构化清单附上）` : ''
+    const promptText =
+      `请批量修复以下 ${issuesList.length} 项工程检查问题，优先按退让向量与装配接口最小改动修正，保持其余无关零件与已确认豁免不变：\n` +
+      lines.join('\n') +
+      extra
+
+    if (!canSend || state.job?.changing || !view.current) {
+      setDraftInsert(promptText + '\n')
+      toast('已将问题清单填入右侧对话输入框')
+      return
+    }
+    const pose = view.current.nav.pose
+    const ok = await act('design/send', {
+      text: promptText,
+      task: state.job?.id,
+      reference: null,
+      project: state.active,
+      version: id || null,
+      picks: uniqueKeys.map((key) => ({ key })),
+      issue: null,
+      issues: issuesList.map((it) => it.payload),
+      hidden,
+      view: {
+        projection: pose.perspective ? 'perspective' : 'orthographic',
+        style,
+        eye: pose.eye,
+        target: pose.target,
+        zoom: pose.zoom,
+        scale: pose.scale,
+        relation: null,
+        drive_value: 0,
+        section: cut,
+        transparent: ghost,
+        explode,
+        scope: scope?.key || null,
+      },
+      image: parts.length ? view.current.snapshot(theme === 'studio') : null,
+    })
+    if (ok) toast.success(`已将 ${issuesList.length} 项问题交给 AI 批量修复`)
+  }
+
   function referenceCheck(members: string[], pair?: Pair) {
     inspect(null)
     setMenu('')
@@ -1148,12 +1227,17 @@ export function Workbench() {
               {showChecks && target && (
                 <ChecksPanel
                   model={activeDmu ? { ...target, dmu: activeDmu } : target}
+                  beforeChecks={!reviewing ? state?.before?.checks : null}
                   open={checksOpen}
                   active={issue}
+                  busy={pending || reviewing}
+                  canFix={canSend && !state?.job?.changing}
                   toggle={() => setChecksOpen(!checksOpen)}
                   run={() => void act('geometry/check')}
                   choose={referenceCheck}
                   label={partLabel}
+                  onExempt={(req) => void handleExemptCheck(req)}
+                  onBatchFix={(list) => void handleBatchFixIssues(list)}
                   dmuRunning={isDmuRunning}
                   onRunDmu={(opts) => void handleRunDmu(opts)}
                   onCancelDmu={() => void handleCancelDmu()}

@@ -34,29 +34,42 @@ def scene(project):
 def model_snapshot(project, ident, report):
     if not report:
         return dict(id="", name=project["name"], parts=[], roots=[], complete=True)
+    raw_checks = review.read(ws.ROOT / ident) if report["complete"] else None
+    checks = review.apply_exemptions(
+        raw_checks,
+        flexible_parts=project.get("flexible_parts") or [],
+        exempt_overlaps=project.get("exempt_overlaps") or [],
+    )
     return dict(
         id=ident,
         name=project["name"],
         parts=report["parts"],
         roots=ws.model_tree(report, project["name"]),
         assembly=report.get("assembly"),
-        checks=review.read(ws.ROOT / ident) if report["complete"] else None,
+        checks=checks,
         dmu=ws.read_dmu_report(ident) if report["complete"] else None,
         exchange=report.get("exchange"),
         complete=report["complete"],
     )
 
 
-def candidate_summary(cand: dict, baseline_report: dict | None) -> dict:
+def candidate_summary(cand: dict, baseline_report: dict | None, project: dict | None = None) -> dict:
     """Attach objective geometry and check metrics to each candidate for side-by-side comparison."""
     ident = cand["id"]
     report = ws.read_report(ident)
-    checks = review.read(ws.ROOT / ident)
+    raw_checks = review.read(ws.ROOT / ident)
+    checks = review.apply_exemptions(
+        raw_checks,
+        flexible_parts=(project or {}).get("flexible_parts") or [],
+        exempt_overlaps=(project or {}).get("exempt_overlaps") or [],
+    )
     info = dict(cand)
     if not report:
         return info
     parts = report.get("parts") or []
-    total_vol = sum(float(p.get("volume") or 0.0) for p in parts if p.get("role", "solid") == "solid")
+    total_vol = sum(
+        float(p.get("volume") or 0.0) for p in parts if p.get("role", "solid") in ("solid", "flexible")
+    )
     metrics: dict = {"parts": len(parts), "volume_mm3": round(total_vol, 2)}
     if baseline_report:
         diff = ws.summarize_revision_diff(baseline_report, report)
@@ -68,13 +81,17 @@ def candidate_summary(cand: dict, baseline_report: dict | None) -> dict:
         base_vol = sum(
             float(p.get("volume") or 0.0)
             for p in baseline_report.get("parts") or []
-            if p.get("role", "solid") == "solid"
+            if p.get("role", "solid") in ("solid", "flexible")
         )
         metrics["volume_delta_mm3"] = round(total_vol - base_vol, 2)
     if checks:
         metrics["check_status"] = checks.get("status")
         if checks.get("status") in ("done", "partial"):
             metrics["overlaps"] = sum(1 for p in checks.get("pairs") or [] if p.get("state") == "overlap")
+            metrics["floating"] = len(checks.get("floating_parts") or [])
+            metrics["unclosed_mates"] = sum(
+                1 for m in (checks.get("mate_closure") or []) if not m.get("closed")
+            )
             targets = checks.get("targets") or []
             if targets:
                 metrics["targets_total"] = len(targets)
@@ -112,7 +129,7 @@ def state_snapshot() -> dict:
         previous = ws.previous_id(project)
         before_report = ws.read_report(previous) if previous else None
         if project.get("candidates"):
-            project["candidates"] = [candidate_summary(c, before_report) for c in project["candidates"]]
+            project["candidates"] = [candidate_summary(c, before_report, project) for c in project["candidates"]]
         project["evolution"] = ws.project_evolution(project)
         avail = available_engines()
         engine = ws.data.get("engine")

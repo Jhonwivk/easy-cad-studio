@@ -59,8 +59,19 @@ class IssueRef(BaseModel):
     b: str
 
 
+class CheckExemption(Action):
+    mode: Literal["pair", "flexible_part"]
+    action: Literal["add", "remove"] = "add"
+    a: str | None = None
+    b: str | None = None
+    key: str | None = None
+    kind: Literal["flexible", "press_fit", "thread", "accepted"] = "accepted"
+    reason: str = Field(default="", max_length=200)
+
+
 class Design(Action):
     issue: IssueRef | None = None
+    issues: list[dict] = Field(default_factory=list, max_length=60)
     task: str | None = None
     reference: str | None = Field(default=None, max_length=4_000_000)
     view: View | None = None

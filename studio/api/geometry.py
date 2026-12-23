@@ -14,7 +14,7 @@ from studio.geometry.measure import angle_between, axis_distance, enclosed_area,
 from studio.projects import workspace as ws
 from studio.projects.artifacts import mesh_path
 
-from .contracts import Action, AppearanceUpdate, Drive, MeasureRequest
+from .contracts import Action, AppearanceUpdate, CheckExemption, Drive, MeasureRequest
 
 router = APIRouter()
 
@@ -52,8 +52,59 @@ def check_version(req: Action):
                 (saved or {}).get("issue"),
                 locked=project.get("locked", []),
                 baseline_fingerprints=fps,
+                flexible_parts=project.get("flexible_parts", []),
+                exempt_overlaps=project.get("exempt_overlaps", []),
             )
         return {"ok": True}
+
+
+@router.post("/api/checks/exempt")
+def update_check_exemption(req: CheckExemption):
+    """Persist user-confirmed flexible-part or expected-overlap exemptions (never mutates raw geometry)."""
+    import time
+
+    with ws.lock:
+        if req.project != ws.data.get("active"):
+            raise HTTPException(409, "当前工程已切换，请刷新再试")
+        project = ws.current()
+        flex: list[str] = [str(k) for k in (project.get("flexible_parts") or []) if isinstance(k, str) and k]
+        exempts: list[dict] = [dict(e) for e in (project.get("exempt_overlaps") or []) if isinstance(e, dict)]
+
+        if req.mode == "flexible_part":
+            key = str(req.key or "").strip()
+            if not key:
+                raise HTTPException(422, "需要指定零件 key")
+            if req.action == "add":
+                if key not in flex:
+                    flex.append(key)
+            else:
+                flex = [k for k in flex if k != key]
+        else:
+            a, b = str(req.a or "").strip(), str(req.b or "").strip()
+            if not a or not b or a == b:
+                raise HTTPException(422, "需要指定两个不同的零件 key")
+            pair_key = tuple(sorted((a, b)))
+            exempts = [
+                e for e in exempts if tuple(sorted((str(e.get("a") or ""), str(e.get("b") or "")))) != pair_key
+            ]
+            if req.action == "add":
+                exempts.append(
+                    {
+                        "a": pair_key[0],
+                        "b": pair_key[1],
+                        "kind": req.kind,
+                        "reason": req.reason.strip(),
+                        "created_at": int(time.time()),
+                    }
+                )
+        project["flexible_parts"] = sorted(set(flex))
+        project["exempt_overlaps"] = exempts
+        ws.persist()
+        return {
+            "ok": True,
+            "flexible_parts": project["flexible_parts"],
+            "exempt_overlaps": project["exempt_overlaps"],
+        }
 
 
 @router.post("/api/geometry/measure")

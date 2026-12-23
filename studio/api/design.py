@@ -225,7 +225,12 @@ def send(req: Design):
         if not req.text.strip():
             raise HTTPException(422, "请输入设计意图")
         report = preview["report"] if preview else ws.read_report(req.version)
-        checks = review.read(ws.ROOT / req.version) if req.version and not preview else None
+        raw_checks = review.read(ws.ROOT / req.version) if req.version and not preview else None
+        checks = review.apply_exemptions(
+            raw_checks,
+            flexible_parts=project.get("flexible_parts") or [],
+            exempt_overlaps=project.get("exempt_overlaps") or [],
+        )
         issue = None
         if req.issue:
             ref = req.issue
@@ -235,6 +240,11 @@ def send(req: Design):
             if not issue:
                 raise HTTPException(409, "干涉引用已改变，请在本版重新选择")
             issue = {k: v for k, v in issue.items() if k != "mesh"}
+        batch_issues = [
+            {k: v for k, v in item.items() if k != "mesh"}
+            for item in (req.issues or [])
+            if isinstance(item, dict)
+        ]
         picks = selection(req, report)
         relation = selected_relation(req, report)
         photo = screenshot(req.image)
@@ -263,6 +273,8 @@ def send(req: Design):
             engine=engine,
             brief=project.get("brief", ""),
             locked=project.get("locked", []),
+            flexible_parts=project.get("flexible_parts", []),
+            exempt_overlaps=project.get("exempt_overlaps", []),
             input_revision=ws.input_revision(ws.head(project)),
             tree=ws.model_tree(report, project["name"]) if report else [],
             revision=req.version,
@@ -272,6 +284,7 @@ def send(req: Design):
             hidden=req.hidden,
             geometry=digest(report, checks),
             issue=issue,
+            issues=batch_issues,
             recent=project["messages"][-16:],
             ledger=project.get("ledger", [])[-16:],
             memories=list_memories(ws.ROOT, limit=20),

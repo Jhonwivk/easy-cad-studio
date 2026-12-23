@@ -183,5 +183,7 @@ def design(project, request):
                     context.get("issue"),
                     locked=project.get("locked", []),
                     baseline_fingerprints=baseline_fps,
+                    flexible_parts=project.get("flexible_parts", []),
+                    exempt_overlaps=project.get("exempt_overlaps", []),
                 )
             return

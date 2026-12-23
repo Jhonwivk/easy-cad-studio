@@ -121,11 +121,21 @@ export type Line = {
   picks?: { key: string; label: string; kind: string; surface?: Surface; path?: string[] }[]
 }
 
+export type ExemptOverlap = {
+  a: string
+  b: string
+  kind: 'flexible' | 'press_fit' | 'thread' | 'accepted'
+  reason?: string
+  created_at?: number
+}
+
 export type Session = {
   active: string
   project: {
     brief?: string
     locked?: string[]
+    flexible_parts?: string[]
+    exempt_overlaps?: ExemptOverlap[]
     current: string | null
     versions: Revision[]
     draft: Revision | null
@@ -152,6 +162,7 @@ const CONCURRENT_ROUTES = new Set([
   'design/brief',
   'select_candidate',
   'geometry/check',
+  'checks/exempt',
 ])
 
 export function useSession(onError: (message: string) => void) {

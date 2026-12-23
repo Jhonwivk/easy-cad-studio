@@ -1,18 +1,51 @@
-/** Inspect the assembly at its original pose. A finding refers to actual leaf instances. */
-import { Activity, ChevronDown, ChevronRight, ScanSearch, Crosshair, LoaderCircle } from 'lucide-react'
+/** Inspect the assembly at its original pose with severity grouping, exemptions, batch AI fix and resolution diff. */
+import { useMemo, useState } from 'react'
+import {
+  Activity,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Crosshair,
+  LoaderCircle,
+  ScanSearch,
+  ShieldCheck,
+  Sparkles,
+  Undo2,
+} from 'lucide-react'
 import type { Model } from '../design/session'
 import type { DmuRunOptions } from '../assembly/dmuTypes'
-import { number, volume, pairReading, summary, type Pair } from './results'
+import {
+  collectTriagedIssues,
+  computeResolutionDiff,
+  groupIssuesByPart,
+  number,
+  pairReading,
+  summary,
+  volume,
+  type Checks,
+  type ExemptionKind,
+  type Pair,
+  type TriagedIssue,
+} from './results'
 import './checks.css'
+
+export type ExemptionRequest =
+  | { mode: 'flexible_part'; action: 'add' | 'remove'; key: string }
+  | { mode: 'pair'; action: 'add' | 'remove'; a: string; b: string; kind?: ExemptionKind; reason?: string }
 
 export function ChecksPanel({
   model,
+  beforeChecks,
   open,
   toggle,
   run,
   choose,
   label,
   active,
+  busy = false,
+  canFix = true,
+  onExempt,
+  onBatchFix,
   dmuRunning = false,
   onRunDmu,
   onCancelDmu,
@@ -21,12 +54,17 @@ export function ChecksPanel({
   dfaOverlayVisible = false,
 }: {
   model: Model
+  beforeChecks?: Checks | null
   open: boolean
   toggle: () => void
   run: () => void
   choose: (keys: string[], pair?: Pair) => void
   label: (key: string) => string
   active?: Pair
+  busy?: boolean
+  canFix?: boolean
+  onExempt?: (req: ExemptionRequest) => void
+  onBatchFix?: (issues: TriagedIssue[]) => void
   dmuRunning?: boolean
   onRunDmu?: (opts: DmuRunOptions) => void
   onCancelDmu?: () => void
@@ -38,20 +76,177 @@ export function ChecksPanel({
     a = model.assembly,
     dmu = model.dmu,
     e = model.exchange
-  const pairs = c?.pairs?.filter((p) => p.state === 'overlap' || p.state === 'unknown') ?? []
-  const floatingParts = c?.floating_parts ?? []
-  const unclosedMates = c?.mate_closure?.filter((m) => !m.closed) ?? []
+  const [viewMode, setViewMode] = useState<'all' | 'critical' | 'by_part'>('all')
+  const [checkedIds, setCheckedIds] = useState<string[]>([])
+  const [exemptMenuId, setExemptMenuId] = useState<string | null>(null)
+  const [exemptOpen, setExemptOpen] = useState(false)
+  const [diffOpen, setDiffOpen] = useState(false)
+
+  const allIssues = useMemo(() => collectTriagedIssues(c), [c])
+  const criticalIssues = useMemo(() => allIssues.filter((i) => i.severity === 'critical'), [allIssues])
+  const partGroups = useMemo(() => groupIssuesByPart(allIssues), [allIssues])
+  const resolutionDiff = useMemo(() => computeResolutionDiff(beforeChecks, c), [beforeChecks, c])
+
+  const visibleIssues = viewMode === 'critical' ? criticalIssues : allIssues
+  const visibleIdSet = useMemo(() => new Set(visibleIssues.map((i) => i.id)), [visibleIssues])
+  const selectedIds = checkedIds.filter((id) => visibleIdSet.has(id))
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
+  const batchTargets = selectedIds.length > 0 ? visibleIssues.filter((i) => selectedSet.has(i.id)) : visibleIssues
+
+  const toggleChecked = (id: string) => {
+    setCheckedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  }
+  const toggleAllVisible = () => {
+    if (selectedIds.length === visibleIssues.length && visibleIssues.length > 0) {
+      setCheckedIds((prev) => prev.filter((id) => !visibleIdSet.has(id)))
+    } else {
+      setCheckedIds(visibleIssues.map((i) => i.id))
+    }
+  }
+
+  const expectedOverlaps = c?.expected_overlaps ?? []
   const review = c?.recheck
   const warn =
-    pairs.length > 0 ||
-    floatingParts.length > 0 ||
-    unclosedMates.length > 0 ||
+    allIssues.length > 0 ||
     !!a?.issues.length ||
     !!c?.targets?.some((t) => t.met === false) ||
     c?.status === 'error' ||
     c?.status === 'partial'
   const valid = c?.invalid && model.parts.length - c.invalid.length
   const count = c?.total ?? 0
+
+  const renderIssueCard = (item: TriagedIssue) => {
+    const isPressed = Boolean(
+      item.pair && active?.a === item.pair.a && active?.b === item.pair.b,
+    )
+    const isChecked = selectedSet.has(item.id)
+    const menuOpen = exemptMenuId === item.id
+    const badgeText =
+      item.kind === 'floating'
+        ? '悬空'
+        : item.kind === 'mate'
+          ? '未闭合'
+          : item.kind === 'unknown'
+            ? '未核实'
+            : item.severity === 'critical'
+              ? '严重'
+              : '轻微'
+    return (
+      <div
+        key={item.id}
+        className={
+          'finding-card ' +
+          (item.kind === 'overlap' ? 'overlap ' : item.kind === 'unknown' ? '' : 'fail ') +
+          (isPressed ? 'active ' : '') +
+          (isChecked ? 'checked' : '')
+        }
+      >
+        <div className="finding-row">
+          {onBatchFix && item.kind !== 'unknown' && (
+            <input
+              type="checkbox"
+              className="finding-check"
+              aria-label={`选择问题 ${item.keys.map(label).join(' 与 ')}`}
+              checked={isChecked}
+              onChange={() => toggleChecked(item.id)}
+            />
+          )}
+          <button
+            type="button"
+            className="finding-main"
+            aria-pressed={isPressed}
+            onClick={() => choose(item.keys, item.pair)}
+          >
+            <span className="finding-title">
+              <Crosshair />
+              <em className={'sev-tag ' + item.severity}>{badgeText}</em>
+              {item.summaryText}
+            </span>
+            <div className="finding-parts">
+              {item.kind === 'floating'
+                ? label(item.keys[0])
+                : item.kind === 'mate' && item.mate?.label
+                  ? `${item.mate.label} (${label(item.keys[0])} ↔ ${label(item.keys[1])})`
+                  : `${label(item.keys[0])} ↔ ${label(item.keys[1])}`}
+            </div>
+            {item.floating?.nearest_part && item.floating.nearest_distance_mm != null && (
+              <small>
+                最近邻 {label(item.floating.nearest_part)} ({number(item.floating.nearest_distance_mm)} mm)
+              </small>
+            )}
+            {item.pair?.error && <small>{item.pair.error}</small>}
+            {item.pair?.state === 'overlap' && !item.pair.mesh && <small>区域网格不可用</small>}
+          </button>
+          {onExempt && item.kind === 'overlap' && item.pair && (
+            <button
+              type="button"
+              className="finding-exempt-btn"
+              title="标记为允许过盈或柔性件"
+              disabled={busy}
+              onClick={() => setExemptMenuId(menuOpen ? null : item.id)}
+            >
+              豁免
+            </button>
+          )}
+        </div>
+        {menuOpen && onExempt && item.pair && (
+          <div className="finding-exempt-menu" data-exempt-menu="">
+            <button
+              type="button"
+              onClick={() => {
+                setExemptMenuId(null)
+                onExempt({
+                  mode: 'pair',
+                  action: 'add',
+                  a: item.pair!.a,
+                  b: item.pair!.b,
+                  kind: 'press_fit',
+                  reason: '过盈配合',
+                })
+              }}
+            >
+              允许过盈/压配
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setExemptMenuId(null)
+                onExempt({
+                  mode: 'pair',
+                  action: 'add',
+                  a: item.pair!.a,
+                  b: item.pair!.b,
+                  kind: 'thread',
+                  reason: '螺纹咬合',
+                })
+              }}
+            >
+              允许螺纹咬合
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setExemptMenuId(null)
+                onExempt({ mode: 'flexible_part', action: 'add', key: item.pair!.a })
+              }}
+            >
+              标「{label(item.pair.a)}」为柔性件
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setExemptMenuId(null)
+                onExempt({ mode: 'flexible_part', action: 'add', key: item.pair!.b })
+              }}
+            >
+              标「{label(item.pair.b)}」为柔性件
+            </button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
   return (
     <>
       <button className="check-toggle" onClick={toggle} aria-expanded={open}>
@@ -61,6 +256,56 @@ export function ChecksPanel({
       </button>
       {open && (
         <section className="check-list" aria-label="装配检查记录">
+          {resolutionDiff && (
+            <div className="resolution-diff" data-resolution-diff="">
+              <button
+                type="button"
+                className="resolution-diff-head"
+                onClick={() => setDiffOpen((v) => !v)}
+              >
+                <CheckCircle2 />
+                <strong>本轮修复消号</strong>
+                <span className="diff-chips">
+                  <em className="ok">已消除 {resolutionDiff.resolved.length}</em>
+                  {resolutionDiff.remaining.length > 0 && (
+                    <em className="warn">仍存在 {resolutionDiff.remaining.length}</em>
+                  )}
+                  {resolutionDiff.introduced.length > 0 && (
+                    <em className="bad">新引入 {resolutionDiff.introduced.length}</em>
+                  )}
+                </span>
+              </button>
+              {diffOpen && (
+                <div className="resolution-diff-body">
+                  {resolutionDiff.resolved.map((it) => (
+                    <div key={'res-' + it.id} className="diff-line ok">
+                      ✓ 已消除：{it.keys.map(label).join(' ↔ ')}（{it.summaryText}）
+                    </div>
+                  ))}
+                  {resolutionDiff.introduced.map((it) => (
+                    <button
+                      key={'new-' + it.id}
+                      type="button"
+                      className="diff-line bad"
+                      onClick={() => choose(it.keys, it.pair)}
+                    >
+                      + 新引入：{it.keys.map(label).join(' ↔ ')}（{it.summaryText}）
+                    </button>
+                  ))}
+                  {resolutionDiff.remaining.map((it) => (
+                    <button
+                      key={'rem-' + it.id}
+                      type="button"
+                      className="diff-line warn"
+                      onClick={() => choose(it.keys, it.pair)}
+                    >
+                      • 仍存在：{it.keys.map(label).join(' ↔ ')}（{it.summaryText}）
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {review && (
             <div className="rechecked">
               <b>所选问题复查</b>
@@ -71,7 +316,7 @@ export function ChecksPanel({
               <strong>{pairReading(review)}</strong>
             </div>
           )}
-          <h4>静态干涉</h4>
+          <h4>静态干涉与空间核验</h4>
           {(!c || c.status === 'error') && (
             <>
               <p>{c?.error || '以当前装配位置检查所有零件。'}</p>
@@ -89,68 +334,184 @@ export function ChecksPanel({
                   : '共 ' + count + ' 对 · 排除 ' + c.excluded + ' · 求交 ' + c.tested}
                 {!!c.unknown && ' · 未核实 ' + c.unknown}
               </p>
-              {pairs.length > 0 && <p>选择一行定位并引用到对话。过盈配合需结合设计判断。</p>}
-              {pairs.map((p) => (
-                <button
-                  key={p.a + '/' + p.b}
-                  className={'finding ' + (p.state === 'overlap' ? 'overlap' : '')}
-                  aria-pressed={active?.a === p.a && active?.b === p.b}
-                  onClick={() => choose([p.a, p.b], p)}
-                >
-                  <span>
-                    <Crosshair />
-                    {pairReading(p)}
-                  </span>
-                  <div>
-                    {label(p.a)} ↔ {label(p.b)}
+              {allIssues.length > 0 && (
+                <>
+                  <div className="check-triage-bar">
+                    <div className="triage-tabs" role="tablist" aria-label="问题筛选">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={viewMode === 'all'}
+                        className={viewMode === 'all' ? 'active' : ''}
+                        onClick={() => setViewMode('all')}
+                      >
+                        全部 ({allIssues.length})
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={viewMode === 'critical'}
+                        className={viewMode === 'critical' ? 'active' : ''}
+                        onClick={() => setViewMode('critical')}
+                      >
+                        严重 ({criticalIssues.length})
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={viewMode === 'by_part'}
+                        className={viewMode === 'by_part' ? 'active' : ''}
+                        onClick={() => setViewMode('by_part')}
+                      >
+                        按零件 ({partGroups.length})
+                      </button>
+                    </div>
+                    {onBatchFix && (
+                      <div className="batch-fix-bar">
+                        {viewMode !== 'by_part' && (
+                          <label className="batch-select-all">
+                            <input
+                              type="checkbox"
+                              checked={visibleIssues.length > 0 && selectedIds.length === visibleIssues.length}
+                              onChange={toggleAllVisible}
+                            />
+                            全选
+                          </label>
+                        )}
+                        <button
+                          type="button"
+                          className="batch-fix-btn"
+                          data-batch-fix=""
+                          disabled={busy || !canFix || batchTargets.length === 0}
+                          onClick={() => onBatchFix(batchTargets)}
+                        >
+                          <Sparkles />
+                          {selectedIds.length > 0
+                            ? `交给 AI 修复已选 (${selectedIds.length})`
+                            : `一键交 AI 修复 (${batchTargets.length})`}
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  {p.error && <small>{p.error}</small>}
-                  {p.state === 'overlap' && !p.mesh && <small>区域网格不可用</small>}
-                </button>
-              ))}
+                  {viewMode === 'by_part' ? (
+                    <div className="part-issue-groups" data-part-groups="">
+                      {partGroups.map((grp) => (
+                        <div key={grp.key} className="part-group-card">
+                          <div className="part-group-head">
+                            <button
+                              type="button"
+                              className="part-group-name"
+                              onClick={() => choose([grp.key])}
+                            >
+                              <Crosshair />
+                              <strong>{label(grp.key)}</strong>
+                              <span className="part-group-count">{grp.count} 项</span>
+                            </button>
+                            {onExempt && grp.issues.some((i) => i.kind === 'overlap') && (
+                              <button
+                                type="button"
+                                className="finding-exempt-btn"
+                                disabled={busy}
+                                onClick={() =>
+                                  onExempt({ mode: 'flexible_part', action: 'add', key: grp.key })
+                                }
+                              >
+                                标为柔性件
+                              </button>
+                            )}
+                          </div>
+                          <div className="part-group-items">
+                            {grp.issues.map((it) => (
+                              <button
+                                key={grp.key + ':' + it.id}
+                                type="button"
+                                className="part-group-line"
+                                onClick={() => choose(it.keys, it.pair)}
+                              >
+                                <span>{it.keys.filter((k) => k !== grp.key).map(label).join('、') || label(grp.key)}</span>
+                                <small>{it.summaryText}</small>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <>
+                      {visibleIssues.length === 0 && (
+                        <p>当前筛选下无问题（可切换至「全部」查看轻微或未核实项）。</p>
+                      )}
+                      {visibleIssues.map(renderIssueCard)}
+                    </>
+                  )}
+                </>
+              )}
               {c.status === 'partial' && (
                 <button className="run-check" onClick={run}>
                   重新检查
                 </button>
               )}
-              {!!c.expected_overlaps?.length && (
-                <small>已豁免 {c.expected_overlaps.length} 对柔性件/允许过盈接触</small>
-              )}
-            </>
-          )}
-          {(floatingParts.length > 0 || unclosedMates.length > 0) && (
-            <>
-              <h4>连通与配合闭合</h4>
-              {floatingParts.map((f) => (
-                <button
-                  key={'float-' + f.key}
-                  className="finding fail"
-                  onClick={() => choose([f.key])}
-                >
-                  <span>
-                    <Crosshair />
-                    {label(f.key)} · {f.reason === 'isolated' ? '悬空孤立件' : '未连接至固定基准'}
-                  </span>
-                  {f.nearest_part && f.nearest_distance_mm != null && (
-                    <small>
-                      最近邻 {label(f.nearest_part)} ({number(f.nearest_distance_mm)} mm)
-                    </small>
+              {expectedOverlaps.length > 0 && (
+                <div className="exempt-tray" data-exempt-tray="">
+                  <button
+                    type="button"
+                    className="exempt-tray-head"
+                    aria-expanded={exemptOpen}
+                    onClick={() => setExemptOpen((v) => !v)}
+                  >
+                    <ShieldCheck />
+                    <span>已豁免 / 柔性接触 ({expectedOverlaps.length})</span>
+                    {exemptOpen ? <ChevronDown /> : <ChevronRight />}
+                  </button>
+                  {exemptOpen && (
+                    <div className="exempt-tray-list">
+                      {expectedOverlaps.map((p) => {
+                        const isUserFlex = p.source === 'user_flexible' && p.exempt_key
+                        const isUserPair = p.source === 'user_exempt'
+                        return (
+                          <div key={`exp-${p.a}-${p.b}`} className="exempt-row">
+                            <button
+                              type="button"
+                              className="exempt-row-main"
+                              onClick={() => choose([p.a, p.b])}
+                            >
+                              <div>
+                                {label(p.a)} ↔ {label(p.b)}
+                              </div>
+                              <small>{pairReading(p)}</small>
+                            </button>
+                            {onExempt && (isUserFlex || isUserPair) && (
+                              <button
+                                type="button"
+                                className="exempt-undo"
+                                title="撤销此豁免"
+                                disabled={busy}
+                                onClick={() =>
+                                  isUserFlex
+                                    ? onExempt({
+                                        mode: 'flexible_part',
+                                        action: 'remove',
+                                        key: p.exempt_key!,
+                                      })
+                                    : onExempt({
+                                        mode: 'pair',
+                                        action: 'remove',
+                                        a: p.a,
+                                        b: p.b,
+                                      })
+                                }
+                              >
+                                <Undo2 />
+                                撤销
+                              </button>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
                   )}
-                </button>
-              ))}
-              {unclosedMates.map((m, idx) => (
-                <button
-                  key={`mate-${m.a}-${m.b}-${idx}`}
-                  className="finding fail"
-                  onClick={() => choose([m.a, m.b])}
-                >
-                  <span>
-                    <Crosshair />
-                    {m.label || `${label(m.a)} ↔ ${label(m.b)}`} · 未闭合
-                  </span>
-                  <small>{m.issue || `实测间隙 ${number(m.brep_gap_mm ?? 0)} mm`}</small>
-                </button>
-              ))}
+                </div>
+              )}
             </>
           )}
           <h4>尺寸与间隙</h4>

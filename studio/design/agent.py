@@ -116,6 +116,24 @@ def run_design(
                 + json.dumps(context["issue"], ensure_ascii=False)
                 + "\n"
             )
+        if context.get("issues"):
+            intro += (
+                "\n用户勾选待批量处理的工程检查问题清单（请逐项分析并修正，保留无关零件与原有装配接口）："
+                + json.dumps(context["issues"][:30], ensure_ascii=False)
+                + "\n"
+            )
+        if context.get("flexible_parts") or context.get("exempt_overlaps"):
+            intro += (
+                "\n用户已确认的柔性件/预期过盈豁免（无需按硬碰撞消除，建模可对应标记 role='flexible' 或 allow_interference_with）："
+                + json.dumps(
+                    {
+                        "flexible_parts": context.get("flexible_parts") or [],
+                        "exempt_overlaps": context.get("exempt_overlaps") or [],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
         if context.get("brief"):
             intro += (
                 "\n工程师保存的本项目要求（后续修改也要遵守，若与当前任务矛盾先澄清）：\n"

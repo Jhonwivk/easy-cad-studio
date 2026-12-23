@@ -104,6 +104,82 @@ def read(folder: Path):
     return None
 
 
+_EXEMPT_KIND_LABELS = {
+    "flexible": "柔性件接触",
+    "press_fit": "过盈配合",
+    "thread": "螺纹咬合",
+    "accepted": "工程师确认允许",
+}
+
+
+def apply_exemptions(
+    checks: dict | None,
+    *,
+    flexible_parts: list[str] | tuple[str, ...] = (),
+    exempt_overlaps: list[dict] | tuple[dict, ...] = (),
+) -> dict | None:
+    """Apply project-level flexible-part & pair exemptions onto a checks snapshot without mutating disk evidence."""
+    if not isinstance(checks, dict):
+        return checks
+    flex_set = {str(k) for k in flexible_parts if isinstance(k, str) and k}
+    pair_map: dict[tuple[str, str], dict] = {}
+    for item in exempt_overlaps or ():
+        if not isinstance(item, dict):
+            continue
+        a, b = str(item.get("a") or ""), str(item.get("b") or "")
+        if a and b and a != b:
+            pair_map[tuple(sorted((a, b)))] = item
+    if not flex_set and not pair_map:
+        return checks
+
+    out = dict(checks)
+    raw_pairs = list(checks.get("pairs") or [])
+    new_pairs = []
+    expected = [dict(e) for e in (checks.get("expected_overlaps") or []) if isinstance(e, dict)]
+    seen_exp = {tuple(sorted((str(e.get("a") or ""), str(e.get("b") or "")))) for e in expected}
+    for pair in raw_pairs:
+        if not isinstance(pair, dict) or pair.get("state") != "overlap":
+            new_pairs.append(pair)
+            continue
+        a, b = str(pair.get("a") or ""), str(pair.get("b") or "")
+        key = tuple(sorted((a, b)))
+        if a in flex_set or b in flex_set:
+            if key not in seen_exp:
+                seen_exp.add(key)
+                who = a if a in flex_set else b
+                exp = dict(
+                    pair,
+                    state="expected_overlap",
+                    source="user_flexible",
+                    exemption_kind="flexible",
+                    exempt_key=who,
+                    reason="柔性件接触",
+                )
+                exp.pop("mesh", None)
+                expected.append(exp)
+            continue
+        if key in pair_map:
+            meta = pair_map[key]
+            if key not in seen_exp:
+                seen_exp.add(key)
+                kind = str(meta.get("kind") or "accepted")
+                reason = str(meta.get("reason") or "").strip() or _EXEMPT_KIND_LABELS.get(kind, "工程师确认允许")
+                exp = dict(
+                    pair,
+                    state="expected_overlap",
+                    source="user_exempt",
+                    exemption_kind=kind,
+                    reason=reason,
+                )
+                exp.pop("mesh", None)
+                expected.append(exp)
+            continue
+        new_pairs.append(pair)
+    out["pairs"] = new_pairs
+    out["expected_overlaps"] = expected
+    return out
+
+
 def schedule(
     root: Path,
     version: str,
@@ -112,6 +188,8 @@ def schedule(
     *,
     locked: list[str] | None = None,
     baseline_fingerprints: dict[str, dict] | None = None,
+    flexible_parts: list[str] | None = None,
+    exempt_overlaps: list[dict] | None = None,
 ):
     folder = root / version
     with _lock:
@@ -121,7 +199,15 @@ def schedule(
     ws.notify("state")
     Thread(
         target=_review,
-        args=(folder, report, issue, locked or [], baseline_fingerprints or {}),
+        args=(
+            folder,
+            report,
+            issue,
+            locked or [],
+            baseline_fingerprints or {},
+            flexible_parts or [],
+            exempt_overlaps or [],
+        ),
         daemon=True,
     ).start()
 
@@ -190,7 +276,15 @@ def prepare_targets(
     return rows, unread, fps
 
 
-def _review(folder, report, issue, locked=(), baseline_fingerprints=None):
+def _review(
+    folder,
+    report,
+    issue,
+    locked=(),
+    baseline_fingerprints=None,
+    flexible_parts=(),
+    exempt_overlaps=(),
+):
     token = uuid4().hex
     try:
         with _slot, TemporaryDirectory(dir=folder) as tmp:
@@ -199,12 +293,19 @@ def _review(folder, report, issue, locked=(), baseline_fingerprints=None):
             if not keys or any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,79}", k) for k in keys):
                 raise ValueError("零件标识不可用")
             files = {k: mesh_path(folder.name, f"p-{k}.json").with_suffix(".brep") for k in keys}
-            part_roles = {p["key"]: p.get("role", "solid") for p in parts_checked}
+            flex_set = {str(k) for k in (flexible_parts or ()) if isinstance(k, str)}
+            part_roles = {
+                p["key"]: ("flexible" if p["key"] in flex_set else p.get("role", "solid"))
+                for p in parts_checked
+            }
             allow_interference = [
                 [p["key"], other]
                 for p in parts_checked
                 for other in (p.get("allow_interference_with") or [])
             ]
+            for ex in exempt_overlaps or ():
+                if isinstance(ex, dict) and ex.get("a") and ex.get("b"):
+                    allow_interference.append([str(ex["a"]), str(ex["b"])])
             rows, unread, _ = prepare_targets(report, locked=locked)
             spec = dict(
                 targets=rows,
