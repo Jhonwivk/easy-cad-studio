@@ -25,6 +25,12 @@ from studio.checks.review import prepare_targets
 from studio.design.memory import list_memories, search_memories
 from studio.geometry.materials import MATERIAL_PRESET_LIST
 from studio.geometry.measure import angle_between, axis_distance, enclosed_area, minimum_distance
+from studio.geometry.project_graph import (
+    collect_project_files,
+    is_modular_workspace,
+    project_fingerprint,
+    project_mtime_signature,
+)
 from studio.geometry.render import DEFAULT_VIEWS, VIEWS, render_views
 from studio.geometry.runner import SandboxRunner
 from studio.projects.storage import write_json
@@ -159,14 +165,23 @@ TOOL_SPECS: dict[str, dict] = {
 
 HELP_TOPICS: dict[str, dict] = {
     "model": {
-        "summary": "model.py 编写与实体发布约定（show / material / group / result / build / input.step）。",
+        "summary": "单文件 model.py 或模块化工程（skeleton.py + parts/*.py + assembly.py）编写与发布约定。",
         "details": (
-            '通过 show("key", shape, "名称", "#91a3b2", material="aluminum") 发布实体，每次调用与保存 model.py 都会实时增量推送到工作台三维视口预览。'
-            '复杂多件模型可先保存关键基准件供工程师边看边审，再继续细化其余特征。'
+            '通过 show("key", shape, "名称", "#91a3b2", material="aluminum") 发布实体，每次调用与保存脚本都会实时增量推送到工作台三维视口预览。'
+            '复杂多件装配推荐拆分为模块化工程：skeleton.py（全局参数与硬点）、parts/<slug>.py（单零件局部坐标系 define_part 与 Connector 接口）、assembly.py（load_part / place / mirror / mate 自动装配），自动启用单零件 B-Rep 增量缓存与错误隔离（见 easycad help modular）。'
             '可按工程特性指定内置材质预设 material（运行 easycad help materials 查看全部 14 种预设），未显式传 color 时自动采用预设颜色。'
-            '需要子装配时加 group="名称" 或 group=["上层","下层"]；参考包络面/片体可传 role="reference"。'
+            '需要子装配时加 group="名称" 或 group=["上层","下层"]；参考包络面/片体传 role="reference"；弹性密封/软管/防尘套/衬套传 role="flexible"（不报硬干涉）。'
             "key 须唯一且以英文字母开头。也可赋值 result 或定义 build() 返回实体或字典。已导入 STEP 的项目目录下有 input.step 可直接复用。"
         ),
+    },
+    "modular": {
+        "summary": "复杂装配模块化工程规范：skeleton.py + parts/<slug>.py + assembly.py + Mate Connector 自动装配与镜像复用。",
+        "layout": {
+            "skeleton.py": "共享参数与硬点（仅纯 Python/math/numpy），改单零件无需全量重算",
+            "parts/<slug>.py": '定义 build() -> define_part(slug, shape, connectors={"mount": Connector.coaxial(shape, ...)}, material="steel", role="solid|flexible")',
+            "assembly.py": '调用 load_part("slug")、place("key", part, label="名称", group=[...], mirror="YZ")、ground("key")、mate(a, conn_a, b, conn_b, kind="fastened|revolute|slider|cylindrical|ball|planar", offset=0, rotate_deg=0, flip=False, limits=[lo, hi])',
+        },
+        "notes": "Connector 支持直接构造 Connector(origin, z_axis, x_axis) 或从实体精确提取 Connector.coaxial(shape, near=..., axis=..., end='center|top|bottom') / Connector.planar(shape, near=..., normal=...) / Connector.spherical(shape, near=...)。place(..., mirror='YZ'|'XZ'|'XY') 自动镜像实体与全部 Connector。",
     },
     "materials": {
         "summary": "内置工程材质预设库及 show(..., material=...) 用法。",
@@ -404,15 +419,23 @@ def install_cli(work: Path) -> Path:
 def _part_summary(part: dict) -> dict:
     lo = part.get("lo") or [0, 0, 0]
     hi = part.get("hi") or [0, 0, 0]
-    return {
+    row = {
         "key": part["key"],
         "label": part.get("label", part["key"]),
+        "role": part.get("role", "solid"),
         "bounds_mm": [lo, hi],
         "size_mm": [round(hi[i] - lo[i], 5) for i in range(3)],
         "volume_mm3": round(part["volume"], 5) if "volume" in part else None,
         "diameters_mm": part.get("diameters", []),
         "solids": part.get("solids"),
     }
+    if part.get("part_def"):
+        row["part_def"] = part["part_def"]
+    if part.get("mirror"):
+        row["mirror"] = part["mirror"]
+    if part.get("connectors"):
+        row["connectors"] = part["connectors"]
+    return row
 
 
 def _parse_ref(token: str) -> tuple[str, str, int]:
@@ -498,7 +521,9 @@ class ToolSession:
 
         self.base_revision: str | None = context.get("revision") or None
         self.revision: str | None = initial_revision
-        self.last_built_source: str = initial_source
+        self.cache_dir: Path = root / ".part_cache"
+        init_sig = project_fingerprint(work)
+        self.last_built_source: str = init_sig or initial_source
         self.finish_pending: bool = finish_pending
         self.build_error: str = ""
 
@@ -510,13 +535,11 @@ class ToolSession:
         self._live_thread: Thread | None = None
         self._live_cancel: Event | None = None
         self._live_code: str = ""
-        self._live_attempted_source: str = initial_source
+        self._live_attempted_source: str = self.last_built_source
         self._live_ready_code: str = ""
         self._live_ready_rev: str | None = None
         self._live_ready_report: dict | None = None
-        self._observed_mtime_ns: int | None = (
-            self.model_path.stat().st_mtime_ns if self.model_path.is_file() else None
-        )
+        self._observed_mtime_ns: tuple[tuple[str, int], ...] = project_mtime_signature(work)
         self._observed_since: float = 0.0
         self._scratch = tempfile.TemporaryDirectory(prefix="easycad-check-")
 
@@ -542,16 +565,15 @@ class ToolSession:
         self._scratch.cleanup()
 
     def tick_live_preview(self) -> None:
-        """Debounced watcher on work/model.py: silently streams progressive 3D previews on save."""
-        if self.stop.is_set() or not self.model_path.is_file() or self.model_path.is_symlink():
+        """Debounced watcher on model.py or modular project files: silently streams 3D previews on save."""
+        if self.stop.is_set():
             return
-        try:
-            mtime_ns = self.model_path.stat().st_mtime_ns
-        except OSError:
+        sig_mtime = project_mtime_signature(self.work)
+        if not sig_mtime:
             return
         now = time.monotonic()
-        if mtime_ns != self._observed_mtime_ns:
-            self._observed_mtime_ns = mtime_ns
+        if sig_mtime != self._observed_mtime_ns:
+            self._observed_mtime_ns = sig_mtime
             self._observed_since = now
             with self._live_lock:
                 if self._live_thread is not None and self._live_thread.is_alive() and self._live_cancel:
@@ -564,14 +586,18 @@ class ToolSession:
                 return
         self._observed_since = 0.0
         try:
-            code = self._read_model_source()
+            source_sig, code, project_files = self._read_workspace_sources()
         except Exception:
             return
-        if not code.strip() or code == self.last_built_source or code == self._live_attempted_source:
+        if not source_sig or source_sig == self.last_built_source or source_sig == self._live_attempted_source:
             return
-        self._live_attempted_source = code
+        self._live_attempted_source = source_sig
         try:
-            compile(code, "model.py", "exec")
+            if project_files:
+                for rel, content in project_files.items():
+                    compile(content, rel, "exec")
+            else:
+                compile(code, "model.py", "exec")
         except SyntaxError:
             return
 
@@ -622,6 +648,8 @@ class ToolSession:
                     original=self.original,
                     structure=self.context.get("tree"),
                     design=True,
+                    project_files=project_files,
+                    cache_dir=self.cache_dir,
                 )
                 if cancel.is_set() or self.stop.is_set():
                     return
@@ -632,7 +660,7 @@ class ToolSession:
                 if baseline:
                     write_json(self.root / ident / "inputs.json", {"input_revision": baseline})
                 with self._live_lock:
-                    self._live_ready_code = code
+                    self._live_ready_code = source_sig
                     self._live_ready_rev = ident
                     self._live_ready_report = report
                     self.revision = ident
@@ -643,7 +671,7 @@ class ToolSession:
 
         with self._live_lock:
             self._live_cancel = cancel
-            self._live_code = code
+            self._live_code = source_sig
             self._live_thread = Thread(target=_worker, daemon=True)
             self._live_thread.start()
 
@@ -656,15 +684,27 @@ class ToolSession:
             raise ValueError("模型源码过大")
         return self.model_path.read_text(encoding="utf-8")
 
-    def has_unbuilt_changes(self) -> bool:
+    def _read_workspace_sources(self) -> tuple[str, str, dict[str, str] | None]:
+        """Return (fingerprint, single_file_code, modular_project_files_or_None)."""
+        if is_modular_workspace(self.work):
+            files = collect_project_files(self.work)
+            if not files.get("assembly.py", "").strip():
+                return ("", "", files)
+            return (project_fingerprint(self.work), files["assembly.py"], files)
         code = self._read_model_source()
         if not code.strip():
+            return ("", "", None)
+        return (project_fingerprint(self.work), code, None)
+
+    def has_unbuilt_changes(self) -> bool:
+        sig, _, _ = self._read_workspace_sources()
+        if not sig:
             return False
         if self.finish_pending:
             return True
-        if self._live_ready_rev and code == self._live_ready_code:
+        if self._live_ready_rev and sig == self._live_ready_code:
             return False
-        return code != self.last_built_source
+        return sig != self.last_built_source
 
     def _load_report(self, ident: str) -> dict:
         if ident == self.revision and self._last_report is not None:
@@ -679,27 +719,27 @@ class ToolSession:
             self.build(force=False)
         ident = self.revision or self.base_revision
         if not ident:
-            raise ValueError("当前尚无已构建几何，请先编写 model.py 并运行 easycad build")
+            raise ValueError("当前尚无已构建几何，请先编写 model.py 或 assembly.py 并运行 easycad build")
         return ident, self._load_report(ident)
 
     def build(self, *, force: bool = False) -> dict:
-        code = self._read_model_source()
-        if not code.strip():
-            raise ValueError("model.py 为空，无法构建几何")
+        source_sig, code, project_files = self._read_workspace_sources()
+        if not source_sig:
+            raise ValueError("model.py 或 assembly.py 为空，无法构建几何")
         if not force:
-            self._cancel_live_preview(join_same_code=code)
+            self._cancel_live_preview(join_same_code=source_sig)
         else:
             self._cancel_live_preview()
-        if not force and self.revision and not self.finish_pending and code == self.last_built_source:
+        if not force and self.revision and not self.finish_pending and source_sig == self.last_built_source:
             report = self._load_report(self.revision)
             return self._build_response(self.revision, report, reused=True)
         with self._live_lock:
-            if not force and not self.finish_pending and self._live_ready_rev and code == self._live_ready_code:
+            if not force and not self.finish_pending and self._live_ready_rev and source_sig == self._live_ready_code:
                 ident = self._live_ready_rev
                 report = self._live_ready_report or self._load_report(ident)
                 self._live_ready_code = ""
                 self.finish_pending = False
-                self.last_built_source = code
+                self.last_built_source = source_sig
                 self.revision = ident
                 self.build_error = ""
                 self._last_report = report
@@ -722,7 +762,7 @@ class ToolSession:
                 return self._build_response(ident, report, reused=False)
 
         self.finish_pending = False
-        self.last_built_source = code
+        self.last_built_source = source_sig
         self.revision = None
         self.build_error = ""
         self._last_report = None
@@ -773,6 +813,8 @@ class ToolSession:
                 original=self.original,
                 structure=self.context.get("tree"),
                 design=True,
+                project_files=project_files,
+                cache_dir=self.cache_dir,
             )
             exchange = report["exchange"]
             if not exchange["valid"] or exchange["expected"] != exchange["read"]:
@@ -799,7 +841,7 @@ class ToolSession:
             raise
 
     def _build_response(self, ident: str, report: dict, *, reused: bool) -> dict:
-        return {
+        out = {
             "revision": ident,
             "reused": reused,
             "units": {"length": "mm", "volume": "mm3"},
@@ -808,6 +850,11 @@ class ToolSession:
             "assembly": report.get("assembly"),
             "requirements_declared": len(report.get("requirements") or []),
         }
+        if report.get("cache_stats"):
+            out["cache_stats"] = report["cache_stats"]
+        if report.get("mate_specs"):
+            out["mate_specs"] = report["mate_specs"]
+        return out
 
     def check(self, *, force: bool = False) -> dict:
         ident, report = self._active_revision(auto_build=True)

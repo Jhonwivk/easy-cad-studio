@@ -6,6 +6,10 @@ import re
 from pathlib import Path
 
 from build123d import Compound, Shape, export_step, import_step
+from OCP.BinTools import BinTools
+from OCP.TopoDS import TopoDS_Shape
+
+from studio.assembly.connectors import AssemblyBuilder, Connector, PartDef, define_part
 
 from .exchange import export_design, read_named_step
 from .materials import DEFAULT_MATERIAL_ID, resolve_material
@@ -70,12 +74,26 @@ def assembly_shape(node):
     return Compound(label=node["label"], children=[assembly_shape(child) for child in node["children"]])
 
 
-def show(key, shape, label=None, color="#91a3b2", *, group=None, role="solid", material=None):
+def show(
+    key,
+    shape,
+    label=None,
+    color="#91a3b2",
+    *,
+    group=None,
+    role="solid",
+    material=None,
+    connectors=None,
+    part_def=None,
+    mirror=None,
+    transform=None,
+    allow_interference_with=None,
+):
     if not isinstance(key, str) or not re.fullmatch("[A-Za-z][A-Za-z0-9_-]{0,79}", key) or key in shapes:
         raise ValueError(f"零件标识需唯一，采用英文、数字、横线或下划线 {key}")
-    if role not in ("solid", "reference"):
-        raise ValueError("role 仅支持 solid 或 reference")
-    if role == "solid":
+    if role not in ("solid", "flexible", "reference"):
+        raise ValueError("role 仅支持 solid、flexible 或 reference")
+    if role in ("solid", "flexible"):
         if not isinstance(shape, Shape) or not shape.solids() or not shape.is_valid:
             raise ValueError(f"{key} 未生成有效实体")
     else:
@@ -94,22 +112,33 @@ def show(key, shape, label=None, color="#91a3b2", *, group=None, role="solid", m
     diameters = mesh(shape, f"p-{key}.json")
     shapes[key] = shape
     bodies = shape.solids()
-    parts.append(
-        dict(
-            key=key,
-            label=str(label or key),
-            color=color,
-            material=material_id,
-            role=role,
-            lo=list(box.min),
-            hi=list(box.max),
-            volume=sum(abs(b.volume) for b in bodies),
-            diameters=diameters,
-            solids=len(bodies),
-            fingerprint=part_fingerprint(shape),
-            topology=2,
-        )
+    entry = dict(
+        key=key,
+        label=str(label or key),
+        color=color,
+        material=material_id,
+        role=role,
+        lo=list(box.min),
+        hi=list(box.max),
+        volume=sum(abs(b.volume) for b in bodies),
+        diameters=diameters,
+        solids=len(bodies),
+        fingerprint=part_fingerprint(shape),
+        topology=2,
     )
+    if connectors:
+        entry["connectors"] = {
+            k: (v.to_dict() if isinstance(v, Connector) else v) for k, v in connectors.items()
+        }
+    if part_def:
+        entry["part_def"] = str(part_def)
+    if mirror:
+        entry["mirror"] = str(mirror)
+    if transform is not None:
+        entry["transform"] = [round(float(x), 8) for x in transform]
+    if allow_interference_with:
+        entry["allow_interference_with"] = [str(k) for k in allow_interference_with]
+    parts.append(entry)
     save("state.json", dict(parts=parts, roots=output_tree(), pairs=[], complete=False))
     return shape
 
@@ -193,8 +222,138 @@ def build(inspect_pair=None):
             counts[child.label] = len(child.solids())
         save("report.json", counts)
         return
-    ns = {"show": show, "__name__": "__main__"}
-    exec(compile(Path("../model.py").read_text(), "model.py", "exec"), ns)
+    builder = AssemblyBuilder()
+    cache_stats = {"hits": 0, "misses": 0}
+    loaded_defs: dict[str, PartDef] = {}
+    skeleton_ns: dict = {"Connector": Connector, "define_part": define_part}
+    skeleton_file = Path("../skeleton.py")
+    if skeleton_file.is_file():
+        exec(compile(skeleton_file.read_text(), "skeleton.py", "exec"), skeleton_ns)
+
+    def _emit_builder_parts(active_builder: AssemblyBuilder):
+        if not active_builder.instances:
+            return None
+        resolved = active_builder.resolve()
+        for key, inst in resolved["instances"].items():
+            if key in shapes:
+                continue
+            mat4 = resolved["transforms"][key]
+            mat_np = None
+            world_conns = {}
+            if inst.connectors:
+                import numpy as np
+
+                mat_np = np.asarray(mat4, dtype=np.float64).reshape(4, 4)
+                world_conns = {cname: c.transformed(mat_np).to_dict() for cname, c in inst.connectors.items()}
+            show(
+                key,
+                resolved["shapes"][key],
+                inst.label,
+                inst.color,
+                group=inst.group,
+                role=inst.role,
+                material=inst.material,
+                connectors=world_conns,
+                part_def=inst.part_def.slug,
+                mirror=inst.mirror,
+                transform=mat4,
+                allow_interference_with=inst.allow_interference_with,
+            )
+        return resolved
+
+    def load_part(slug: str) -> PartDef:
+        if slug in loaded_defs:
+            return loaded_defs[slug]
+        if not isinstance(slug, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,79}", slug):
+            raise ValueError(f"零件模块名无效: {slug}")
+        cached_brep = Path(f"../part_cache/{slug}.brep")
+        cached_meta = Path(f"../part_cache/{slug}.meta.json")
+        if cached_brep.is_file() and cached_meta.is_file():
+            raw = TopoDS_Shape()
+            if BinTools.Read_s(raw, str(cached_brep)) and not raw.IsNull():
+                meta = json.loads(cached_meta.read_bytes())
+                conns = {
+                    k: Connector.from_dict(v) for k, v in (meta.get("connectors") or {}).items()
+                }
+                pdef = PartDef(
+                    slug=slug,
+                    shape=Compound.cast(raw),
+                    connectors=conns,
+                    material=meta.get("material"),
+                    color=meta.get("color", "#91a3b2"),
+                    role=meta.get("role", "solid"),
+                    allow_interference_with=list(meta.get("allow_interference_with") or []),
+                )
+                loaded_defs[slug] = pdef
+                cache_stats["hits"] += 1
+                return pdef
+
+        part_file = Path(f"../parts/{slug}.py")
+        if not part_file.is_file():
+            raise FileNotFoundError(f"找不到零件模块 parts/{slug}.py")
+        part_ns = {
+            **{k: v for k, v in skeleton_ns.items() if not k.startswith("__")},
+            "Connector": Connector,
+            "PartDef": PartDef,
+            "define_part": define_part,
+            "__name__": f"parts.{slug}",
+        }
+        try:
+            exec(compile(part_file.read_text(), f"parts/{slug}.py", "exec"), part_ns)
+            pdef = part_ns.get("PART")
+            if pdef is None and callable(part_ns.get("build")):
+                pdef = part_ns["build"]()
+            if isinstance(pdef, Shape):
+                pdef = define_part(slug, pdef)
+            if not isinstance(pdef, PartDef):
+                raise ValueError(f"parts/{slug}.py 须定义 PART = define_part(...) 或 build() 返回 PartDef/Shape")
+        except Exception:
+            # Flush already-placed valid parts so the engineer still sees partial assembly progress!
+            try:
+                _emit_builder_parts(builder)
+            except Exception:
+                pass
+            raise
+
+        cache_dir = Path(".cache")
+        cache_dir.mkdir(exist_ok=True)
+        BinTools.Write_s(pdef.shape.wrapped, str(cache_dir / f"{slug}.brep"))
+        save(
+            f".cache/{slug}.meta.json",
+            {
+                "slug": pdef.slug,
+                "connectors": {k: v.to_dict() for k, v in pdef.connectors.items()},
+                "material": pdef.material,
+                "color": pdef.color,
+                "role": pdef.role,
+                "allow_interference_with": pdef.allow_interference_with,
+            },
+        )
+        loaded_defs[slug] = pdef
+        cache_stats["misses"] += 1
+        return pdef
+
+    ns = {
+        **{k: v for k, v in skeleton_ns.items() if not k.startswith("__")},
+        "show": show,
+        "Connector": Connector,
+        "PartDef": PartDef,
+        "AssemblyBuilder": AssemblyBuilder,
+        "define_part": define_part,
+        "load_part": load_part,
+        "place": builder.place,
+        "ground": builder.ground,
+        "mate": builder.mate,
+        "couple": builder.couple,
+        "__name__": "__main__",
+    }
+    asm_file = Path("../assembly.py")
+    if asm_file.is_file():
+        exec(compile(asm_file.read_text(), "assembly.py", "exec"), ns)
+    else:
+        exec(compile(Path("../model.py").read_text(), "model.py", "exec"), ns)
+
+    resolved_builder = _emit_builder_parts(builder) if builder.instances else None
     if not shapes:
         result = ns.get("result")
         if result is None and callable(ns.get("build")):
@@ -208,7 +367,7 @@ def build(inspect_pair=None):
         elif result is not None:
             show("body", result, getattr(result, "label", None) or "主体")
     if not shapes:
-        raise ValueError("没有实体。可调用 show('body', shape)，或返回 result / build()。")
+        raise ValueError("没有实体。可调用 show('body', shape)、place()/mate()，或返回 result / build()。")
     if inspect_pair is not None:
         for i, a in enumerate(shapes):
             for b in list(shapes)[:i]:
@@ -222,12 +381,25 @@ def build(inspect_pair=None):
         export_step(assembly, "model.step")
     loaded = import_step("model.step")
     exchange = dict(
-        expected=sum(p["solids"] for p in parts if p.get("role", "solid") == "solid"),
+        expected=sum(p["solids"] for p in parts if p.get("role", "solid") in ("solid", "flexible")),
         read=len(loaded.solids()),
         valid=loaded.is_valid,
     )
     report = dict(parts=parts, roots=roots, pairs=pairs, exchange=exchange, complete=True)
-    if "ASSEMBLY" in ns:
+    if asm_file.is_file() or cache_stats["hits"] or cache_stats["misses"]:
+        report["cache_stats"] = cache_stats
+    if resolved_builder is not None:
+        report["mate_specs"] = resolved_builder["mate_specs"]
+        merged_def = dict(resolved_builder["assembly"])
+        if isinstance(ns.get("ASSEMBLY"), dict):
+            extra = ns["ASSEMBLY"]
+            merged_def["grounded"] = list(dict.fromkeys([*merged_def.get("grounded", []), *extra.get("grounded", [])]))
+            merged_def["joints"] = [*merged_def.get("joints", []), *extra.get("joints", [])]
+            merged_def["constraints"] = [*merged_def.get("constraints", []), *extra.get("constraints", [])]
+            if extra.get("couplings"):
+                merged_def["couplings"] = [*merged_def.get("couplings", []), *extra.get("couplings", [])]
+        report["definition"] = json.loads(json.dumps(merged_def, allow_nan=False))
+    elif "ASSEMBLY" in ns:
         try:
             report["definition"] = json.loads(json.dumps(ns["ASSEMBLY"], allow_nan=False))
         except (ValueError, TypeError):

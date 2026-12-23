@@ -14,6 +14,13 @@ import time
 from pathlib import Path
 from threading import Event
 
+from studio.geometry.project_graph import (
+    compute_part_cache_keys,
+    harvest_part_cache,
+    save_modular_sources,
+    stage_part_cache,
+)
+
 
 class SandboxRunner:
     """Mac local development only. Refuse to execute if OS isolation is unavailable."""
@@ -31,6 +38,8 @@ class SandboxRunner:
         structure: list | None = None,
         design: bool = False,
         inspection: tuple[dict[str, Path], dict] | None = None,
+        project_files: dict[str, str] | None = None,
+        cache_dir: Path | None = None,
     ):
         if sys.platform != "darwin":
             raise RuntimeError("当前版本的建模执行器需要 macOS")
@@ -39,6 +48,7 @@ class SandboxRunner:
         worker = Path(__file__).resolve().parents[1] / "worker.py"
         if viewer and (snapshot is None or source):
             raise ValueError("视图只接收 STEP 文件")
+        cache_keys: dict[str, str] = {}
         if inspection:
             files, spec = inspection
             if source or viewer or snapshot or design or original:
@@ -48,6 +58,10 @@ class SandboxRunner:
                     raise ValueError("零件原始几何不可用")
                 shutil.copyfile(path, folder / f"{i}.brep")
             (folder / "inspect.json").write_text(json.dumps(dict(spec, keys=list(files))))
+        elif project_files:
+            save_modular_sources(folder, project_files)
+            cache_keys = compute_part_cache_keys(project_files)
+            stage_part_cache(cache_dir, cache_keys, folder)
         elif not viewer:
             (folder / "model.py").write_text(source)
         if snapshot is not None:
@@ -115,6 +129,15 @@ class SandboxRunner:
                 if proc.poll() is None:
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
+                if cache_keys and cache_dir is not None:
+                    harvest_part_cache(work, cache_keys, cache_dir)
+                # Final state.json flush in case worker emitted partial preview right before exiting
+                state = work / "state.json"
+                if state.is_file() and not state.is_symlink() and current != state.stat().st_mtime_ns:
+                    try:
+                        publish(json.loads(state.read_bytes()))
+                    except Exception:
+                        pass
         if proc.returncode or not (work / "report.json").is_file():
             raise RuntimeError(
                 (folder / "worker.log").read_bytes()[-1800:].decode(errors="replace")

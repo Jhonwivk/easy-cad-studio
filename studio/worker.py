@@ -29,6 +29,7 @@ def main():
         import studio.checks.swept_dmu  # noqa: F401
         from studio.checks.interference import run_inspection as run
     else:
+        import studio.assembly.connectors  # noqa: F401
         from studio.geometry.build import build
 
         if any(Path(name).is_file() for name in ("../design.json", "../view.step", "../snapshot.step")):

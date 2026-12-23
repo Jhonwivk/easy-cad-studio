@@ -16,6 +16,7 @@ from threading import Event
 
 from studio.design.memory import list_memories
 from studio.design.tools import ToolSession, install_cli
+from studio.geometry.project_graph import restore_modular_sources
 from studio.projects.storage import BASE, write_json
 
 ENGINES = ("agy", "codex", "gemini")
@@ -60,6 +61,7 @@ def digest(report, checks=None):
         parts=report["parts"],
         exchange=report.get("exchange"),
         assembly=report.get("assembly"),
+        mate_specs=report.get("mate_specs"),
         pair_check=checks["status"] if checks else ("computed" if pairs else "not_run"),
         pairs=[{k: v for k, v in pair.items() if k not in ("points", "mesh")} for pair in pairs],
     )
@@ -87,7 +89,9 @@ def run_design(
         if memories:
             context_doc["memories"] = memories
         write_json(work / "context.json", context_doc)
-        if source:
+        rev = context.get("revision")
+        restored_modular = restore_modular_sources(root / rev, work) if rev else False
+        if source and not restored_modular:
             model.write_text(source)
         baseline = context.get("input_revision")
         original = root / baseline / "geometry" / "model.step" if baseline else None
