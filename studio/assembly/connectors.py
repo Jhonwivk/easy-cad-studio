@@ -520,6 +520,12 @@ class AssemblyBuilder:
             raise ValueError(f"实例 {parent_key} 缺少命名连接器 '{parent_port}'")
         if child_port not in self.instances[child_key].connectors:
             raise ValueError(f"实例 {child_key} 缺少命名连接器 '{child_port}'")
+        if isinstance(offset, (int, float)):
+            offset_tuple = (0.0, 0.0, float(offset))
+        else:
+            offset_tuple = tuple(float(v) for v in offset)
+            if len(offset_tuple) != 3:
+                raise ValueError("offset 必须是标量 (沿Z轴 mm) 或长度为 3 的 (dx, dy, dz) 元组")
         idx = len(self.mates)
         self.mates.append(
             {
@@ -530,7 +536,7 @@ class AssemblyBuilder:
                 "kind": k_norm,
                 "raw_kind": str(kind).lower(),
                 "label": label or f"{parent_key} ↔ {child_key}",
-                "offset": tuple(float(v) for v in offset),
+                "offset": offset_tuple,
                 "rotate_deg": float(rotate_deg),
                 "flip": bool(flip),
                 "limits": [float(limits[0]), float(limits[1])] if limits is not None else None,
@@ -669,6 +675,7 @@ class AssemblyBuilder:
                     "axis_b": [round(float(v), 6) for v in z_b],
                     "pos_error_mm": round(pos_err, 6),
                     "angle_error_deg": round(ang_err_deg, 5),
+                    "offset_mm": round(float(np.linalg.norm(m["offset"])), 5),
                 }
             )
 
