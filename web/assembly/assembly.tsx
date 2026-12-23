@@ -183,15 +183,15 @@ export function AssemblyPanel({
           {assembly?.diagnosis && assembly.diagnosis.status !== 'empty' && (
             <div
               data-dmu-diagnosis=""
+              title={`自由度 DOF=${assembly.diagnosis.dof} · 零位闭合残差 ${assembly.diagnosis.zero_residual.toExponential(1)} mm`}
               style={{
                 display: 'flex',
                 alignItems: 'center',
                 gap: 6,
                 flexWrap: 'wrap',
-                padding: '4px 8px',
+                padding: '5px 8px',
                 borderRadius: 6,
                 fontSize: 11,
-                fontFamily: 'var(--font-mono)',
                 background:
                   assembly.diagnosis.status === 'conflict'
                     ? 'rgba(239,68,68,0.16)'
@@ -206,13 +206,18 @@ export function AssemblyPanel({
                       : '#34d399',
               }}
             >
-              <strong>DOF: {assembly.diagnosis.dof}</strong>
-              <span>· 残差 {assembly.diagnosis.zero_residual.toExponential(1)} mm</span>
+              <strong>可动自由度 {assembly.diagnosis.dof}</strong>
+              <span>
+                ·{' '}
+                {assembly.diagnosis.zero_residual <= 1e-4
+                  ? '装配已闭合'
+                  : `错位 ${assembly.diagnosis.zero_residual.toFixed(3)} mm`}
+              </span>
               {assembly.diagnosis.over_constrained > 0 && (
                 <span>· 过约束 {assembly.diagnosis.over_constrained}</span>
               )}
               {assembly.diagnosis.singularities.length > 0 && (
-                <span>· 死点 {assembly.diagnosis.singularities[0].at_value}{assembly.diagnosis.singularities[0].unit}</span>
+                <span>· 卡死死点 {assembly.diagnosis.singularities[0].at_value}{assembly.diagnosis.singularities[0].unit}</span>
               )}
             </div>
           )}
@@ -278,7 +283,7 @@ export function AssemblyPanel({
                   ) : (
                     <Activity style={{ width: 12, height: 12 }} />
                   )}
-                  {dmuRunning ? 'DMU 求解中…' : '运行 DMU ▾'}
+                  {dmuRunning ? '仿真计算中…' : '运动仿真 ▾'}
                 </button>
               )}
               {dmuRunning && onCancelDmu && (
@@ -320,21 +325,53 @@ export function AssemblyPanel({
                 fontSize: 11.5,
               }}
             >
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input type="checkbox" checked={optSweep} onChange={(e) => setOptSweep(e.target.checked)} />
-                全行程零漏报间隙谱与二分撞停
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  style={{ marginTop: 2 }}
+                  checked={optSweep}
+                  onChange={(e) => setOptSweep(e.target.checked)}
+                />
+                <span style={{ display: 'grid', gap: 1 }}>
+                  <strong>运动碰撞与撞停检查</strong>
+                  <small style={{ color: 'var(--muted)', fontSize: 10.5 }}>检查全行程是否撞车，标出精确卡死角度</small>
+                </span>
               </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input type="checkbox" checked={optEnvelope} onChange={(e) => setOptEnvelope(e.target.checked)} />
-                生成全行程扫掠包络体
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  style={{ marginTop: 2 }}
+                  checked={optEnvelope}
+                  onChange={(e) => setOptEnvelope(e.target.checked)}
+                />
+                <span style={{ display: 'grid', gap: 1 }}>
+                  <strong>生成运动空间包络</strong>
+                  <small style={{ color: 'var(--muted)', fontSize: 10.5 }}>画出零件运动扫过的最大空间轮廓</small>
+                </span>
               </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input type="checkbox" checked={optDisassembly} onChange={(e) => setOptDisassembly(e.target.checked)} />
-                DFA 可拆装抽离通道核验
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  style={{ marginTop: 2 }}
+                  checked={optDisassembly}
+                  onChange={(e) => setOptDisassembly(e.target.checked)}
+                />
+                <span style={{ display: 'grid', gap: 1 }}>
+                  <strong>拆装顺序检查</strong>
+                  <small style={{ color: 'var(--muted)', fontSize: 10.5 }}>检查每个零件能否顺利装入或拆出</small>
+                </span>
               </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input type="checkbox" checked={optDynamics} onChange={(e) => setOptDynamics(e.target.checked)} />
-                Exudyn 驱动扭矩与轴承反力
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  style={{ marginTop: 2 }}
+                  checked={optDynamics}
+                  onChange={(e) => setOptDynamics(e.target.checked)}
+                />
+                <span style={{ display: 'grid', gap: 1 }}>
+                  <strong>驱动扭矩与受力分析</strong>
+                  <small style={{ color: 'var(--muted)', fontSize: 10.5 }}>估算电机所需峰值扭矩与轴承承受反力</small>
+                </span>
               </label>
               <button
                 type="button"
@@ -350,14 +387,15 @@ export function AssemblyPanel({
                   })
                 }}
                 style={{
-                  height: 24,
+                  height: 28,
+                  marginTop: 2,
                   borderRadius: 5,
                   fontWeight: 600,
                   background: 'var(--accent, #3b82f6)',
                   color: '#fff',
                 }}
               >
-                立即执行受控 DMU
+                开始运动仿真
               </button>
             </div>
           )}

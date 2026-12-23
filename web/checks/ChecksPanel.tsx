@@ -595,22 +595,22 @@ export function ChecksPanel({
           ) : (
             model.parts.length > 1 && <p>未定义装配关系</p>
           )}
-          <h4>动态与行程 (DMU)</h4>
+          <h4>运动仿真与拆装 (DMU)</h4>
           {dmu?.status === 'running' || dmuRunning ? (
             <div data-dmu-running="" style={{ display: 'grid', gap: 6 }}>
               <p role="status" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <LoaderCircle className="spin" style={{ width: 13, height: 13, flexShrink: 0 }} />
-                <span>{dmu?.progress?.detail || '正在运行受控 DMU 求解…'}</span>
+                <span>{dmu?.progress?.detail || '正在运行运动仿真计算…'}</span>
               </p>
               {onCancelDmu && (
                 <button type="button" className="run-check" data-dmu-cancel="" onClick={onCancelDmu}>
-                  停止 DMU 计算
+                  停止仿真计算
                 </button>
               )}
             </div>
           ) : !dmu || dmu.status === 'not_run' || dmu.status === 'cancelled' ? (
             <div data-dmu-not-run="">
-              <p>未执行动态核验（按需由工程师主动触发）。</p>
+              <p>未执行运动仿真（可按需手动触发碰撞、拆装与受力检查）。</p>
               {onRunDmu && (
                 <button
                   className="run-check"
@@ -626,7 +626,7 @@ export function ChecksPanel({
                   }
                 >
                   <Activity />
-                  运行自动 DMU
+                  开始运动仿真
                 </button>
               )}
             </div>
@@ -667,7 +667,7 @@ export function ChecksPanel({
               {dmu.disassembly && (
                 <div className={'finding ' + (dmu.disassembly.all_extractable ? 'pass' : 'fail')}>
                   <div>
-                    <strong>可拆装性 (DFA)</strong>：
+                    <strong>拆装检查</strong>：
                     {dmu.disassembly.all_extractable
                       ? '全部零件具备无碰撞抽离通道'
                       : `${dmu.disassembly.trapped_parts.length} 件被锁死（${dmu.disassembly.trapped_parts.map(label).join('、')}）`}
@@ -690,7 +690,7 @@ export function ChecksPanel({
               {dmu.dynamics?.map((dyn) => (
                 <div key={dyn.joint} className="finding">
                   <div>
-                    <strong>Exudyn 动力学 · {dyn.label}</strong>
+                    <strong>驱动力矩分析 · {dyn.label}</strong>
                   </div>
                   {dyn.error ? (
                     <small className="attention">{dyn.error}</small>

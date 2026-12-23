@@ -212,7 +212,7 @@ test('ChecksPanel renders live DMU progress with cancel button and multi-step DF
   assert.match(runningHtml, /data-dmu-running=""/)
   assert.match(runningHtml, /已采 24 帧/)
   assert.match(runningHtml, /data-dmu-cancel=""/)
-  assert.match(runningHtml, /停止 DMU 计算/)
+  assert.match(runningHtml, /停止仿真计算/)
 
   const seqHtml = renderToStaticMarkup(
     React.createElement(ChecksPanel, {
