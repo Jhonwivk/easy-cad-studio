@@ -63,10 +63,14 @@ export function ThinkingBlock({
 
   const timeLabel = fmtSeconds(durationMs)
   const cleanTitle = (title || '').trim()
-  const statusText = active
-    ? `正在思考${timeLabel ? ' · ' + timeLabel : '…'}`
-    : `已思考${timeLabel ? ' ' + timeLabel : '过程'}`
-  const headerText = cleanTitle ? `${cleanTitle} · ${statusText}` : statusText
+  const isPureThink = !cleanTitle || cleanTitle.includes('推演') || cleanTitle.includes('思考')
+  const headerText = isPureThink
+    ? cleanTitle
+      ? `${cleanTitle} · ${active ? `正在思考${timeLabel ? ' · ' + timeLabel : '…'}` : `已思考${timeLabel ? ' ' + timeLabel : '过程'}`}`
+      : active
+        ? `正在思考${timeLabel ? ' · ' + timeLabel : '…'}`
+        : `已思考${timeLabel ? ' ' + timeLabel : '过程'}`
+    : `${cleanTitle}${timeLabel ? ' · ' + timeLabel : active ? '…' : ''}`
 
   return (
     <div
@@ -146,14 +150,17 @@ export function aggregateThinkingEntries(items: ThinkingEntry[]): AggregatedEntr
       entry.group_key &&
       prev.group_key === entry.group_key &&
       !prev.active &&
-      !entry.active &&
       !(entry.images && entry.images.length) &&
       !(prev.images && prev.images.length)
     ) {
       prev.repeatCount += 1
+      prev.active = Boolean(entry.active)
       const nextText = (entry.text || '').trim()
       if (nextText) {
-        prev.text = prev.text ? `${prev.text}\n${nextText}` : nextText
+        const lines = prev.text ? prev.text.split('\n') : []
+        if (lines[lines.length - 1] !== nextText) {
+          prev.text = prev.text ? `${prev.text}\n${nextText}` : nextText
+        }
       }
       if (entry.duration_ms) {
         prev.duration_ms = (prev.duration_ms || 0) + entry.duration_ms

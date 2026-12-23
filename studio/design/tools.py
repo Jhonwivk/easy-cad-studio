@@ -815,8 +815,16 @@ class ToolSession:
 
         ident = uuid4().hex
         step_id = self._next_step_id("build")
+        think_build_id = f"think-{step_id}"
         self.progress(
             status="正在生成几何",
+            thinking_entry={
+                "id": think_build_id,
+                "title": "生成三维实体预览",
+                "text": "正在计算 B-Rep 实体…",
+                "active": True,
+                "group_key": "build",
+            },
             step={
                 "id": step_id,
                 "kind": "build",
@@ -830,19 +838,33 @@ class ToolSession:
             plist = report.get("parts") or []
             labels = [p.get("label") or p["key"] for p in plist]
             ex = report.get("exchange") or {}
+            cs = report.get("cache_stats") or {}
             done_flag = bool(report.get("complete"))
+            cache_note = (
+                f" · 缓存命中 {cs.get('hits', 0)}/{cs.get('hits', 0) + cs.get('misses', 0)}"
+                if (done_flag and (cs.get("hits") or cs.get("misses")))
+                else ""
+            )
+            detail_text = (
+                f"{len(plist)} 件 · STEP {ex.get('read', len(plist))}/{ex.get('expected', len(plist))}{cache_note}"
+                if done_flag
+                else (f"已上屏 {len(plist)} 件：" + "、".join(labels[-3:]) if labels else "正在计算")
+            )
             self.progress(
                 status=f"已生成 {len(plist)} 件" if not done_flag else "已完成几何计算",
                 preview={"id": ident, "report": report},
+                thinking_entry={
+                    "id": think_build_id,
+                    "title": "生成三维实体预览",
+                    "text": detail_text,
+                    "active": not done_flag,
+                    "group_key": "build",
+                },
                 step={
                     "id": step_id,
                     "kind": "build",
                     "title": "构建精确 B-Rep 实体",
-                    "detail": (
-                        f"{len(plist)} 件 · STEP {ex.get('read', len(plist))}/{ex.get('expected', len(plist))}"
-                        if done_flag
-                        else (f"已上屏 {len(plist)} 件：" + "、".join(labels[-3:]) if labels else "正在计算")
-                    ),
+                    "detail": detail_text,
                     "parts": [p["key"] for p in plist[-4:]],
                     "state": "done" if done_flag else "running",
                 },
@@ -874,6 +896,13 @@ class ToolSession:
             err_line = next((ln.strip() for ln in reversed(self.build_error.splitlines()) if ln.strip()), "构建失败")
             self.progress(
                 status="几何计算出错，等待 AI 修正",
+                thinking_entry={
+                    "id": think_build_id,
+                    "title": "生成三维实体预览",
+                    "text": f"构建异常，准备自愈：{err_line[:60]}",
+                    "active": False,
+                    "group_key": "build",
+                },
                 step={
                     "id": step_id,
                     "kind": "build",
@@ -948,8 +977,16 @@ class ToolSession:
         }
 
         step_id = self._next_step_id("check")
+        think_chk_id = f"think-{step_id}"
         self.progress(
             status="正在执行静态干涉与要求核验",
+            thinking_entry={
+                "id": think_chk_id,
+                "title": "静态四层空间核验",
+                "text": f"正在核验 {len(parts)} 件 · {len(rows)} 项指标…",
+                "active": True,
+                "group_key": "check",
+            },
             step={
                 "id": step_id,
                 "kind": "check",
@@ -1059,6 +1096,13 @@ class ToolSession:
             check_detail += f" · {met_cnt}/{len(targets_out)} 项达标"
         self.progress(
             status="已完成轮中核验",
+            thinking_entry={
+                "id": think_chk_id,
+                "title": "静态四层空间核验",
+                "text": check_detail,
+                "active": False,
+                "group_key": "check",
+            },
             step={
                 "id": step_id,
                 "kind": "check",
@@ -1458,6 +1502,13 @@ class ToolSession:
                 detail_parts.append(f"最小间隙 {min(min_gaps):.2f} mm")
             self.progress(
                 status="已完成行程抽检",
+                thinking_entry={
+                    "id": f"think-{step_id}",
+                    "title": "运动行程碰撞自检",
+                    "text": f"{res.get('label') or f'#{int(joint)}'} · " + " · ".join(detail_parts),
+                    "active": False,
+                    "group_key": "drive",
+                },
                 step={
                     "id": step_id,
                     "kind": "drive",

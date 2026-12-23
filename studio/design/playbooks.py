@@ -20,7 +20,8 @@ PLAYBOOKS: dict[str, dict[str, str]] = {
             "   - 任何对外装配接口（孔轴线、安装平面、球心）都通过 Connector 命名挂出。\n"
             "3. assembly.py：通过 load_part(slug) 加载零件，place(part, key, label, group=[...], mirror='YZ'|'XZ'|'XY') 实例部署，"
             "ground(key) 固定基准件，再用 mate(...) 自动计算精确世界姿态。\n"
-            "收益：修改单个 parts/<slug>.py 仅重算该零件（其余命中 .part_cache 毫秒复用）；若某零件报错，已构建的其余零件仍会先上屏预览。"
+            "4. 分批渐进上屏（强交互最佳实践）：切忌把 20+ 个零件全写完才第一次构建！先写完 skeleton.py + 第 1 个核心子装配（3~6 个基础件）与初版 assembly.py，立即运行一次 easycad build 让工程师在三维视口看到基础结构成型，再分 2~3 批追加其余子装配与紧固件（先前零件自动命中 .part_cache 毫秒复用）。\n"
+            "收益：工程师可实时看着模型逐层长出；修改单个 parts/<slug>.py 仅重算该零件；若某零件报错，已构建的其余零件仍会先上屏预览。"
         ),
     },
     "mates": {

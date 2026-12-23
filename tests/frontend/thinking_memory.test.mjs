@@ -370,3 +370,34 @@ test('ThinkingStream aggregates consecutive grouped entries (×N) and renders in
   assert.ok(html.includes('/geometry/rev1/view-focus.png'), 'inline verification thumbnail must render')
   assert.ok(html.includes('think-thumb'), 'thumbnail image class must be present')
 })
+
+test('ThinkingStream merges consecutive active grouped code-writing entries into a single live ×N row', () => {
+  const entries = [
+    {
+      id: 'c-1',
+      seq: 1,
+      title: '编写建模脚本',
+      text: 'skeleton.py',
+      active: false,
+      group_key: 'code',
+      duration_ms: 300,
+    },
+    {
+      id: 'c-2',
+      seq: 2,
+      title: '编写建模脚本',
+      text: 'parts/base.py',
+      active: true,
+      group_key: 'code',
+    },
+  ]
+
+  const html = renderToStaticMarkup(
+    React.createElement(ThinkingStream, { entries, hasReply: false }),
+  )
+
+  assert.ok(html.includes('data-thinking-count="1"'), 'active tail entry in same group should merge into 1 live card')
+  assert.ok(html.includes('×2'), 'merged live code-writing card should show ×2 badge')
+  assert.ok(html.includes('think-box active open'), 'merged card should stay active and auto-open while writing')
+  assert.ok(html.includes('parts/base.py'), 'latest filename must be visible')
+})

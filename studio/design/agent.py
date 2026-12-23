@@ -45,7 +45,7 @@ def default_engine() -> str:
 
 GUIDE = """你在 EasyCAD 内与工程师协作，使用中文简短交流。纯问答和澄清可直接答复，无需改模型；目标不明或关键条件冲突时先问。
 context.json 与附图（如有）记录当前版本、装配树、选中对象、静态检查及视角；单位 mm，Z 向上，索引仅本版有效，保留无关件与零件标识。
-建模请直接编辑 model.py（或复杂多件装配拆分为 skeleton.py + parts/<slug>.py + assembly.py，使用 define_part/Connector/place/mirror/mate 自动装配与增量缓存，详见 easycad guidance），通过 show("key", shape, "名称", "#91a3b2", material="aluminum") 发布实体（运行 easycad help materials 查看全部工程材质预设）；柔性过盈件可标 role="flexible"，装配连接和可实测要求可声明 ASSEMBLY / CHECKS。修改局部零件前可用 easycad contacts --part KEY 查邻件与共享实例影响，高风险特征可先用 easycad probe 验证。
+建模请直接编辑 model.py（或复杂多件装配拆分为 skeleton.py + parts/<slug>.py + assembly.py，使用 define_part/Connector/place/mirror/mate 自动装配与增量缓存，详见 easycad guidance），通过 show("key", shape, "名称", "#91a3b2", material="aluminum") 发布实体（运行 easycad help materials 查看全部工程材质预设）；柔性过盈件可标 role="flexible"，装配连接和可实测要求可声明 ASSEMBLY / CHECKS。复杂多件装配请按子装配分批渐进提交：先完成骨架与首个核心子装配并尽早运行 easycad build 让三维模型先上屏，再分批追加其余子装配（已建零件自动命中缓存秒级复用）。修改局部零件前可用 easycad contacts --part KEY 查邻件与共享实例影响，高风险特征可先用 easycad probe 验证。
 遇到建模或几何问题时，可用 easycad memory search / list 查阅已保存的建模经验；解决问题后，若总结出可复用的经验，请调用 easycad memory propose --title ... --problem ... --solution ... 向用户询问是否形成记忆（未经用户确认不会写入持久化记忆）。
 关于 DMU 运动/撞停/拆装/动力学核验：若用户未明确要求执行 DMU，请勿主动运行耗时扫掠或动力学，仅在回复末尾输出 ```dmu-prompt\n{"kind":"verify"|"infer","summary":"简短说明","joints":N}\n``` 供工作台渲染嵌入式确认卡由用户一键触发；若用户明确要求运动核验或引用了 @DMU[...] 工况，可直接调用 easycad dmu，或编写自定义 Python 仿真脚本（直接自由调用 exudyn/casadi/coal/OCP/scipy 计算弹簧阻尼、轮跳刚度、多自由度轮跳转向耦合等工况，支持 publish_dmu()/save_dmu_mesh() 回传工作台可视化）并通过 easycad sim script.py 在沙箱内运行，并在说明中用 @pose[名称=数值单位] 标记关键姿态。
 请勿直接用 python 运行 model.py，使用内置命令 easycad 同步构建与核验（运行 easycad help 查看命令、参数与格式）。只在任务目录内工作，标明未验证假设，未测项目不要声称通过，由用户决定是否采用。
@@ -451,8 +451,17 @@ def run_design(
                             if step_type == "user_input":
                                 agy_think_seq += 1
                                 agy_active_think_id = f"agy-think-{agy_think_seq}"
+                                agy_active_entry_id = f"t{attempt}-{agy_active_think_id}"
                                 progress(
                                     status="模型正在深度推演设计方案",
+                                    thinking_active=True,
+                                    thinking_entry={
+                                        "id": agy_active_entry_id,
+                                        "title": "推演设计方案",
+                                        "text": "分析需求、装配结构与几何约束…",
+                                        "active": True,
+                                        "group_key": "think",
+                                    },
                                     step={
                                         "id": agy_active_think_id,
                                         "kind": "think",
@@ -511,6 +520,13 @@ def run_design(
                                 )
                             elif step_type and "tool" in step_type:
                                 stream_chunks.clear()
+                                if agy_active_entry_id and agy_active_entry_id not in think_entries:
+                                    progress(
+                                        thinking_entry={
+                                            "id": agy_active_entry_id,
+                                            "active": False,
+                                        }
+                                    )
                                 _close_thinking(agy_active_entry_id)
                                 agy_active_entry_id = None
                                 if agy_active_think_id is not None:
@@ -530,18 +546,42 @@ def run_design(
                                     if isinstance(tool_info.get("parameters"), dict)
                                     else {}
                                 )
-                                path_val = str(params.get("Path") or params.get("path") or "")
+                                path_val = str(
+                                    params.get("Path")
+                                    or params.get("path")
+                                    or params.get("TargetFile")
+                                    or ""
+                                )
                                 cmd_val = str(params.get("CommandLine") or params.get("command") or "")
+                                rel_name = ""
+                                if path_val:
+                                    try:
+                                        p_obj = Path(path_val)
+                                        rel_name = (
+                                            str(p_obj.relative_to(work))
+                                            if p_obj.is_absolute() and p_obj.is_relative_to(work)
+                                            else p_obj.name
+                                        )
+                                    except Exception:
+                                        rel_name = Path(path_val).name
                                 if tname in ("write_file", "edit_file", "replace_in_file", "multi_edit") or path_val.endswith(
-                                    "model.py"
+                                    ".py"
                                 ):
+                                    fname_label = rel_name or "model.py"
                                     progress(
                                         thinking_active=False,
-                                        status="正在编写建模代码",
+                                        status=f"正在编写 {fname_label}",
+                                        thinking_entry={
+                                            "id": f"t{attempt}-code-{step_idx}",
+                                            "title": "编写建模脚本",
+                                            "text": fname_label,
+                                            "active": not is_step_done,
+                                            "group_key": "code",
+                                        },
                                         step={
                                             "id": f"tool-{step_idx}",
                                             "kind": "code",
-                                            "title": "更新建模脚本 model.py",
+                                            "title": f"更新 {fname_label}",
                                             "detail": "调整特征尺寸与装配参数"
                                             if "edit" in tname
                                             else "编写参数化 B-Rep 代码",
@@ -549,10 +589,19 @@ def run_design(
                                         },
                                     )
                                 elif tname in ("read_file", "view_file"):
-                                    fname = Path(path_val).name if path_val else "工程文件"
+                                    fname = rel_name or "工程文件"
                                     progress(
                                         thinking_active=False,
                                         status=f"正在读取 {fname}",
+                                        thinking_entry={
+                                            "id": f"t{attempt}-read-{step_idx}",
+                                            "title": "读取参考视图"
+                                            if fname.endswith((".jpg", ".png"))
+                                            else "读取工程文件",
+                                            "text": fname,
+                                            "active": not is_step_done,
+                                            "group_key": "read",
+                                        },
                                         step={
                                             "id": f"tool-{step_idx}",
                                             "kind": "inspect",
@@ -580,8 +629,17 @@ def run_design(
                                 if is_step_done:
                                     agy_think_seq += 1
                                     agy_active_think_id = f"agy-think-{agy_think_seq}"
+                                    agy_active_entry_id = f"t{attempt}-{agy_active_think_id}"
                                     progress(
                                         status="模型正在分析结果并规划下一步",
+                                        thinking_active=True,
+                                        thinking_entry={
+                                            "id": agy_active_entry_id,
+                                            "title": "推演设计方案",
+                                            "text": "分析当前状态并规划下一步…",
+                                            "active": True,
+                                            "group_key": "think",
+                                        },
                                         step={
                                             "id": agy_active_think_id,
                                             "kind": "think",
@@ -624,21 +682,30 @@ def run_design(
                                 )
                             elif is_step_done and "response" in step_type and think_toks > 0:
                                 target_tid = agy_active_think_id or f"agy-think-done-{step_idx}"
+                                target_eid = agy_active_entry_id or f"t{attempt}-{target_tid}"
                                 agy_active_think_id = None
-                                if isinstance(dur_s, (int, float)) and dur_s > 0:
-                                    thinking_ms += int(dur_s * 1000)
+                                agy_active_entry_id = None
+                                dur_ms_val = int(dur_s * 1000) if isinstance(dur_s, (int, float)) and dur_s > 0 else None
+                                if dur_ms_val:
+                                    thinking_ms += dur_ms_val
                                 progress(
                                     status="完成方案推演，准备执行动作",
                                     thinking_ms=thinking_ms,
+                                    thinking_entry={
+                                        "id": target_eid,
+                                        "title": "推演设计方案",
+                                        "text": f"完成方案推演（{think_toks} tokens）",
+                                        "active": False,
+                                        "duration_ms": dur_ms_val,
+                                        "group_key": "think",
+                                    },
                                     step={
                                         "id": target_tid,
                                         "kind": "think",
                                         "title": "完成方案推演",
                                         "detail": f"推理 {think_toks} thinking tokens",
                                         "state": "done",
-                                        "duration_ms": int(dur_s * 1000)
-                                        if isinstance(dur_s, (int, float)) and dur_s > 0
-                                        else None,
+                                        "duration_ms": dur_ms_val,
                                     },
                                 )
                         elif etype == "result":
