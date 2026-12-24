@@ -443,6 +443,12 @@ class KinematicChainModel:
             all_offset += dof
             joint_sx_map_full[i] = v_all
             lo, hi = j.get("limits") or (-inf, inf)
+            # A revolute joint spanning >=360 deg (e.g. [0, 360] or [-180, 180]) is continuous full rotation,
+            # not a hard physical end-stop; leave passive angle unwrapped so coupled gears/phases never jam at 360 deg.
+            if j["kind"] == "revolute" and isfinite(float(lo)) and isfinite(float(hi)) and (float(hi) - float(lo)) >= 360.0 - 1e-6:
+                free_lo, free_hi = -inf, inf
+            else:
+                free_lo, free_hi = float(lo), float(hi)
             for _ in range(dof):
                 self.all_lower.append(float(lo))
                 self.all_upper.append(float(hi))
@@ -456,8 +462,8 @@ class KinematicChainModel:
                 free_offset += dof
                 joint_sx_map_driven[i] = v_free
                 for _ in range(dof):
-                    self.free_lower.append(float(lo))
-                    self.free_upper.append(float(hi))
+                    self.free_lower.append(free_lo)
+                    self.free_upper.append(free_hi)
 
         self.q_all_sx = ca.vertcat(*all_sx_list) if all_sx_list else ca.SX.zeros(0, 1)
         self.q_free_sx = ca.vertcat(*free_sx_list) if free_sx_list else ca.SX.zeros(0, 1)
@@ -476,6 +482,8 @@ class KinematicChainModel:
                     poses[child] = poses[parent] @ (_inv_se3_sx(rel) if reverse else rel)
             pos_res: list[ca.SX] = []
             rot_res: list[ca.SX] = []
+            pos_owners: list[tuple[str, int]] = []
+            rot_owners: list[tuple[str, int]] = []
             for i in self.loop_joints:
                 j = self.joints[i]
                 rel = _joint_transform_sx(j, jmap[i])
@@ -484,22 +492,28 @@ class KinematicChainModel:
                 dp = Ta[0:3, 3] - Tb[0:3, 3]
                 dr = _rot_error_sx(Ta[0:3, 0:3], Tb[0:3, 0:3])
                 pos_res.extend([dp[0], dp[1], dp[2]])
+                pos_owners.extend([("loop_joint", i)] * 3)
                 rot_res.extend([dr[k] for k in range(dr.shape[0])])
-            for m in self.mates:
+                rot_owners.extend([("loop_joint", i)] * int(dr.shape[0]))
+            for m_idx, m in enumerate(self.mates):
                 mp, mr = _mate_residual_sx(m, poses)
                 pos_res.extend(mp)
+                pos_owners.extend([("mate", m_idx)] * len(mp))
                 rot_res.extend(mr)
-            for c in self.couplings:
+                rot_owners.extend([("mate", m_idx)] * len(mr))
+            for c_idx, c in enumerate(self.couplings):
                 cr = _coupling_residual_sx(c, jmap, self.joints)
                 if cr is not None:
                     pos_res.append(cr)
-            for c_leader, u0_vec, w0_vec in self.ss_spin_stabilizers:
+                    pos_owners.append(("coupling", c_idx))
+            for s_idx, (c_leader, u0_vec, w0_vec) in enumerate(self.ss_spin_stabilizers):
                 Rc = poses[c_leader][0:3, 0:3]
                 rot_res.append(ca.dot(Rc @ ca.SX(u0_vec), ca.SX(w0_vec)))
-            return poses, pos_res, rot_res
+                rot_owners.append(("ss_spin", s_idx))
+            return poses, pos_res, rot_res, pos_owners + rot_owners
 
         # Driven system (driver fixed to q_driver, solve q_free)
-        poses_d, pos_d, rot_d = _build_fk_and_residuals(joint_sx_map_driven)
+        poses_d, pos_d, rot_d, _ = _build_fk_and_residuals(joint_sx_map_driven)
         self.n_pos_res = len(pos_d)
         self.n_rot_res = len(rot_d)
         # Scale rotation residuals (rad -> ~100 mm lever equivalent) for balanced Gauss-Newton conditioning
@@ -580,7 +594,8 @@ class KinematicChainModel:
                     )
 
         # Full-system analytical Jacobian J_all(q_all) for DOF & singularity diagnosis
-        _, pos_all, rot_all = _build_fk_and_residuals(joint_sx_map_full)
+        _, pos_all, rot_all, all_owners = _build_fk_and_residuals(joint_sx_map_full)
+        self._all_row_owners: list[tuple[str, int]] = all_owners
         res_all_vec = ca.vertcat(*pos_all, *rot_all) if (pos_all or rot_all) else ca.SX.zeros(0, 1)
         jac_all = ca.jacobian(res_all_vec, self.q_all_sx) if (res_all_vec.shape[0] > 0 and self.n_all > 0) else ca.SX.zeros(res_all_vec.shape[0], self.n_all)
         self._f_res_all = ca.Function("f_res_all", [self.q_all_sx], [res_all_vec])
@@ -965,24 +980,250 @@ class KinematicChainModel:
                 speeds[k] = speed if isfinite(speed) else 0.0
         return speeds
 
-    def diagnose(self) -> dict[str, Any]:
-        """Analytical Jacobian SVD mobility, over-constraint, zero-pose closure, and dead-center check."""
-        q0 = np.zeros(self.n_all, dtype=np.float64)
-        r0 = np.asarray(self._f_res_all(q0.tolist()), dtype=np.float64).reshape(-1)
-        zero_res = float(np.max(np.abs(r0))) if r0.size else 0.0
-
-        n_constraints = int(r0.size)
-        if n_constraints > 0 and self.n_all > 0:
-            J0 = np.asarray(self._f_jac_all(q0.tolist()), dtype=np.float64)
-            svals = np.linalg.svd(J0, compute_uv=False)
+    def _eval_rank_and_res(self, q_vec: np.ndarray) -> tuple[np.ndarray, np.ndarray | None, int, float, float, float]:
+        r_vec = np.asarray(self._f_res_all(q_vec.tolist()), dtype=np.float64).reshape(-1)
+        n_c = int(r_vec.size)
+        if n_c > 0 and self.n_all > 0:
+            J = np.asarray(self._f_jac_all(q_vec.tolist()), dtype=np.float64)
+            svals = np.linalg.svd(J, compute_uv=False)
             tol = max(_SVD_TOL, (float(svals[0]) * 1e-7) if svals.size else _SVD_TOL)
             rank = int(np.sum(svals > tol))
             min_sv = float(svals[-1]) if svals.size else inf
             cond = float(svals[0] / svals[-1]) if (svals.size and svals[-1] > 1e-12) else inf
-        else:
-            rank = 0
-            min_sv = inf
-            cond = 1.0
+            return r_vec, J, rank, min_sv, cond, tol
+        return r_vec, None, 0, inf, 1.0, _SVD_TOL
+
+    def _ranked_probe_drivers(self) -> list[int]:
+        """Rank 1-DOF drivers preferring coupling masters and grounded frame joints."""
+        ground_set = set(self.cluster_members.get(self.ground_cluster, self.grounds))
+        masters: set[int] = set()
+        followers: set[int] = set()
+        for c in self.couplings:
+            if c.get("joint_a") is not None:
+                masters.add(int(c["joint_a"]))
+            if c.get("joint_b") is not None:
+                followers.add(int(c["joint_b"]))
+            if c.get("joint_sun") is not None:
+                masters.add(int(c["joint_sun"]))
+        candidates = [
+            i
+            for i, j in enumerate(self.joints)
+            if j["kind"] in ("revolute", "slider") and j["a"] in self.active_parts and j["b"] in self.active_parts
+        ]
+        return sorted(
+            candidates,
+            key=lambda idx: (
+                0 if (idx in masters and idx not in followers) else (1 if idx in masters else 2),
+                0 if (self.joints[idx]["a"] in ground_set or self.joints[idx]["b"] in ground_set) else 1,
+                0 if self.joints[idx].get("limits") is not None else 1,
+                idx,
+            ),
+        )
+
+    def _find_blocking_causes(
+        self,
+        J_eval: np.ndarray | None,
+        tol: float,
+        dof: int,
+        *,
+        zero_res: float = 0.0,
+        lockout_probe: tuple[int, float] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Identify specific joints or constraints locking mobility (dof==0), breaking closure, or causing lockout."""
+        blocking_joints: list[dict[str, Any]] = []
+        blocking_constraints: list[dict[str, Any]] = []
+
+        # 1. Explicit zero-span travel limits on movable joints
+        for idx, j in enumerate(self.joints):
+            if j["a"] not in self.active_parts or j["b"] not in self.active_parts:
+                continue
+            if j["kind"] in ("revolute", "slider") and j.get("limits") is not None:
+                lo, hi = float(j["limits"][0]), float(j["limits"][1])
+                if abs(hi - lo) < 1e-6:
+                    blocking_joints.append(
+                        {
+                            "joint": idx,
+                            "kind": j["kind"],
+                            "label": j.get("label") or f"#{idx}",
+                            "a": j["a"],
+                            "b": j["b"],
+                            "restored_dof": dof + 1,
+                            "reason": f"行程上下限重合 ({lo:g} == {hi:g})，锁死了该运动副自由度",
+                        }
+                    )
+
+        has_closure_conflict = zero_res > POS_TOL_MM
+        if (dof > 0 and not has_closure_conflict and lockout_probe is None) or self.n_all == 0:
+            return blocking_joints, blocking_constraints
+
+        # 2. Structural rigid locks absorbed into tree_edges / loop_joints on movable cycles
+        seen_joints: set[int] = {b["joint"] for b in blocking_joints}
+        rigid_cands = [
+            cand
+            for cand in _graceful_drop_candidates(self, {})
+            if self.joints[cand]["kind"] == "rigid"
+        ]
+        orig_joints = list(self.assembly.get("joints") or [])
+        orig_couplings = list(self.assembly.get("couplings") or [])
+        ranked_drv = self._ranked_probe_drivers()
+        for r_idx in rigid_cands[:12]:
+            if r_idx in seen_joints:
+                continue
+            old_to_new: dict[int, int] = {}
+            new_joints: list[dict] = []
+            for oi, oj in enumerate(orig_joints):
+                if oi == r_idx:
+                    continue
+                old_to_new[oi] = len(new_joints)
+                new_joints.append(oj)
+            new_couplings = [
+                {**c, "joint_a": old_to_new[int(c["joint_a"])], "joint_b": old_to_new[int(c["joint_b"])]}
+                if c.get("joint_a") is not None and c.get("joint_b") is not None
+                else dict(c)
+                for c in orig_couplings
+                if all(idx in old_to_new for idx in _coupling_joint_indices(c, len(orig_joints)))
+            ]
+            sub_asm = {**self.assembly, "joints": new_joints, "couplings": new_couplings}
+            try:
+                sub = KinematicChainModel(sub_asm)
+                _, _, sub_rank, _, _, _ = sub._eval_rank_and_res(np.zeros(sub.n_all, dtype=np.float64))
+                new_dof = max(0, sub.n_all - sub_rank)
+            except Exception:
+                continue
+            resolves = new_dof > dof
+            reason = f"该刚性固定约束锁死了活动闭环；移除后系统自由度由 {dof} 恢复为 {new_dof}"
+            if not resolves and (has_closure_conflict or lockout_probe is not None):
+                probe_j, probe_v = (
+                    (old_to_new[lockout_probe[0]], lockout_probe[1])
+                    if (lockout_probe is not None and lockout_probe[0] in old_to_new)
+                    else (old_to_new[ranked_drv[0]], 0.0)
+                    if (ranked_drv and ranked_drv[0] in old_to_new)
+                    else (None, 0.0)
+                )
+                if probe_j is not None:
+                    try:
+                        sub_drv = KinematicChainModel(sub_asm, driver_index=probe_j)
+                        sub_drv.solve(probe_v, ignore_limits=True)
+                        # Verify it also moves off TDC if probe_v == 0
+                        if abs(probe_v) < 1e-6:
+                            sub_drv.solve(5.0, ignore_limits=True)
+                        resolves = True
+                        reason = f"该刚性固定约束锁死了闭环运动（即使死点处一阶雅可比奇异）；移除后机构恢复正常联动 (DOF={new_dof})"
+                    except Exception:
+                        pass
+            if resolves:
+                rj = self.joints[r_idx]
+                seen_joints.add(r_idx)
+                blocking_joints.append(
+                    {
+                        "joint": r_idx,
+                        "kind": rj["kind"],
+                        "label": rj.get("label") or f"#{r_idx}",
+                        "a": rj["a"],
+                        "b": rj["b"],
+                        "restored_dof": new_dof,
+                        "reason": reason,
+                    }
+                )
+
+        if dof > 0:
+            return blocking_joints, blocking_constraints
+
+        # 3. Fast numpy row-drop SVD on J_eval for mates, couplings, and non-rigid loop joints
+        if J_eval is not None and J_eval.size > 0 and len(self._all_row_owners) == J_eval.shape[0]:
+            owner_rows: dict[tuple[str, int], list[int]] = {}
+            for r_i, own in enumerate(self._all_row_owners):
+                owner_rows.setdefault(own, []).append(r_i)
+            n_rows = J_eval.shape[0]
+            loop_row_blockers: list[dict[str, Any]] = []
+            for (okind, oidx), rlist in owner_rows.items():
+                if okind == "ss_spin":
+                    continue
+                keep = [r for r in range(n_rows) if r not in set(rlist)]
+                if keep:
+                    sv = np.linalg.svd(J_eval[keep, :], compute_uv=False)
+                    new_rank = int(np.sum(sv > tol))
+                else:
+                    new_rank = 0
+                new_dof = max(0, self.n_all - new_rank)
+                if new_dof <= dof:
+                    continue
+                if okind == "mate" and 0 <= oidx < len(self.mates):
+                    m = self.mates[oidx]
+                    blocking_constraints.append(
+                        {
+                            "source": "mate",
+                            "index": oidx,
+                            "kind": m.get("kind"),
+                            "label": m.get("label") or f"mate#{oidx}",
+                            "a": m.get("a"),
+                            "b": m.get("b"),
+                            "restored_dof": new_dof,
+                            "reason": f"配合约束锁死了自由度；放开后自由度恢复为 {new_dof}",
+                        }
+                    )
+                elif okind == "coupling" and 0 <= oidx < len(self.couplings):
+                    c = self.couplings[oidx]
+                    blocking_constraints.append(
+                        {
+                            "source": "coupling",
+                            "index": oidx,
+                            "kind": c.get("kind") or "gear",
+                            "label": c.get("label") or f"coupling#{oidx}",
+                            "restored_dof": new_dof,
+                            "reason": f"耦合约束锁死了自由度；放开后自由度恢复为 {new_dof}",
+                        }
+                    )
+                elif okind == "loop_joint" and 0 <= oidx < len(self.joints) and oidx not in seen_joints:
+                    lj = self.joints[oidx]
+                    loop_row_blockers.append(
+                        {
+                            "joint": oidx,
+                            "kind": lj["kind"],
+                            "label": lj.get("label") or f"#{oidx}",
+                            "a": lj["a"],
+                            "b": lj["b"],
+                            "restored_dof": new_dof,
+                            "reason": f"该闭环副所在环路处于过约束锁死状态；放开后自由度恢复为 {new_dof}",
+                        }
+                    )
+            if not blocking_joints and loop_row_blockers:
+                blocking_joints.extend(loop_row_blockers)
+
+        return blocking_joints, blocking_constraints
+
+    def diagnose(self) -> dict[str, Any]:
+        """Analytical Jacobian SVD mobility, over-constraint, zero-pose closure, and dead-center check."""
+        q_eval = np.zeros(self.n_all, dtype=np.float64)
+        r0, J_eval, rank, min_sv, cond, tol = self._eval_rank_and_res(q_eval)
+        n_constraints = int(r0.size)
+        zero_res = float(np.max(np.abs(r0))) if n_constraints else 0.0
+
+        # Distinguish geometric zero-pose mismatch from intentional non-zero coupling phase offsets
+        coupling_offset_active = False
+        has_nonzero_offset = any(abs(float(c.get("offset") or 0.0)) > 1e-9 for c in self.couplings)
+        if has_nonzero_offset and zero_res > POS_TOL_MM and len(self._all_row_owners) == n_constraints:
+            geom_vals = [abs(float(r0[i])) for i, (okind, _) in enumerate(self._all_row_owners) if okind != "coupling"]
+            geom_res = max(geom_vals) if geom_vals else 0.0
+            if geom_res <= POS_TOL_MM:
+                # Verify solvability on the actual offset-coupled manifold at q_primary = 0
+                ranked_drv = self._ranked_probe_drivers()
+                if ranked_drv:
+                    try:
+                        sub0 = KinematicChainModel(self.assembly, driver_index=ranked_drv[0])
+                        sol0 = sub0.solve(0.0, ignore_limits=True)
+                        q_manifold = np.zeros(self.n_all, dtype=np.float64)
+                        for j_id, sl_free in sub0.free_var_slices.items():
+                            if j_id in self.all_var_slices:
+                                q_manifold[self.all_var_slices[j_id]] = sol0["q_free"][sl_free]
+                        r_m, J_m, rank_m, min_sv_m, cond_m, tol_m = self._eval_rank_and_res(q_manifold)
+                        m_res = float(np.max(np.abs(r_m))) if r_m.size else 0.0
+                        if m_res <= POS_TOL_MM:
+                            r0, J_eval, rank, min_sv, cond, tol = r_m, J_m, rank_m, min_sv_m, cond_m, tol_m
+                            zero_res = m_res
+                            coupling_offset_active = True
+                    except Exception:
+                        pass
 
         dof = max(0, self.n_all - rank)
         over_constrained = max(0, n_constraints - rank)
@@ -990,12 +1231,10 @@ class KinematicChainModel:
 
         # Probe active 1-DOF drivers to locate kinematic dead-centers / lockouts
         singularities: list[dict[str, Any]] = []
-        driver_indices = [
-            i
-            for i, j in enumerate(self.joints)
-            if j["kind"] in ("revolute", "slider") and j["a"] in self.active_parts
-        ]
-        for idx in driver_indices[:4]:
+        driver_indices = self._ranked_probe_drivers()
+        probe_limit = max(1, min(dof, 4)) if dof > 0 else 0
+        lockout_probe: tuple[int, float] | None = None
+        for idx in driver_indices[:probe_limit]:
             j = self.joints[idx]
             lims = j.get("limits")
             if not lims or not is_closed_loop:
@@ -1022,6 +1261,8 @@ class KinematicChainModel:
                         first_fail = float(val)
             unit = "deg" if j["kind"] == "revolute" else "mm"
             if first_fail is not None:
+                if lockout_probe is None:
+                    lockout_probe = (idx, float(first_fail))
                 singularities.append(
                     {
                         "joint": idx,
@@ -1045,6 +1286,23 @@ class KinematicChainModel:
                     }
                 )
 
+        blocking_joints, blocking_constraints = self._find_blocking_causes(
+            J_eval,
+            tol,
+            dof,
+            zero_res=zero_res,
+            lockout_probe=lockout_probe,
+        )
+        # If every driver immediately locked out due to a finite rigid lock at a TDC singularity, effective DOF is 0
+        if dof > 0 and blocking_joints and (zero_res > POS_TOL_MM or lockout_probe is not None):
+            dof = 0
+
+        has_lockout = self.n_all > 0 and dof == 0 and bool(blocking_joints or blocking_constraints)
+        status = (
+            "conflict"
+            if (zero_res > POS_TOL_MM or has_lockout)
+            else ("warning" if (over_constrained > 0 or singularities) else "ok")
+        )
         return {
             "dof": dof,
             "joint_variables": self.n_all,
@@ -1053,10 +1311,13 @@ class KinematicChainModel:
             "over_constrained": over_constrained,
             "closed_loop": is_closed_loop,
             "zero_residual": round(zero_res, 9),
+            "coupling_offset_active": coupling_offset_active,
             "min_singular_value": round(min_sv, 6) if isfinite(min_sv) else None,
             "condition_number": round(cond, 3) if isfinite(cond) else None,
             "singularities": singularities,
-            "status": "conflict" if zero_res > POS_TOL_MM else ("warning" if (over_constrained > 0 or singularities) else "ok"),
+            "blocking_joints": blocking_joints,
+            "blocking_constraints": blocking_constraints,
+            "status": status,
         }
 
 
