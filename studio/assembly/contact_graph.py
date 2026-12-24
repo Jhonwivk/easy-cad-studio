@@ -36,7 +36,8 @@ _COAXIAL_DIST_TOL = 0.2  # mm max axis-to-axis offset
 _RADIAL_BAND_TOL = 0.6  # mm max |r_a - r_b| direct contact fit band
 _AIR_GAP_RADIAL_TOL = 1.5  # mm max |r_a - r_b| air-gap coaxial tolerance
 _CONE_ANGLE_TOL_RAD = float(np.radians(1.8))
-_PLANE_GAP_TOL = 0.3  # mm max opposing plane separation
+_PLANE_GAP_TOL = 0.3  # mm max opposing plane separation (direct contact)
+_GUIDE_PLANE_GAP_TOL = 1.5  # mm max opposing plane separation for clearance-guided linear slides
 _SPHERE_CENTER_TOL = 0.25  # mm max concentric sphere center offset
 
 
@@ -733,6 +734,309 @@ def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None
     return None
 
 
+def _opposing_planes_between(
+    fa: dict[str, Any],
+    fb: dict[str, Any],
+    *,
+    max_gap: float = _GUIDE_PLANE_GAP_TOL,
+) -> list[dict[str, Any]]:
+    """Find opposing parallel planar face pairs between two parts within `max_gap` (mm) with 2D overlap."""
+    if not _boxes_near(fa["box"], fb["box"], pad=max_gap + 0.5):
+        return []
+    matches: list[dict[str, Any]] = []
+    for pa in fa["planes"]:
+        for pb in fb["planes"]:
+            if not _boxes_near(pa["box"], pb["box"], pad=max_gap + 0.3):
+                continue
+            dot = float(np.dot(pa["normal"], pb["normal"]))
+            if dot > -_COS_1DEG:
+                continue
+            # Signed gap along pa's outward normal: positive means pb sits in front of pa (not deep overlap)
+            signed_gap = float(np.dot(pb["center"] - pa["origin"], pa["normal"]))
+            if signed_gap < -0.15 or signed_gap > max_gap:
+                continue
+            gap = max(0.0, signed_gap)
+            if not _plane_2d_overlap(pa, pb):
+                continue
+            matches.append(
+                {
+                    "host": fa["key"],
+                    "mover": fb["key"],
+                    "face_a": pa["face_index"],
+                    "face_b": pb["face_index"],
+                    "normal": pa["normal"],
+                    "origin": 0.5 * (pa["center"] + pb["center"]),
+                    "gap_mm": round(gap, 5),
+                    "area": min(pa["area"], pb["area"]),
+                    "host_corners": pa["corners"],
+                    "mover_corners": pb["corners"],
+                }
+            )
+    return matches
+
+
+def _infer_cluster_clearance_guides(
+    features: dict[str, dict[str, Any]],
+    joints: list[dict[str, Any]],
+    grounded: list[str],
+) -> list[dict[str, Any]]:
+    """Infer clearance-guided slider joints between a rigid frame/rail cluster and a moving part.
+
+    Handles both multi-face orthogonal channels (gap <= 1.5 mm) and bilateral flanking guide rails
+    (e.g. separate left/right rails mounted to a frame with nominal 0.1~1.5 mm clearance per side).
+    """
+    if not grounded:
+        return joints
+    dsu = _DSU()
+    for g in grounded:
+        dsu.union(g, grounded[0])
+    for j in joints:
+        if j.get("kind") == "rigid":
+            dsu.union(j["a"], j["b"])
+
+    clusters: dict[str, list[str]] = {}
+    for k in sorted(features):
+        clusters.setdefault(dsu.find(k), []).append(k)
+
+    # Track pairs (mover, cluster_root) already constrained by a kinematic or rigid joint (other than weak planar)
+    strong_kinds = {"rigid", "revolute", "cylindrical", "ball", "slider"}
+    constrained: set[tuple[str, str]] = set()
+    for j in joints:
+        if j.get("kind") in strong_kinds:
+            ca, cb = dsu.find(j["a"]), dsu.find(j["b"])
+            if ca != cb:
+                constrained.add((j["a"], cb))
+                constrained.add((j["b"], ca))
+
+    ground_root = dsu.find(grounded[0])
+    new_sliders: list[dict[str, Any]] = []
+    drop_planar_for: set[tuple[str, str]] = set()
+
+    # Evaluate moving parts against every multi-part or grounded rigid cluster (prefer grounded cluster first)
+    ordered_roots = sorted(clusters.keys(), key=lambda r: (0 if r == ground_root else 1, -len(clusters[r]), r))
+    for c_root in ordered_roots:
+        members = clusters[c_root]
+        if c_root != ground_root and len(members) < 2:
+            continue
+        member_set = set(members)
+        for mover in sorted(features):
+            if mover in member_set or (mover, c_root) in constrained:
+                continue
+            fm = features[mover]
+            all_planes: list[dict[str, Any]] = []
+            for host in members:
+                all_planes.extend(_opposing_planes_between(features[host], fm, max_gap=_GUIDE_PLANE_GAP_TOL))
+            if not all_planes:
+                continue
+
+            # 1. Check for 2+ non-parallel plane normals across the rigid cluster -> exact cross-product slide axis
+            distinct: list[dict[str, Any]] = []
+            for p in sorted(all_planes, key=lambda x: (x["gap_mm"] > _PLANE_GAP_TOL, -x["area"])):
+                if all(abs(float(np.dot(p["normal"], q["normal"]))) < 0.94 for q in distinct):
+                    distinct.append(p)
+
+            if len(distinct) == 2:
+                p0, p1 = distinct[0], distinct[1]
+                slide_axis = _unit(np.cross(p0["normal"], p1["normal"]))
+                if slide_axis is not None:
+                    max_g = max(p0["gap_mm"], p1["gap_mm"])
+                    is_clr = max_g > _PLANE_GAP_TOL
+                    b = fm["box"]
+                    m_center = [round(0.5 * (b[0] + b[3]), 6), round(0.5 * (b[1] + b[4]), 6), round(0.5 * (b[2] + b[5]), 6)]
+                    new_sliders.append(
+                        {
+                            "a": p0["host"],
+                            "b": mover,
+                            "kind": "slider",
+                            "label": "移动副 (间隙双导轨面)" if is_clr else "移动副 (跨件双导轨面)",
+                            "origin": m_center,
+                            "axis": [round(float(x), 6) for x in slide_axis],
+                            "status": "inferred",
+                            "source": "inferred",
+                            "fit_type": "clearance_guide" if is_clr else "contact",
+                            "confidence": 0.80 if is_clr else 0.85,
+                            "evidence": [
+                                {
+                                    "kind": "clearance_guide" if p["gap_mm"] > _PLANE_GAP_TOL else "coincident",
+                                    "host": p["host"],
+                                    "face_a": p["face_a"],
+                                    "face_b": p["face_b"],
+                                    "gap_mm": p["gap_mm"],
+                                }
+                                for p in (p0, p1)
+                            ],
+                        }
+                    )
+                    constrained.add((mover, c_root))
+                    drop_planar_for.add((mover, c_root))
+                    continue
+
+            # 2. Check for bilateral opposing parallel walls (+n and -n flanking mover, e.g. left & right guide rails)
+            bilateral_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+            sorted_pl = sorted(all_planes, key=lambda x: (-x["area"], x["gap_mm"]))
+            for idx_a, pa in enumerate(sorted_pl):
+                for pb in sorted_pl[idx_a + 1 :]:
+                    if float(np.dot(pa["normal"], pb["normal"])) < -0.94:
+                        bilateral_pair = (pa, pb)
+                        break
+                if bilateral_pair is not None:
+                    break
+            if bilateral_pair is not None:
+                pa, pb = bilateral_pair
+                n_wall = pa["normal"]
+                ref = np.zeros(3)
+                ref[int(np.argmin(np.abs(n_wall)))] = 1.0
+                u_ax = _unit(np.cross(n_wall, ref))
+                if u_ax is not None:
+                    v_ax = np.cross(n_wall, u_ax)
+                    # Determine the elongated longitudinal rail direction from the host guide wall faces
+                    pts_2d_list = []
+                    for corners in (pa["host_corners"], pb["host_corners"]):
+                        pts_2d_list.append(np.column_stack([corners @ u_ax, corners @ v_ax]))
+                    pts_2d = np.vstack(pts_2d_list)
+                    pts_centered = pts_2d - np.mean(pts_2d, axis=0)
+                    _, svals_2d, vt_2d = np.linalg.svd(pts_centered, full_matrices=False)
+                    # Project onto principal axes to measure true rail length vs rail height
+                    proj_l = pts_centered @ vt_2d[0]
+                    proj_s = pts_centered @ vt_2d[1]
+                    span_l = float(np.max(proj_l) - np.min(proj_l))
+                    span_s = max(1e-6, float(np.max(proj_s) - np.min(proj_s)))
+                    if span_l / span_s >= 1.5:
+                        slide_vec = vt_2d[0, 0] * u_ax + vt_2d[0, 1] * v_ax
+                        slide_axis = _unit(slide_vec)
+                        if slide_axis is not None:
+                            # Canonicalize axis sign (+largest component positive)
+                            dom = int(np.argmax(np.abs(slide_axis)))
+                            if slide_axis[dom] < 0:
+                                slide_axis = -slide_axis
+                            b = fm["box"]
+                            m_center = [
+                                round(0.5 * (b[0] + b[3]), 6),
+                                round(0.5 * (b[1] + b[4]), 6),
+                                round(0.5 * (b[2] + b[5]), 6),
+                            ]
+                            new_sliders.append(
+                                {
+                                    "a": pa["host"],
+                                    "b": mover,
+                                    "kind": "slider",
+                                    "label": "移动副 (双侧间隙导轨)",
+                                    "origin": m_center,
+                                    "axis": [round(float(x), 6) for x in slide_axis],
+                                    "status": "inferred",
+                                    "source": "inferred",
+                                    "fit_type": "clearance_guide",
+                                    "confidence": 0.76,
+                                    "ambiguity": "由双侧平行导轨间隙面推断移动副，请核对导向轴线与行程限位",
+                                    "evidence": [
+                                        {
+                                            "kind": "clearance_guide",
+                                            "host": p["host"],
+                                            "face_a": p["face_a"],
+                                            "face_b": p["face_b"],
+                                            "gap_mm": p["gap_mm"],
+                                        }
+                                        for p in (pa, pb)
+                                    ],
+                                }
+                            )
+                            constrained.add((mover, c_root))
+                            drop_planar_for.add((mover, c_root))
+
+    if not new_sliders:
+        return joints
+
+    kept = [
+        j
+        for j in joints
+        if not (
+            j.get("kind") == "planar"
+            and ((j["a"], dsu.find(j["b"])) in drop_planar_for or (j["b"], dsu.find(j["a"])) in drop_planar_for)
+        )
+    ]
+    kept.extend(new_sliders)
+    return kept
+
+
+def _summarize_repeated_mechanisms(
+    features: dict[str, dict[str, Any]],
+    joints: list[dict[str, Any]],
+    grounded: list[str],
+) -> list[dict[str, Any]]:
+    """Group topologically and geometrically isomorphic non-ground sub-mechanisms (name-agnostic)."""
+    if not grounded:
+        return []
+    dsu = _DSU()
+    for g in grounded:
+        dsu.union(g, grounded[0])
+    for j in joints:
+        if j.get("kind") == "rigid":
+            dsu.union(j["a"], j["b"])
+    ground_root = dsu.find(grounded[0])
+    ground_set = {k for k in features if dsu.find(k) == ground_root}
+
+    # Build connected components of non-ground parts via all joints connecting two non-ground parts
+    m_dsu = _DSU()
+    moving_parts = sorted(k for k in features if k not in ground_set)
+    for k in moving_parts:
+        m_dsu.find(k)
+    for j in joints:
+        a, b = j["a"], j["b"]
+        if a not in ground_set and b not in ground_set:
+            m_dsu.union(a, b)
+
+    comp_parts: dict[str, list[str]] = {}
+    for k in moving_parts:
+        comp_parts.setdefault(m_dsu.find(k), []).append(k)
+
+    sig_groups: dict[tuple, list[dict[str, Any]]] = {}
+    for _root_k, parts in sorted(comp_parts.items()):
+        part_set = set(parts)
+        comp_joints = [j for j in joints if j["a"] in part_set or j["b"] in part_set]
+        if not comp_joints:
+            continue
+        kind_counts: dict[str, int] = {}
+        for j in comp_joints:
+            jk = str(j.get("kind") or "")
+            kind_counts[jk] = kind_counts.get(jk, 0) + 1
+        # Quantized volume signature (~5% buckets) to verify geometric isomorphism without names
+        vols = tuple(sorted(round(float(features[k]["volume"]), -1) for k in parts))
+        sig = (len(parts), tuple(sorted(kind_counts.items())), vols)
+        # Representative grounded joint origin if available (for spatial pitch / phase inspection)
+        g_joints = [
+            j
+            for j in comp_joints
+            if j.get("origin") and (j["a"] in ground_set or j["b"] in ground_set) and j.get("kind") != "rigid"
+        ]
+        rep_origin = g_joints[0]["origin"] if g_joints else None
+        sig_groups.setdefault(sig, []).append(
+            {
+                "parts": sorted(parts),
+                "joint_count": len(comp_joints),
+                "joint_kinds": kind_counts,
+                "primary_origin": rep_origin,
+            }
+        )
+
+    out: list[dict[str, Any]] = []
+    for sig, insts in sorted(sig_groups.items(), key=lambda kv: (-len(kv[1]), -kv[0][0])):
+        if len(insts) < 2:
+            continue
+        out.append(
+            {
+                "count": len(insts),
+                "part_count_each": sig[0],
+                "joint_kinds": dict(sig[1]),
+                "instances": insts,
+                "note": (
+                    f"检测到 {len(insts)} 组几何与拓扑同构的独立子机构；"
+                    "单个静态 STEP 快照无法唯一确定各组间的驱动方式、转向或相位同步规律，需结合设计依据确认。"
+                ),
+            }
+        )
+    return out
+
+
 def infer_assembly_relations(shapes: dict[str, Any]) -> dict[str, Any]:
     """Build pure B-Rep contact graph across parts and emit candidate ASSEMBLY relations (status='inferred')."""
     if not shapes:
@@ -768,18 +1072,22 @@ def infer_assembly_relations(shapes: dict[str, Any]) -> dict[str, Any]:
                         ev["face_a"], ev["face_b"] = ev["face_b"], ev["face_a"]
             raw_joints.append(cand)
 
+    raw_joints = _infer_cluster_clearance_guides(features, raw_joints, grounded)
     raw_joints.sort(key=lambda j: (-float(j.get("confidence", 0.0)), j["a"], j["b"]))
     raw_joints, redundant = _prune_redundant(raw_joints, grounded, {k: f["volume"] for k, f in features.items()})
+    repeated = _summarize_repeated_mechanisms(features, raw_joints, grounded)
 
     return {
         "grounded": grounded,
         "joints": raw_joints,
         "redundant_candidates": redundant,
+        "repeated_mechanisms": repeated,
         "constraints": [],
         "summary": {
             "parts": len(keys),
             "contacts": len(raw_joints),
             "redundant": len(redundant),
+            "repeated_groups": len(repeated),
             "grounded_reason": f"最低支承底面 (Z={ground_feat['min_z']:.2f} mm, 支承面积 {ground_feat['downward_area']:.1f} mm²)",
         },
     }

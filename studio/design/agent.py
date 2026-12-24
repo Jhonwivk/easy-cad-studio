@@ -428,10 +428,11 @@ def run_design(
                         "state": "running",
                     }
                 )
+            agent_timeout_s = max(120.0, float(os.environ.get("EASYCAD_AGENT_TIMEOUT_S") or 1800.0))
             while True:
                 if stop.is_set():
                     raise InterruptedError("已停止")
-                if time.monotonic() - started > 1200:
+                if time.monotonic() - started > agent_timeout_s:
                     raise TimeoutError("设计超时，已保留原版本")
                 done = proc.poll() is not None
                 # pread doesn't disturb the child's file position.

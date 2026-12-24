@@ -167,6 +167,24 @@ def state():
     return state_snapshot()
 
 
+@router.get("/api/projects/bom")
+def project_bom(project: str | None = None, version: str | None = None):
+    """Return structured BOM and global parameter summary for a project revision."""
+    from studio.projects.bom import build_bom_report
+
+    with ws.lock:
+        proj = (ws.data.get("projects") or {}).get(project) if project else ws.current()
+        if proj is None:
+            raise HTTPException(404, "找不到指定工程")
+        ident = version or ws.head(proj)
+        if not ident or ident not in ws.valid_project_versions(proj):
+            raise HTTPException(404, "找不到指定版本")
+    report = ws.read_report(ident)
+    if report is None:
+        raise HTTPException(404, "找不到指定版本的几何报告")
+    return {"ok": True, "revision": ident, **build_bom_report(report, ws.ROOT / ident)}
+
+
 def register_import(report, name):
     ident = uuid4().hex
     folder = ws.ROOT / ident

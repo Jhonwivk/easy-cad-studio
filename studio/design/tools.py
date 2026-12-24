@@ -180,6 +180,25 @@ TOOL_SPECS: dict[str, dict] = {
         "output": "diagnosis / sweeps / inferred / disassembly / dynamics 结构化真值证据",
         "example": "easycad dmu --verify --joint 0 --find-stop --envelope",
     },
+    "relations": {
+        "summary": "查看或无损写入/确认当前版本的装配关系（ASSEMBLY：grounded/joints/constraints/couplings），尤其适用于外部导入 STEP 不改原几何直接建立可驱动运动学模型。",
+        "usage": "easycad relations (show | set FILE.json)",
+        "args": {
+            "show": "返回当前有效版本的完整装配关系与诊断摘要",
+            "set": "读取工作目录内的 JSON 文件，经严格校验后写入当前版本 dmu/assembly_override.json（不改动原始几何）并立即用于 drive/dmu",
+        },
+        "units": "角度 deg，位移 mm",
+        "output": "revision, assembly, diagnosis",
+        "example": "easycad relations set relations.json",
+    },
+    "bom": {
+        "summary": "回读当前版本的结构化零件 BOM（按共享定义聚合数量、材质、单件与合计体积/估算质量）及全局设计参数摘要。",
+        "usage": "easycad bom",
+        "args": {},
+        "units": "长度 mm，体积 mm³，质量 kg（按内置材质密度估算）",
+        "output": "revision, total_instances, unique_definitions, items, parameters",
+        "example": "easycad bom",
+    },
     "memory": {
         "summary": "查阅已确认的建模经验记忆，或在遇到并解决问题后向用户发起新增记忆确认请求（未经确认不自动写入）。",
         "usage": "easycad memory (list [--limit N] | search [QUERY ...] [--query TEXT] [--limit N] | propose --title TEXT --problem TEXT --solution TEXT [--tags a,b])",
@@ -769,11 +788,23 @@ class ToolSession:
 
     def _load_report(self, ident: str) -> dict:
         if ident == self.revision and self._last_report is not None:
-            return self._last_report
-        path = self.root / ident / "geometry" / "report.json"
-        if not path.is_file():
-            raise ValueError(f"找不到版本 {ident} 的几何报告")
-        return json.loads(path.read_bytes())
+            rep = self._last_report
+        else:
+            path = self.root / ident / "geometry" / "report.json"
+            if not path.is_file():
+                raise ValueError(f"找不到版本 {ident} 的几何报告")
+            rep = json.loads(path.read_bytes())
+        ov_path = self.root / ident / "dmu" / "assembly_override.json"
+        if ov_path.is_file() and not ov_path.is_symlink():
+            try:
+                override = json.loads(ov_path.read_bytes())
+                if isinstance(override, dict):
+                    rep = dict(rep)
+                    rep["assembly"] = override
+                    rep["assembly_overridden"] = True
+            except Exception:
+                pass
+        return rep
 
     def _active_revision(self, *, auto_build: bool = True) -> tuple[str, dict]:
         if auto_build and self.has_unbuilt_changes():
@@ -1903,6 +1934,100 @@ class ToolSession:
             }
         raise ValueError(f"未知 memory 子命令: {action}（支持 list | search | propose）")
 
+    def relations(self, *, action: str, file: str | None = None) -> dict:
+        """Inspect or non-destructively mount/confirm ASSEMBLY relations onto the active revision."""
+        from studio.assembly import relations as asm_relations
+        from studio.assembly.solver import diagnose_assembly
+
+        act = str(action or "show").strip().lower()
+        ident, report = self._active_revision(auto_build=False)
+        if act == "show":
+            asm = report.get("assembly") or {}
+            diag = diagnose_assembly(asm) if asm else None
+            return {
+                "revision": ident,
+                "overridden": bool(report.get("assembly_overridden")),
+                "assembly": asm,
+                "diagnosis": diag,
+            }
+        if act == "set":
+            clean = str(file or "").strip()
+            if not clean or clean.startswith("/") or ".." in Path(clean).parts or not clean.endswith(".json"):
+                raise ValueError("relations set 需要工作目录内的相对 .json 文件路径（如 relations.json）")
+            path = (self.work / clean).resolve()
+            if not path.is_relative_to(self.work.resolve()) or path.is_symlink() or not path.is_file():
+                raise ValueError(f"找不到装配关系文件: {clean}")
+            if path.stat().st_size > 2_000_000:
+                raise ValueError("装配关系文件过大")
+            raw_doc = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw_doc, dict):
+                raise ValueError("装配关系 JSON 顶层必须为对象（包含 grounded / joints / constraints / couplings）")
+            clean_joints = []
+            for j in raw_doc.get("joints") or []:
+                if not isinstance(j, dict):
+                    continue
+                item = {
+                    k: v
+                    for k, v in j.items()
+                    if k in ("a", "b", "label", "kind", "origin", "axis", "limits", "saved_limits") and v is not None
+                }
+                item["status"] = str(j.get("status") or "confirmed")
+                clean_joints.append(item)
+            clean_constraints = [
+                {
+                    k: v
+                    for k, v in m.items()
+                    if k in ("a", "b", "label", "kind", "face_a", "face_b", "value") and v is not None
+                }
+                for m in (raw_doc.get("constraints") or [])
+                if isinstance(m, dict)
+            ]
+            raw_def = {
+                "grounded": list(raw_doc.get("grounded") or []),
+                "joints": clean_joints,
+                "constraints": clean_constraints,
+                "couplings": list(raw_doc.get("couplings") or []),
+            }
+            geo_dir = _geometry_dir(self.root, ident)
+            evaluated = asm_relations.evaluate(raw_def, report.get("parts") or [], geo_dir)
+            if evaluated.get("issues"):
+                raise ValueError("装配关系校验失败：" + "；".join(evaluated["issues"]))
+            diag = diagnose_assembly(evaluated)
+            evaluated["diagnosis"] = diag
+
+            dmu_dir = self.root / ident / "dmu"
+            dmu_dir.mkdir(parents=True, exist_ok=True)
+            write_json(dmu_dir / "assembly_override.json", evaluated)
+            old_rep = dmu_dir / "dmu_report.json"
+            if old_rep.is_file():
+                old_rep.unlink()
+            self._last_report = None
+            updated_report = self._load_report(ident)
+            self.progress(
+                preview={"id": ident, "report": updated_report},
+                step={
+                    "id": self._next_step_id("relations"),
+                    "kind": "tool",
+                    "title": "挂载并校验装配运动关系",
+                    "detail": f"{len(evaluated.get('joints') or [])} 副 · {len(evaluated.get('couplings') or [])} 耦合 · DOF={diag.get('dof')}",
+                    "state": "warn" if diag.get("status") == "conflict" else "done",
+                },
+            )
+            return {
+                "revision": ident,
+                "assembly": evaluated,
+                "diagnosis": diag,
+            }
+        raise ValueError(f"未知 relations 子命令: {action}（支持 show | set FILE.json）")
+
+    def bom(self) -> dict:
+        """Build a structured Bill of Materials and global design parameter summary for the active revision."""
+        from studio.projects.bom import build_bom_report
+
+        ident, report = self._active_revision(auto_build=False)
+        src_dir = self.work if (self.work / "skeleton.py").is_file() or (self.work / "model.py").is_file() else (self.root / ident)
+        return {"revision": ident, **build_bom_report(report, src_dir)}
+
     def dmu(
         self,
         *,
@@ -1982,7 +2107,13 @@ class ToolSession:
             "parts_meta": report.get("parts") or [],
             "dynamics": dyn_cfg,
         }
-        res = SandboxRunner().run("", out, self.stop, inspection=(files, {"targets": [], "dmu": dmu_spec}))
+        res = SandboxRunner().run(
+            "",
+            out,
+            self.stop,
+            inspection=(files, {"targets": [], "dmu": dmu_spec}),
+            timeout_s=480.0,
+        )
         if verify or disassembly or dynamics:
             import shutil
 
@@ -1999,8 +2130,14 @@ class ToolSession:
             write_json(dmu_dir / "dmu_report.json", rep_doc)
             sweeps = res.get("sweeps") or []
             col_cnt = sum(1 for s in sweeps if s.get("has_collision"))
+            worst_bits = []
+            for s in sweeps:
+                wo = s.get("worst_overlap")
+                if isinstance(wo, dict) and wo.get("overlap_mm3"):
+                    worst_bits.append(f"峰值 {wo['overlap_mm3']:.2f} mm³ @{wo.get('value')}{wo.get('unit', '')}")
             summary_txt = (
-                f"{len(sweeps)} 个运动副扫掠 · " + (f"检出 {col_cnt} 处碰撞" if col_cnt else "全行程零碰撞")
+                f"{len(sweeps)} 个运动副扫掠 · "
+                + (f"检出 {col_cnt} 处碰撞" + (f"（{'；'.join(worst_bits[:2])}）" if worst_bits else "") if col_cnt else "全行程零碰撞")
                 if sweeps
                 else "DMU 拆装/力学分析完成"
             )
@@ -2171,6 +2308,13 @@ class ToolSession:
             targets = params.get("targets") or []
             script_name = str(params.get("script") or (targets[0] if targets else "")).strip()
             return {"ok": True, **self.sim(script=script_name)}
+        if cmd == "relations":
+            targets = params.get("targets") or []
+            sub = str(targets[0] if targets else "show").strip().lower()
+            fpath = str(params.get("file") or (targets[1] if len(targets) > 1 else "")).strip() or None
+            return {"ok": True, **self.relations(action=sub, file=fpath)}
+        if cmd == "bom":
+            return {"ok": True, **self.bom()}
         if cmd == "dmu":
             return {
                 "ok": True,
