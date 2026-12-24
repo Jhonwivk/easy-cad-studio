@@ -36,6 +36,8 @@ export type Assembly = {
     label?: string
   }>
   diagnosis?: MechanismDiagnosis | null
+  overridden?: boolean
+  has_native_assembly?: boolean
   issues: string[]
   unlinked: string[]
 }
@@ -86,6 +88,8 @@ export function AssemblyPanel({
   onCancelDmu,
   onInferDmu,
   onConfirmRelations,
+  onResetRelations,
+  onAiInferRelations,
   onUpdateJointKind,
 }: {
   project: string
@@ -107,6 +111,8 @@ export function AssemblyPanel({
     joints: InferredAssembly['joints']
     constraints: InferredAssembly['constraints']
   }) => Promise<boolean>
+  onResetRelations?: () => Promise<boolean>
+  onAiInferRelations?: (inferred?: InferredAssembly | null) => void
   onUpdateJointKind?: (index: number, kind: string) => Promise<boolean>
 }) {
   const [open, setOpen] = useState(true)
@@ -306,7 +312,7 @@ export function AssemblyPanel({
               )}
             </div>
           )}
-          {(onInferDmu || onRunDmu) && parts.length >= 2 && (
+          {(onInferDmu || onRunDmu || (assembly?.overridden && onResetRelations)) && parts.length >= 2 && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
               {onInferDmu && (
                 <button
@@ -342,6 +348,37 @@ export function AssemblyPanel({
                     <Sparkles style={{ width: 12, height: 12 }} />
                   )}
                   自动识别配合
+                </button>
+              )}
+              {assembly?.overridden && onResetRelations && (
+                <button
+                  type="button"
+                  data-dmu-reset-btn=""
+                  disabled={disabled}
+                  title="清除手动或自动覆盖的配合，恢复模型自带的原始装配关系"
+                  onClick={() => {
+                    void onResetRelations().then((ok) => {
+                      if (ok) {
+                        setInferred(null)
+                        inspect(null)
+                      }
+                    })
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    height: 24,
+                    padding: '0 8px',
+                    fontSize: 11,
+                    borderRadius: 5,
+                    background: 'rgba(245, 158, 11, 0.14)',
+                    color: '#fbbf24',
+                    border: '1px solid rgba(245, 158, 11, 0.4)',
+                  }}
+                >
+                  <RotateCcw style={{ width: 11, height: 11 }} />
+                  {assembly.has_native_assembly ? '恢复原始配合' : '清除识别配合'}
                 </button>
               )}
               {onRunDmu && (
@@ -750,62 +787,178 @@ export function AssemblyPanel({
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <strong>纯 B-Rep 识别候选（{inferred.joints.length} 条）</strong>
+                <strong>
+                  几何自动识别候选（{inferred.joints.length} 条
+                  {inferred.summary?.redundant ? ` · 已过滤 ${inferred.summary.redundant} 条重复项` : ''}）
+                </strong>
                 <button type="button" onClick={() => setInferred(null)}>
                   <X style={{ width: 12, height: 12 }} />
                 </button>
               </div>
+              {inferred.preview_diagnosis && (
+                <div
+                  data-dmu-infer-preview=""
+                  style={{
+                    padding: '4px 7px',
+                    borderRadius: 5,
+                    fontSize: 11,
+                    background:
+                      inferred.preview_diagnosis.over_constrained > 0
+                        ? 'rgba(245, 158, 11, 0.15)'
+                        : 'rgba(16, 185, 129, 0.14)',
+                    color: inferred.preview_diagnosis.over_constrained > 0 ? '#fbbf24' : '#34d399',
+                  }}
+                >
+                  预计可动自由度 {inferred.preview_diagnosis.dof} · 过约束 {inferred.preview_diagnosis.over_constrained}
+                  {inferred.unlinked_count ? ` · ${inferred.unlinked_count} 件未关联` : ' · 全部零件已连接'}
+                </div>
+              )}
+              {(inferred.has_native_assembly || (assembly && !assembly.overridden && assembly.joints.length > 0)) && (
+                <div
+                  data-dmu-overwrite-warn=""
+                  style={{
+                    padding: '4px 7px',
+                    borderRadius: 5,
+                    fontSize: 10.5,
+                    background: 'rgba(245, 158, 11, 0.14)',
+                    border: '1px solid rgba(245, 158, 11, 0.35)',
+                    color: '#fbbf24',
+                  }}
+                >
+                  当前模型原本自带配合关系，确认启用将覆盖原关系（之后可随时点「恢复原始配合」还原）。
+                </div>
+              )}
               {inferred.grounded.length > 0 && (
                 <div style={{ fontSize: 11, opacity: 0.85 }}>
                   固定基座：{inferred.grounded.map(name).join('、')}
                 </div>
               )}
-              {inferred.joints.map((j, idx) => (
-                <label key={idx} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <input
-                    type="checkbox"
-                    checked={selectedInferred.has(idx)}
-                    onChange={(e) => {
-                      const next = new Set(selectedInferred)
-                      if (e.target.checked) next.add(idx)
-                      else next.delete(idx)
-                      setSelectedInferred(next)
+              <div style={{ display: 'grid', gap: 4, maxHeight: 240, overflowY: 'auto', paddingRight: 2 }}>
+                {inferred.joints
+                  .map((j, idx) => ({ j, idx }))
+                  .sort(
+                    (a, b) =>
+                      Number(b.j.kind !== 'rigid') - Number(a.j.kind !== 'rigid') ||
+                      Number(Boolean(b.j.ambiguity)) - Number(Boolean(a.j.ambiguity)) ||
+                      a.idx - b.idx,
+                  )
+                  .map(({ j, idx }) => (
+                    <div
+                      key={idx}
+                      title={j.ambiguity || j.label}
+                      style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11 }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selectedInferred.has(idx)}
+                        onChange={(e) => {
+                          const next = new Set(selectedInferred)
+                          if (e.target.checked) next.add(idx)
+                          else next.delete(idx)
+                          setSelectedInferred(next)
+                        }}
+                      />
+                      <JointIcon kind={j.kind} />
+                      <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {name(j.a)} ↔ {name(j.b)}
+                        {j.ambiguity ? ' · 待确认' : ''}
+                      </span>
+                      <select
+                        aria-label={`调整 ${name(j.a)} 与 ${name(j.b)} 的配合类型`}
+                        value={j.kind}
+                        onChange={(e) => {
+                          const nextKind = e.target.value
+                          setInferred((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  joints: prev.joints.map((item, k) =>
+                                    k === idx ? { ...item, kind: nextKind, label: names[nextKind] || nextKind } : item,
+                                  ),
+                                }
+                              : prev,
+                          )
+                        }}
+                        style={{
+                          height: 20,
+                          fontSize: 10.5,
+                          borderRadius: 4,
+                          padding: '0 3px',
+                          background: 'var(--panel, transparent)',
+                          color: 'inherit',
+                          border: '1px solid var(--rule-strong)',
+                        }}
+                      >
+                        <option value="rigid">固定副</option>
+                        <option value="revolute">转动副</option>
+                        <option value="slider">移动副</option>
+                        <option value="cylindrical">圆柱副</option>
+                        <option value="ball">球面副</option>
+                        <option value="planar">平面副</option>
+                      </select>
+                    </div>
+                  ))}
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  data-dmu-confirm-relations=""
+                  onClick={() => {
+                    const chosen = inferred.joints.filter((_, idx) => selectedInferred.has(idx))
+                    void onConfirmRelations({
+                      grounded: inferred.grounded,
+                      joints: chosen,
+                      constraints: inferred.constraints,
+                    }).then((ok) => {
+                      if (ok) setInferred(null)
+                    })
+                  }}
+                  style={{
+                    flex: 1,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 4,
+                    height: 26,
+                    padding: '0 8px',
+                    borderRadius: 5,
+                    fontWeight: 600,
+                    background: '#10b981',
+                    color: '#fff',
+                  }}
+                >
+                  <Check style={{ width: 12, height: 12 }} />
+                  确认启用所选配合
+                </button>
+                {onAiInferRelations && (
+                  <button
+                    type="button"
+                    data-dmu-ai-infer=""
+                    title="静态 STEP 缺少谁固定、谁主动运动的语义时，交给 AI 结合三维图像与零件结构补全准确的运动关系"
+                    onClick={() => {
+                      const snap = inferred
+                      setInferred(null)
+                      onAiInferRelations(snap)
                     }}
-                  />
-                  <JointIcon kind={j.kind} />
-                  <span>
-                    {name(j.a)} ↔ {name(j.b)} · {names[j.kind] || j.kind} ({Math.round(j.confidence * 100)}%)
-                  </span>
-                </label>
-              ))}
-              <button
-                type="button"
-                data-dmu-confirm-relations=""
-                onClick={() => {
-                  const chosen = inferred.joints.filter((_, idx) => selectedInferred.has(idx))
-                  void onConfirmRelations({
-                    grounded: inferred.grounded,
-                    joints: chosen,
-                    constraints: inferred.constraints,
-                  }).then((ok) => {
-                    if (ok) setInferred(null)
-                  })
-                }}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 4,
-                  height: 24,
-                  borderRadius: 5,
-                  fontWeight: 600,
-                  background: '#10b981',
-                  color: '#fff',
-                }}
-              >
-                <Check style={{ width: 12, height: 12 }} />
-                确认启用所选配合
-              </button>
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 4,
+                      height: 26,
+                      padding: '0 8px',
+                      borderRadius: 5,
+                      fontWeight: 600,
+                      background: 'rgba(59, 130, 246, 0.16)',
+                      color: 'var(--accent, #3b82f6)',
+                      border: '1px solid rgba(59, 130, 246, 0.45)',
+                    }}
+                  >
+                    <Sparkles style={{ width: 11, height: 11 }} />
+                    交 AI 补全运动语义
+                  </button>
+                )}
+              </div>
             </div>
           )}
           {!!assembly?.couplings?.length && (

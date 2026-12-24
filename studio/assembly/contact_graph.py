@@ -74,10 +74,16 @@ def _face_area(face) -> float:
     return max(0.0, float(props.Mass()))
 
 
-def _solid_volume(shape) -> float:
+def _solid_volume_and_com(shape) -> tuple[float, np.ndarray]:
     props = GProp_GProps()
     BRepGProp.VolumeProperties_s(shape, props)
-    return max(0.0, float(props.Mass()))
+    vol = max(0.0, abs(float(props.Mass())))
+    cm = props.CentreOfMass()
+    return vol, np.array([cm.X(), cm.Y(), cm.Z()], dtype=np.float64)
+
+
+def _solid_volume(shape) -> float:
+    return _solid_volume_and_com(shape)[0]
 
 
 def _aabb_corners(b: tuple[float, ...]) -> np.ndarray:
@@ -227,7 +233,7 @@ def _canonicalize_bspline(
 def _extract_part_features(key: str, raw_shape) -> dict[str, Any]:
     """Extract canonical B-Rep cylinder, cone, plane, sphere (and NURBS-fitted) descriptors."""
     part_box = _box_tuple(raw_shape)
-    vol = _solid_volume(raw_shape)
+    vol, com = _solid_volume_and_com(raw_shape)
     cylinders: list[dict[str, Any]] = []
     cones: list[dict[str, Any]] = []
     planes: list[dict[str, Any]] = []
@@ -293,7 +299,7 @@ def _extract_part_features(key: str, raw_shape) -> dict[str, Any]:
             pln = adaptor.Plane()
             normal = _unit(np.asarray(pln.Axis().Direction().Coord(), dtype=np.float64))
             if normal is not None:
-                if face.Orientation() == TopAbs_REVERSED:
+                if (face.Orientation() == TopAbs_REVERSED) != (not pln.Direct()):
                     normal = -normal
                 origin = np.asarray(pln.Location().Coord(), dtype=np.float64)
                 center = np.array(
@@ -347,6 +353,7 @@ def _extract_part_features(key: str, raw_shape) -> dict[str, Any]:
         "box": part_box,
         "min_z": part_box[2],
         "volume": vol,
+        "com": com,
         "downward_area": downward_area,
         "cylinders": cylinders,
         "cones": cones,
@@ -661,6 +668,87 @@ def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None
             ],
         }
 
+    # Case B3: Flush end-face with stepped coaxial cylinders (e.g. reducer output flange <-> arm body)
+    if plane_matches and not distinct_axes and not clevis_groups:
+        stepped_axes: list[dict[str, Any]] = []
+        for ca in fa["cylinders"]:
+            if ca["radius"] < 3.5:
+                continue
+            for cb in fb["cylinders"]:
+                if cb["radius"] < 3.5:
+                    continue
+                if abs(float(np.dot(ca["axis"], cb["axis"]))) < _COS_1DEG:
+                    continue
+                offset = _axis_offset(ca["origin"], ca["axis"], cb["origin"])
+                if offset > _COAXIAL_DIST_TOL:
+                    continue
+                cb_lo = float(np.dot(cb["center"] - ca["origin"], ca["axis"])) - 0.5 * (cb["z_max"] - cb["z_min"])
+                cb_hi = float(np.dot(cb["center"] - ca["origin"], ca["axis"])) + 0.5 * (cb["z_max"] - cb["z_min"])
+                ov_lo = max(ca["z_min"], cb_lo)
+                ov_hi = min(ca["z_max"], cb_hi)
+                ax_gap = max(0.0, ov_lo - ov_hi)
+                if ax_gap > 12.0:
+                    continue
+                axial_pl = [p for p in plane_matches if abs(float(np.dot(p["normal"], ca["axis"]))) >= _COS_2DEG]
+                if not axial_pl:
+                    continue
+                top_pl = max(axial_pl, key=lambda x: x["area"])
+                pl_proj = float(np.dot(top_pl["origin"] - ca["origin"], ca["axis"]))
+                pl_origin = ca["origin"] + ca["axis"] * pl_proj
+                entry_s = {
+                    "face_a": ca["face_index"],
+                    "face_b": cb["face_index"],
+                    "plane_a": top_pl["face_a"],
+                    "plane_b": top_pl["face_b"],
+                    "plane_gap_mm": top_pl["gap_mm"],
+                    "axis": ca["axis"],
+                    "origin": pl_origin,
+                    "axis_offset_mm": round(offset, 5),
+                    "radial_gap_mm": round(abs(ca["radius"] - cb["radius"]), 5),
+                    "area": min(ca["area"], cb["area"]) + top_pl["area"],
+                }
+                if not any(
+                    abs(float(np.dot(entry_s["axis"], k["axis"]))) >= _COS_1DEG
+                    and _axis_offset(k["origin"], k["axis"], entry_s["origin"]) <= 1.5
+                    for k in stepped_axes
+                ):
+                    stepped_axes.append(entry_s)
+        if len(stepped_axes) >= 2:
+            return {
+                "a": fa["key"],
+                "b": fb["key"],
+                "kind": "rigid",
+                "label": f"固定连接 ({len(stepped_axes)} 处同轴基准)",
+                "status": "inferred",
+                "source": "inferred",
+                "fit_type": "multi_coaxial",
+                "confidence": 0.92,
+                "evidence": [
+                    {"kind": "coaxial", "face_a": s["face_a"], "face_b": s["face_b"], "axis_offset_mm": s["axis_offset_mm"]}
+                    for s in stepped_axes[:4]
+                ],
+            }
+        if len(stepped_axes) == 1:
+            s0 = stepped_axes[0]
+            return {
+                "a": fa["key"],
+                "b": fb["key"],
+                "kind": "revolute",
+                "label": "转动副 (同轴端面配合，待确认是否锁死)",
+                "origin": [round(float(x), 6) for x in s0["origin"]],
+                "axis": [round(float(x), 6) for x in s0["axis"]],
+                "status": "inferred",
+                "source": "inferred",
+                "fit_type": "stepped_coaxial",
+                "confidence": 0.72,
+                "ambiguous_kinds": ["revolute", "rigid"],
+                "ambiguity": "两零件同轴且端面贴合，无穿通螺钉孔：可能是旋转关节，也可能是螺钉未建模的固定法兰",
+                "evidence": [
+                    {"kind": "coaxial", "face_a": s0["face_a"], "face_b": s0["face_b"], "axis_offset_mm": s0["axis_offset_mm"], "radial_gap_mm": s0["radial_gap_mm"]},
+                    {"kind": "coincident", "face_a": s0["plane_a"], "face_b": s0["plane_b"], "gap_mm": s0["plane_gap_mm"]},
+                ],
+            }
+
     # Case C: Concentric spheres -> ball joint
     if sphere_matches:
         s = max(sphere_matches, key=lambda x: x["area"])
@@ -721,10 +809,12 @@ def _match_pair(fa: dict[str, Any], fb: dict[str, Any]) -> dict[str, Any] | None
             "a": fa["key"],
             "b": fb["key"],
             "kind": "planar",
-            "label": "平面副 (单面贴合)",
+            "label": "平面贴合 (待确认是否滑动)",
             "origin": [round(float(x), 6) for x in p0["origin"]],
             "axis": [round(float(x), 6) for x in p0["normal"]],
             "status": "inferred",
+            "source": "inferred",
+            "fit_type": "single_plane",
             "confidence": 0.68,
             "evidence": [
                 {"kind": "coincident", "face_a": p0["face_a"], "face_b": p0["face_b"], "gap_mm": p0["gap_mm"]},
@@ -1073,9 +1163,21 @@ def infer_assembly_relations(shapes: dict[str, Any]) -> dict[str, Any]:
             raw_joints.append(cand)
 
     raw_joints = _infer_cluster_clearance_guides(features, raw_joints, grounded)
+    # Unguided single-plane flush contacts default to rigid fastening (0 DOF) rather than 3-DOF floating pucks
+    for j in raw_joints:
+        if j.get("kind") == "planar" and j.get("fit_type") == "single_plane":
+            j["kind"] = "rigid"
+            j["label"] = "固定连接 (平面贴合)"
+            j["confidence"] = 0.76
     raw_joints.sort(key=lambda j: (-float(j.get("confidence", 0.0)), j["a"], j["b"]))
-    raw_joints, redundant = _prune_redundant(raw_joints, grounded, {k: f["volume"] for k, f in features.items()})
+    raw_joints, redundant = _prune_redundant(
+        raw_joints,
+        grounded,
+        {k: f["volume"] for k, f in features.items()},
+        features=features,
+    )
     repeated = _summarize_repeated_mechanisms(features, raw_joints, grounded)
+    ambiguous_cnt = sum(1 for j in raw_joints if j.get("ambiguity") or j.get("ambiguous_kinds"))
 
     return {
         "grounded": grounded,
@@ -1087,6 +1189,7 @@ def infer_assembly_relations(shapes: dict[str, Any]) -> dict[str, Any]:
             "parts": len(keys),
             "contacts": len(raw_joints),
             "redundant": len(redundant),
+            "ambiguous": ambiguous_cnt,
             "repeated_groups": len(repeated),
             "grounded_reason": f"最低支承底面 (Z={ground_feat['min_z']:.2f} mm, 支承面积 {ground_feat['downward_area']:.1f} mm²)",
         },
@@ -1119,57 +1222,285 @@ def _prune_redundant(
     joints: list[dict[str, Any]],
     grounded: list[str],
     volumes: dict[str, float],
+    *,
+    features: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Remove closed loops that only repeat the same motion (shared hinge axes, parallel guide rails).
-
-    Purely geometric: edges on one common axis line form one hinge; keep a cycle-free chain on that line,
-    pin the smallest member to its carrier, and keep one guide per moving part and fixed cluster.
-    """
+    """Eliminate physical over-constraints, fastener spin DOFs, and coaxial/rigid cycles purely by geometry."""
     redundant: list[dict[str, Any]] = []
+    all_parts = set(volumes) | set(grounded) | {k for j in joints for k in (j["a"], j["b"])}
+    total_parts = len(all_parts)
 
-    # 1. Coaxial stacks: group revolute/cylindrical edges lying on one shared axis line
+    # 0a. Bolt-circle / fastener pattern: >=3 equal-volume parallel leaf pins on the same mounting plane -> rigid
+    deg_count: dict[str, int] = {}
+    for j in joints:
+        deg_count[j["a"]] = deg_count.get(j["a"], 0) + 1
+        deg_count[j["b"]] = deg_count.get(j["b"], 0) + 1
+
+    leaf_coax: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for j in joints:
+        if j.get("kind") not in ("revolute", "cylindrical") or not j.get("axis") or not j.get("origin"):
+            continue
+        da, db = deg_count.get(j["a"], 0), deg_count.get(j["b"], 0)
+        if da == 1 and db > 1 and j["a"] not in grounded:
+            leaf_coax.setdefault(j["b"], []).append((j["a"], j))
+        elif db == 1 and da > 1 and j["b"] not in grounded:
+            leaf_coax.setdefault(j["a"], []).append((j["b"], j))
+
+    for host, items in leaf_coax.items():
+        if len(items) < 2:
+            continue
+        host_vol = max(1e-6, volumes.get(host, 0.0))
+        buckets: list[list[tuple[str, dict[str, Any]]]] = []
+        for l_key, j_edge in items:
+            ax = np.asarray(j_edge["axis"], float)
+            og = np.asarray(j_edge["origin"], float)
+            lv = volumes.get(l_key, 0.0)
+            placed = False
+            for bkt in buckets:
+                k0, j0 = bkt[0]
+                ax0 = np.asarray(j0["axis"], float)
+                og0 = np.asarray(j0["origin"], float)
+                v0 = max(1e-6, volumes.get(k0, 0.0))
+                if (
+                    abs(float(np.dot(ax, ax0))) >= _COS_1P5DEG
+                    and abs(float(np.dot(og - og0, ax0))) <= 3.5
+                    and 0.8 <= (lv / v0) <= 1.25
+                ):
+                    bkt.append((l_key, j_edge))
+                    placed = True
+                    break
+            if not placed:
+                buckets.append([(l_key, j_edge)])
+        for bkt in buckets:
+            sample_vol = volumes.get(bkt[0][0], 0.0)
+            if len(bkt) >= 3 or (len(bkt) >= 2 and total_parts >= 10 and sample_vol < 0.05 * host_vol):
+                for _lk, je in bkt:
+                    je["kind"] = "rigid"
+                    je["label"] = "固定连接 (紧固件阵列)"
+                    je.pop("limits", None)
+                    je.pop("ambiguity", None)
+                    je.pop("ambiguous_kinds", None)
+                    je["confidence"] = 0.88
+
+    # 1. Coaxial connected components: break coaxial loops AND collapse multi-part coaxial stacks (A - Pin/Reducer - B)
     axial = [j for j in joints if j.get("kind") in ("revolute", "cylindrical") and j.get("axis") and j.get("origin")]
-    groups: list[list[dict[str, Any]]] = []
+    line_groups: list[list[dict[str, Any]]] = []
     for j in axial:
         ax = np.asarray(j["axis"], float)
         og = np.asarray(j["origin"], float)
-        for g in groups:
+        for g in line_groups:
             g_ax = np.asarray(g[0]["axis"], float)
             g_og = np.asarray(g[0]["origin"], float)
             if abs(float(np.dot(ax, g_ax))) >= _COS_1P5DEG and _axis_offset(g_og, g_ax, og) <= 1.5:
                 g.append(j)
                 break
         else:
-            groups.append([j])
-    drop: set[int] = set()
-    for g in groups:
-        members = {k for j in g for k in (j["a"], j["b"])}
-        if len(members) < 3 or len(g) < len(members):
-            continue
-        dsu = _DSU()
-        kept: list[dict[str, Any]] = []
-        for j in sorted(g, key=lambda e: -float(e.get("confidence", 0.0))):
-            if dsu.union(j["a"], j["b"]):
-                kept.append(j)
-            else:
-                drop.add(id(j))
-                redundant.append(dict(j, redundant_reason="同一轴线上的重复转动关系（形成闭环）"))
-        # The smallest member on a shared hinge axis (pin / sleeve) rides with one carrier instead of spinning freely
-        pin = min(members, key=lambda k: volumes.get(k, 0.0))
-        pin_edges = [j for j in kept if pin in (j["a"], j["b"])]
-        if len(pin_edges) >= 2:
-            def carrier_rank(e: dict[str, Any], _pin: str = pin) -> tuple[int, float]:
-                other = e["b"] if e["a"] == _pin else e["a"]
-                return (1 if other in grounded else 0, volumes.get(other, 0.0))
+            line_groups.append([j])
 
-            host_edge = max(pin_edges, key=carrier_rank)
-            host_edge["kind"] = "rigid"
-            host_edge["label"] = "固定连接 (销轴随宿主件，推断可改)"
-            host_edge.pop("limits", None)
-            host_edge["confidence"] = round(min(float(host_edge.get("confidence", 0.8)), 0.7), 3)
+    # Pre-compute upstream graph distance from grounded base so coaxial series stacks pin to upstream carrier
+    adj_all: dict[str, set[str]] = {}
+    for j in joints:
+        adj_all.setdefault(j["a"], set()).add(j["b"])
+        adj_all.setdefault(j["b"], set()).add(j["a"])
+    dist_ground: dict[str, int] = {g: 0 for g in grounded}
+    bfs_q = list(grounded)
+    while bfs_q:
+        cur = bfs_q.pop(0)
+        for nb in adj_all.get(cur, ()):
+            if nb not in dist_ground:
+                dist_ground[nb] = dist_ground[cur] + 1
+                bfs_q.append(nb)
+
+    drop: set[int] = set()
+    for g in line_groups:
+        # Split collinear line group into graph-connected components (e.g. separate J4 and J6 on same line!)
+        comp_dsu = _DSU()
+        for j in g:
+            comp_dsu.union(j["a"], j["b"])
+        comps: dict[str, list[dict[str, Any]]] = {}
+        for j in g:
+            comps.setdefault(comp_dsu.find(j["a"]), []).append(j)
+
+        for comp_edges in comps.values():
+            members = {k for j in comp_edges for k in (j["a"], j["b"])}
+            if len(members) < 3:
+                continue
+            tree_dsu = _DSU()
+            kept: list[dict[str, Any]] = []
+            # Prefer direct pin/bore contact over stepped end-face when breaking coaxial triangles
+            for j in sorted(
+                comp_edges,
+                key=lambda e: (e.get("fit_type") == "stepped_coaxial", -float(e.get("confidence", 0.0))),
+            ):
+                if tree_dsu.union(j["a"], j["b"]):
+                    kept.append(j)
+                else:
+                    drop.add(id(j))
+                    redundant.append(dict(j, redundant_reason="同一轴线上的重复转动关系（形成闭环）"))
+
+            # First break coaxial closed loops in this connected component
+            joints_tmp = [e for e in comp_edges if id(e) not in drop]
+            # Pin axisymmetric dead-end caps/bolts hanging off multi-connection carriers BEFORE series-stack collapse
+            if features is not None and total_parts >= 6:
+                cur_deg: dict[str, int] = {}
+                for je in joints:
+                    if id(je) not in drop:
+                        cur_deg[je["a"]] = cur_deg.get(je["a"], 0) + 1
+                        cur_deg[je["b"]] = cur_deg.get(je["b"], 0) + 1
+                for e in kept:
+                    if e.get("kind") != "revolute" or not e.get("origin") or not e.get("axis"):
+                        continue
+                    da, db = cur_deg.get(e["a"], 0), cur_deg.get(e["b"], 0)
+                    if da == 1 and db >= 2 and e["a"] not in grounded:
+                        leaf, host = e["a"], e["b"]
+                    elif db == 1 and da >= 2 and e["b"] not in grounded:
+                        leaf, host = e["b"], e["a"]
+                    else:
+                        continue
+                    com = (features.get(leaf) or {}).get("com")
+                    if com is None or _axis_offset(np.asarray(e["origin"], float), np.asarray(e["axis"], float), com) > 1.5:
+                        continue
+                    lv, hv = volumes.get(leaf, 0.0), max(1e-6, volumes.get(host, 0.0))
+                    has_twin = sum(1 for ok, ov in volumes.items() if ok != leaf and 0.9 <= (ov / max(1e-6, lv)) <= 1.1) >= 1
+                    if lv <= 1.25 * hv or has_twin or e.get("fit_type") == "stepped_coaxial":
+                        e["kind"] = "rigid"
+                        e["label"] = "固定连接 (同轴紧固件/端盖，可改为转动副)"
+                        e.pop("limits", None)
+                        e["confidence"] = 0.79
+                        e["ambiguous_kinds"] = ["rigid", "revolute"]
+                        e["ambiguity"] = "末端轴对称紧固件/端盖/电机壳默认按固定处理；若为旋转轮盘可切换为转动副"
+            del joints_tmp
+
+            # Collapse local coaxial series stack (e.g. Housing - Pin/Bearing/Reducer - Arm) to 1 clean rotational DOF
+            ref_ax = np.asarray(kept[0]["axis"], float)
+            ref_og = np.asarray(kept[0]["origin"], float)
+            active_kept = [e for e in kept if e.get("kind") != "rigid"]
+            if len(active_kept) >= 2:
+                deg_k: dict[str, list[dict[str, Any]]] = {}
+                for e in active_kept:
+                    deg_k.setdefault(e["a"], []).append(e)
+                    deg_k.setdefault(e["b"], []).append(e)
+                # Intermediate nodes (degree >= 2 among remaining active coaxial edges) act as pins/sleeves/reducers
+                mids = sorted(
+                    (k for k, es in deg_k.items() if len(es) >= 2),
+                    key=lambda k: volumes.get(k, 0.0),
+                )
+                for mid in mids:
+                    active_edges = [e for e in deg_k[mid] if e.get("kind") != "rigid"]
+                    if len(active_edges) < 2:
+                        continue
+                    e_projs = [float(np.dot(np.asarray(e["origin"], float) - ref_og, ref_ax)) for e in active_edges]
+                    if (max(e_projs) - min(e_projs)) > 80.0:
+                        continue
+
+                    def _carrier_rank(e: dict[str, Any], _m: str = mid) -> tuple[int, int, float]:
+                        other = e["b"] if e["a"] == _m else e["a"]
+                        return (
+                            1 if other in grounded else 0,
+                            -dist_ground.get(other, 999),
+                            volumes.get(other, 0.0),
+                        )
+
+                    host_edge = max(active_edges, key=_carrier_rank)
+                    host_edge["kind"] = "rigid"
+                    host_edge["label"] = "固定连接 (同轴中间体随基座件，可改为转动副)"
+                    host_edge.pop("limits", None)
+                    host_edge["confidence"] = round(min(float(host_edge.get("confidence", 0.8)), 0.74), 3)
+                    host_edge["ambiguous_kinds"] = ["rigid", "revolute"]
+                    host_edge["ambiguity"] = "同轴串联中间体（销轴/轴承/减速器壳）默认与上游件固定，保留单一主旋转自由度"
+
     joints = [j for j in joints if id(j) not in drop]
 
-    # 2. Repeated guides: one moving part joined to the same rigid cluster by several parallel same-kind joints
+    # Also pin any remaining 2-node coaxial revolute dead-end axisymmetric caps/bolts on multi-part (>=6) assemblies
+    if features is not None and total_parts >= 6:
+        rem_deg: dict[str, int] = {}
+        for je in joints:
+            rem_deg[je["a"]] = rem_deg.get(je["a"], 0) + 1
+            rem_deg[je["b"]] = rem_deg.get(je["b"], 0) + 1
+        for e in joints:
+            if e.get("kind") != "revolute" or not e.get("origin") or not e.get("axis"):
+                continue
+            da, db = rem_deg.get(e["a"], 0), rem_deg.get(e["b"], 0)
+            if da == 1 and db >= 2 and e["a"] not in grounded:
+                leaf, host = e["a"], e["b"]
+            elif db == 1 and da >= 2 and e["b"] not in grounded:
+                leaf, host = e["b"], e["a"]
+            else:
+                continue
+            com = (features.get(leaf) or {}).get("com")
+            if com is None or _axis_offset(np.asarray(e["origin"], float), np.asarray(e["axis"], float), com) > 1.5:
+                continue
+            lv, hv = volumes.get(leaf, 0.0), max(1e-6, volumes.get(host, 0.0))
+            has_twin = sum(1 for ok, ov in volumes.items() if ok != leaf and 0.9 <= (ov / max(1e-6, lv)) <= 1.1) >= 1
+            if lv <= 1.25 * hv or has_twin or e.get("fit_type") == "stepped_coaxial":
+                e["kind"] = "rigid"
+                e["label"] = "固定连接 (同轴紧固件/端盖，可改为转动副)"
+                e.pop("limits", None)
+                e["confidence"] = 0.79
+                e["ambiguous_kinds"] = ["rigid", "revolute"]
+                e["ambiguity"] = "末端轴对称紧固件/端盖/电机壳默认按固定处理；若为旋转轮盘可切换为转动副"
+
+    # 2. Rigid-cluster cycle pruning & through-fastener bridge collapse (guarantees 0 rigid-loop over-constraints)
+    changed = True
+    while changed:
+        changed = False
+        r_dsu = _DSU()
+        for k in grounded:
+            r_dsu.union(k, grounded[0])
+        next_joints: list[dict[str, Any]] = []
+        for j in joints:
+            if j.get("kind") == "rigid":
+                if r_dsu.union(j["a"], j["b"]):
+                    next_joints.append(j)
+                else:
+                    redundant.append(dict(j, redundant_reason="同一固定组内的重复刚性连接"))
+                    changed = True
+            else:
+                next_joints.append(j)
+
+        filtered: list[dict[str, Any]] = []
+        for j in next_joints:
+            if j.get("kind") != "rigid" and r_dsu.find(j["a"]) == r_dsu.find(j["b"]):
+                redundant.append(dict(j, redundant_reason="两端零件已固定为同一刚体，运动副被锁死"))
+                changed = True
+            else:
+                filtered.append(j)
+        joints = filtered
+
+        # Collapse degree-2 coaxial through-fasteners whose two neighbors belong to the SAME rigid cluster
+        inc: dict[str, list[dict[str, Any]]] = {}
+        for j in joints:
+            inc.setdefault(j["a"], []).append(j)
+            inc.setdefault(j["b"], []).append(j)
+        bridge_drop: set[int] = set()
+        for part_k, es in inc.items():
+            if len(es) != 2 or part_k in grounded:
+                continue
+            e0, e1 = es[0], es[1]
+            if e0.get("kind") not in ("revolute", "cylindrical") or e1.get("kind") not in ("revolute", "cylindrical"):
+                continue
+            if not (e0.get("axis") and e1.get("axis") and e0.get("origin") and e1.get("origin")):
+                continue
+            ax0, ax1 = np.asarray(e0["axis"], float), np.asarray(e1["axis"], float)
+            og0, og1 = np.asarray(e0["origin"], float), np.asarray(e1["origin"], float)
+            if abs(float(np.dot(ax0, ax1))) < _COS_1P5DEG or _axis_offset(og0, ax0, og1) > 1.5:
+                continue
+            n0 = e0["b"] if e0["a"] == part_k else e0["a"]
+            n1 = e1["b"] if e1["a"] == part_k else e1["a"]
+            if r_dsu.find(n0) == r_dsu.find(n1):
+                e0["kind"] = "rigid"
+                e0["label"] = "固定连接 (穿通紧固件)"
+                e0.pop("limits", None)
+                e0.pop("ambiguity", None)
+                e0.pop("ambiguous_kinds", None)
+                e0["confidence"] = 0.90
+                bridge_drop.add(id(e1))
+                redundant.append(dict(e1, redundant_reason="穿通同一刚体组件的紧固件冗余闭环边"))
+                changed = True
+        if bridge_drop:
+            joints = [j for j in joints if id(j) not in bridge_drop]
+
+    # 3. Repeated guides: one moving cluster joined to the same host cluster by several parallel same-kind joints
     dsu = _DSU()
     for k in grounded:
         dsu.union(k, grounded[0])
@@ -1183,17 +1514,16 @@ def _prune_redundant(
         if kind == "rigid":
             out.append(j)
             continue
+        ca, cb = dsu.find(j["a"]), dsu.find(j["b"])
         ax = np.asarray(j["axis"], float) if j.get("axis") else None
         dup = False
-        for mover, cluster, s_kind, s_ax in seen:
-            for x, y in ((j["a"], j["b"]), (j["b"], j["a"])):
-                if x == mover and dsu.find(y) == cluster and kind == s_kind:
-                    if ax is None or s_ax is None or abs(float(np.dot(ax, s_ax))) >= _COS_1P5DEG:
-                        dup = True
+        for c1, c2, s_kind, s_ax in seen:
+            if ((ca == c1 and cb == c2) or (ca == c2 and cb == c1)) and kind == s_kind:
+                if ax is None or s_ax is None or abs(float(np.dot(ax, s_ax))) >= _COS_1P5DEG:
+                    dup = True
         if dup:
-            redundant.append(dict(j, redundant_reason="同一运动件与同一固定组之间的重复导向"))
+            redundant.append(dict(j, redundant_reason="同一运动组与同一支撑组之间的重复平行导向"))
             continue
-        seen.append((j["a"], dsu.find(j["b"]), kind, ax))
-        seen.append((j["b"], dsu.find(j["a"]), kind, ax))
+        seen.append((ca, cb, kind, ax))
         out.append(j)
     return out, redundant

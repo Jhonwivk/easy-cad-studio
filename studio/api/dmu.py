@@ -94,7 +94,7 @@ def _resolve_revision(project_id: str, version: str) -> tuple[dict, dict, dict[s
         report = ws.read_report(version)
     if not report:
         raise HTTPException(404, "找不到指定版本的几何报告")
-    solid_parts = [p for p in report.get("parts") or [] if p.get("role", "solid") == "solid"]
+    solid_parts = [p for p in report.get("parts") or [] if p.get("role", "solid") in ("solid", "flexible")]
     if not solid_parts:
         raise HTTPException(422, "当前版本没有可分析的实体零件")
     files: dict[str, Path] = {}
@@ -205,7 +205,63 @@ def _run_dmu_sync(version: str, report: dict, files: dict[str, Path], req: DmuRu
 async def dmu_infer(req: DmuInferRequest):
     _, _, files = _resolve_revision(req.project, req.version)
     inferred = await run_in_threadpool(_run_infer_sync, req.version, files)
+    raw_report_path = ws.ROOT / req.version / "geometry" / "report.json"
+    raw_report = {}
+    if raw_report_path.is_file():
+        import json
+
+        try:
+            raw_report = json.loads(raw_report_path.read_bytes())
+        except Exception:
+            raw_report = {}
+    orig_asm = raw_report.get("assembly") if isinstance(raw_report, dict) else None
+    has_native = bool(
+        isinstance(orig_asm, dict) and (orig_asm.get("joints") or orig_asm.get("constraints"))
+    )
+    clean_joints = [
+        {
+            k: v
+            for k, v in j.items()
+            if k in ("a", "b", "label", "kind", "origin", "axis", "limits") and v is not None
+        }
+        for j in (inferred.get("joints") or [])
+    ]
+    geo_dir = ws.ROOT / req.version / "picking-v2"
+    if not geo_dir.is_dir():
+        geo_dir = ws.ROOT / req.version / "geometry"
+    try:
+        preview_eval = relations.evaluate(
+            {"grounded": inferred.get("grounded") or [], "joints": clean_joints, "constraints": []},
+            (raw_report.get("parts") if isinstance(raw_report, dict) else None) or [],
+            geo_dir,
+        )
+        from studio.assembly.solver import diagnose_assembly
+
+        inferred["preview_diagnosis"] = preview_eval.get("diagnosis") or diagnose_assembly(preview_eval)
+        inferred["unlinked_count"] = len(preview_eval.get("unlinked") or [])
+    except Exception:
+        inferred["preview_diagnosis"] = None
+        inferred["unlinked_count"] = 0
+    inferred["has_native_assembly"] = has_native
     return {"ok": True, "version": req.version, "inferred": inferred}
+
+
+@router.post("/api/dmu/reset_relations")
+def dmu_reset_relations(req: DmuInferRequest):
+    """Remove assembly_override.json and restore the version's original declared assembly relations."""
+    _resolve_revision(req.project, req.version)
+    dmu_dir = ws.ROOT / req.version / "dmu"
+    ov_file = dmu_dir / "assembly_override.json"
+    rep_file = dmu_dir / "dmu_report.json"
+    removed = False
+    if ov_file.is_file():
+        ov_file.unlink()
+        removed = True
+    if rep_file.is_file():
+        rep_file.unlink()
+    ws.notify("state")
+    restored = ws.read_report(req.version) or {}
+    return {"ok": True, "removed": removed, "version": req.version, "assembly": restored.get("assembly")}
 
 
 @router.post("/api/dmu/confirm_relations")

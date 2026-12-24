@@ -380,3 +380,72 @@ ASSEMBLY = {
     assert r2.status_code == 200
     assert r2.json()["assembly"]["joints"][0]["limits"] == [-15.0, 45.0]
 
+    # /api/dmu/infer returns preview_diagnosis & has_native_assembly; /api/dmu/reset_relations restores original
+    r_inf = client.post("/api/dmu/infer", json={"project": "p1", "version": rev}, headers={"X-EasyCAD": "1"})
+    assert r_inf.status_code == 200
+    inf_body = r_inf.json()["inferred"]
+    assert inf_body["has_native_assembly"] is True
+    assert inf_body["preview_diagnosis"]["over_constrained"] == 0
+
+    assert ws.read_report(rev)["assembly"].get("overridden") is True
+    r_rst = client.post("/api/dmu/reset_relations", json={"project": "p1", "version": rev}, headers={"X-EasyCAD": "1"})
+    assert r_rst.status_code == 200
+    assert r_rst.json()["removed"] is True
+    assert not ws.read_report(rev)["assembly"].get("overridden")
+
+
+def test_auto_mate_physical_fixes_mirror_normal_single_plane_bolts_and_collinear_triads(tmp_path: Path):
+    """Verify mirrored solid plane contact, single-plane->rigid, bolt arrays, through-bolts, and collinear triads."""
+    from build123d import Cylinder, Pos
+
+    from studio.assembly.connectors import Connector, mirror_shape
+    from studio.assembly.contact_graph import infer_assembly_relations
+
+    # 1. Mirrored part (`gp_Pln.Direct() == False`) must still detect flush planar contact & outward Connector.planar
+    rail = Pos(0, 0, 10) * Box(20, 80, 10)
+    jaw_l = Pos(20, 20, 10) * Box(20, 16, 10)
+    jaw_r = mirror_shape(jaw_l, "XZ")  # Flips Y -> -20 and sets gp_Pln.Direct() = False
+    c_mir = Connector.planar(jaw_r, near=(10, -20, 10), normal=(-1, 0, 0))
+    assert abs(c_mir.z_axis[0] - (-1.0)) < 1e-6
+
+    inf_mir = infer_assembly_relations({"rail": rail, "jaw_l": jaw_l, "jaw_r": jaw_r})
+    connected = {j["a"] for j in inf_mir["joints"]} | {j["b"] for j in inf_mir["joints"]}
+    assert connected == {"rail", "jaw_l", "jaw_r"}
+    # Single-plane flush contacts default to rigid (0 DOF), not 3-DOF floating planar!
+    assert all(j["kind"] == "rigid" for j in inf_mir["joints"])
+
+    # 2. Disconnected collinear coaxial groups (J4 at x=0 and J6 triad at x=300 on same X axis) + 4-bolt flange
+    base = Pos(0, 0, 5) * Box(120, 120, 10)
+    for bx, by in ((40, 40), (-40, 40), (-40, -40), (40, -40)):
+        base = base - Pos(bx, by, 5) * Cylinder(4.0, 14.0)
+    shapes = {"base": base}
+    for i, (bx, by) in enumerate(((40, 40), (-40, 40), (-40, -40), (40, -40)), start=1):
+        shapes[f"bolt_{i}"] = Pos(bx, by, 6) * Cylinder(3.95, 10.0) + Pos(bx, by, 12) * Cylinder(6.5, 4.0)
+
+    # Collinear triad on X axis at z=40: wrist (x=200..220) - reducer (x=220..236) - flange (x=236..250) with through-pin
+    wrist = Pos(210, 0, 40) * Box(20, 36, 36) - Pos(215, 0, 40) * (Cylinder(8.0, 30.0).moved(Location((0, 0, 0), (0, 90, 0))))
+    reducer = Pos(228, 0, 40) * Cylinder(18.0, 16.0).moved(Location((0, 0, 0), (0, 90, 0))) - Pos(228, 0, 40) * (
+        Cylinder(8.0, 20.0).moved(Location((0, 0, 0), (0, 90, 0)))
+    )
+    flange = Pos(243, 0, 40) * Cylinder(18.0, 14.0).moved(Location((0, 0, 0), (0, 90, 0))) + Pos(228, 0, 40) * (
+        Cylinder(7.95, 40.0).moved(Location((0, 0, 0), (0, 90, 0)))
+    )
+    # Plus a separate non-adjacent coaxial pair on the SAME X axis at x=20..40, z=40!
+    forearm = Pos(15, 0, 25) * Box(30, 36, 30) - Pos(20, 0, 40) * (Cylinder(8.0, 20.0).moved(Location((0, 0, 0), (0, 90, 0))))
+    shaft_a = Pos(32, 0, 40) * Cylinder(7.95, 24.0).moved(Location((0, 0, 0), (0, 90, 0))) + Pos(42, 10, 40) * Box(12, 24, 10)
+    # Link wrist rigidly to base via pedestal column so whole assembly is connected
+    pillar = Pos(210, 0, 16) * Box(20, 36, 12)
+    shapes.update({"forearm": forearm, "shaft_a": shaft_a, "pillar": pillar, "wrist": wrist, "reducer": reducer, "flange": flange})
+
+    inf_all = infer_assembly_relations(shapes)
+    clean_j = [
+        {k: v for k, v in j.items() if k in ("a", "b", "label", "kind", "origin", "axis", "limits") and v is not None}
+        for j in inf_all["joints"]
+    ]
+    ev_all = evaluate({"grounded": inf_all["grounded"], "joints": clean_j}, [{"key": k} for k in shapes], tmp_path)
+    assert ev_all["diagnosis"]["over_constrained"] == 0, ev_all["diagnosis"]
+    # All 4 anchor bolts must be classified as rigid fasteners, never 4 spinning revolutes!
+    bolt_joints = [j for j in inf_all["joints"] if j["a"].startswith("bolt_") or j["b"].startswith("bolt_")]
+    assert len(bolt_joints) == 4 and all(j["kind"] == "rigid" for j in bolt_joints)
+
+

@@ -526,7 +526,12 @@ export function Workbench() {
         headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
         body: JSON.stringify({ project: state.active, version: id }),
       })
-      toast.success(`纯 B-Rep 识别到 ${res.inferred.joints.length} 条候选配合，请在左侧面板确认启用`)
+      toast.success(
+        `识别到 ${res.inferred.joints.length} 条候选配合` +
+          (res.inferred.preview_diagnosis
+            ? `（预计自由度 ${res.inferred.preview_diagnosis.dof} · 过约束 ${res.inferred.preview_diagnosis.over_constrained}）`
+            : ''),
+      )
       setTree(true)
       return res.inferred
     } catch (e) {
@@ -559,6 +564,69 @@ export function Workbench() {
       notifyError((e as Error).message || '保存配合关系失败')
       return false
     }
+  }
+
+  async function handleResetDmuRelations(): Promise<boolean> {
+    if (!state?.active || !id) return false
+    try {
+      await json('/api/dmu/reset_relations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
+        body: JSON.stringify({ project: state.active, version: id }),
+      })
+      toast.success('已恢复模型原始装配关系')
+      return true
+    } catch (e) {
+      notifyError((e as Error).message || '恢复原始配合失败')
+      return false
+    }
+  }
+
+  async function handleAiInferRelations(inferredSnap?: InferredAssembly | null) {
+    if (!state?.active) return
+    const movingHint = (inferredSnap?.joints || [])
+      .filter((j) => j.kind !== 'rigid' || j.ambiguity)
+      .slice(0, 18)
+      .map((j) => `- ${partLabel(j.a)} ↔ ${partLabel(j.b)}：几何初判 ${j.kind}${j.ambiguity ? `（${j.ambiguity}）` : ''}`)
+      .join('\n')
+    const promptText =
+      '请在不修改任何现有三维零件几何的前提下，结合当前模型的接触图（easycad contacts / easycad dmu --infer）、多视角渲染图（easycad render）以及装配层级结构，完整识别这套机构的固定件、运动件、运动副（含合理行程限位）与可能存在的联动耦合关系，通过 easycad relations set 挂载并使用 easycad dmu --diagnose 核验（确保 0 过约束、可正常驱动），最后明确列出不唯一或需我确认的假设。' +
+      (movingHint ? `\n\n几何引擎初筛重点接口供复核：\n${movingHint}` : '')
+
+    setPanel(true)
+    if (!canSend || state.job?.changing || !view.current) {
+      setDraftInsert(promptText + '\n')
+      toast('已将 AI 运动语义识别任务填入右侧对话输入框')
+      return
+    }
+    const pose = view.current.nav.pose
+    const ok = await act('design/send', {
+      text: promptText,
+      task: state.job?.id,
+      reference: null,
+      project: state.active,
+      version: id || null,
+      picks: [],
+      issue: null,
+      issues: [],
+      hidden,
+      view: {
+        projection: pose.perspective ? 'perspective' : 'orthographic',
+        style,
+        eye: pose.eye,
+        target: pose.target,
+        zoom: pose.zoom,
+        scale: pose.scale,
+        relation: null,
+        drive_value: 0,
+        section: cut,
+        transparent: ghost,
+        explode,
+        scope: scope?.key || null,
+      },
+      image: parts.length ? view.current.snapshot(theme === 'studio') : null,
+    })
+    if (ok) toast.success('已交由 AI 结合三维图像与结构深度补全运动关系')
   }
 
   async function handleUpdateJointKind(index: number, kind: string): Promise<boolean> {
@@ -1391,6 +1459,8 @@ export function Workbench() {
                     onCancelDmu={() => void handleCancelDmu()}
                     onInferDmu={handleInferDmu}
                     onConfirmRelations={handleConfirmDmuRelations}
+                    onResetRelations={handleResetDmuRelations}
+                    onAiInferRelations={(snap) => void handleAiInferRelations(snap)}
                     onUpdateJointKind={handleUpdateJointKind}
                   />
                 </>

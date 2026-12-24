@@ -186,14 +186,21 @@ export type InferredJoint = {
   limits?: [number, number]
   status: 'inferred'
   confidence: number
+  ambiguity?: string
+  ambiguous_kinds?: string[]
   evidence: Array<Record<string, unknown>>
 }
 
 export type InferredAssembly = {
   grounded: string[]
   joints: InferredJoint[]
+  redundant_candidates?: Array<Record<string, unknown>>
+  repeated_mechanisms?: Array<Record<string, unknown>>
   constraints: Array<Record<string, unknown>>
-  summary: { parts: number; contacts: number; grounded_reason?: string }
+  preview_diagnosis?: MechanismDiagnosis | null
+  unlinked_count?: number
+  has_native_assembly?: boolean
+  summary: { parts: number; contacts: number; redundant?: number; ambiguous?: number; grounded_reason?: string }
 }
 
 export type DmuRunOptions = {

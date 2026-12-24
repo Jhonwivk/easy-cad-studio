@@ -138,8 +138,11 @@ test('AssemblyPanel renders couplings section and ChecksPanel renders tight clea
       active: null,
       inspect: () => {},
       disabled: false,
+      onResetRelations: async () => true,
       assembly: {
         grounded: ['f'],
+        overridden: true,
+        has_native_assembly: true,
         joints: [
           { a: 'f', b: 'c1', kind: 'revolute', label: '工位1曲柄' },
           { a: 'f', b: 'c2', kind: 'revolute', label: '工位2曲柄' },
@@ -153,6 +156,8 @@ test('AssemblyPanel renders couplings section and ChecksPanel renders tight clea
   )
   assert.match(asmHtml, /data-couplings=""/)
   assert.match(asmHtml, /30°相位同步/)
+  assert.match(asmHtml, /data-dmu-reset-btn=""/)
+  assert.match(asmHtml, /恢复原始配合/)
 
   const { ChecksPanel } = await loadTsx('web/checks/ChecksPanel.tsx', {
     './results': checkResults,

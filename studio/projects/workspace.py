@@ -312,8 +312,12 @@ def apply_assembly_override(ident: str, report: dict | None) -> dict | None:
         return report
     if not isinstance(assembly, dict):
         return report
+    orig_asm = report.get("assembly")
+    has_native = bool(
+        isinstance(orig_asm, dict) and (orig_asm.get("joints") or orig_asm.get("constraints"))
+    )
     out = dict(report)
-    out["assembly"] = assembly
+    out["assembly"] = {**assembly, "overridden": True, "has_native_assembly": has_native}
     return out
 
 

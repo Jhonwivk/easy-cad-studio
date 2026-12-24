@@ -267,7 +267,7 @@ class Connector:
             if adaptor.GetType() == GeomAbs_Plane:
                 pln = adaptor.Plane()
                 n_vec = _unit(pln.Axis().Direction().Coord())
-                if face.Orientation() == TopAbs_REVERSED:
+                if (face.Orientation() == TopAbs_REVERSED) != (not pln.Direct()):
                     n_vec = -n_vec
                 if n_ref is not None and float(np.dot(n_vec, n_ref)) < 0.96:
                     exp.Next()

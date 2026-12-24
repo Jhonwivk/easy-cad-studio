@@ -163,7 +163,6 @@ export function DockResizer({
       role="separator"
       aria-orientation="vertical"
       aria-label="拖拽调整面板宽度，双击恢复默认"
-      title="拖拽调整宽度，双击复位"
       className={'dock-resize ' + side + (dragging ? ' dragging' : '')}
       onDoubleClick={onReset}
       onPointerDown={(e) => {
