@@ -74,6 +74,20 @@ pnpm dev
 
 ---
 
+## 示例案例库（Showcase）
+
+查看 [examples/README.md](examples/README.md) 获取完整渲染图、模块化源码与 STEP 模型：
+
+| 案例 | 规模 | 核心特性 |
+| --- | --- | --- |
+| [12 工位相位联动曲柄滑块系统](examples/12-station-reciprocating/) | 260 件 / 271 副 / 12 闭环 / 1 DOF | 15 种共享定义、11 相位耦合、4,332 点 `0.000 mm` 精度 + 2.45 MB STEP |
+| [六轴工业机械臂及平行夹爪](examples/6dof-industrial-robot/) | 43 件 / 42 副 / 8 DOF | 34 文件模块化装配、局部大臂改型 + 3.41 MB STEP |
+| [紧凑型工装摇臂压紧机构](examples/rocker-clamp-fixture/) | 8 件 / 3 副 / 1 DOF | 单文件参数化、机械限位撞停 + 0.81 MB STEP |
+| [人体工学轻量化电竞鼠标](examples/ergonomic-gaming-mouse/) | 20 件 | 自由曲面放样与外观分件完整源码 |
+| [前下控制臂总成](examples/arm.py) | 10 件 | 工作台内置默认开箱示例（含 `control-arm.step`） |
+
+---
+
 ## 工程架构
 
 ```text

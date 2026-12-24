@@ -1,0 +1,23 @@
+{
+  "mode": "modular",
+  "files": [
+    "assembly.py",
+    "dmu_full_12station.py",
+    "parts/base_plate.py",
+    "parts/bearing_6002.py",
+    "parts/bearing_housing.py",
+    "parts/bolt_m10.py",
+    "parts/bolt_m6.py",
+    "parts/circlip_10.py",
+    "parts/conrod.py",
+    "parts/crank_disc.py",
+    "parts/crank_shaft.py",
+    "parts/eccentric_pin.py",
+    "parts/guide_rail.py",
+    "parts/rod_bushing.py",
+    "parts/slider.py",
+    "parts/slider_pin.py",
+    "parts/support_frame.py",
+    "skeleton.py"
+  ]
+}
