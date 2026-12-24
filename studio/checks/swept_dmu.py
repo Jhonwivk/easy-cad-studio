@@ -96,6 +96,7 @@ def build_coal_bvh(raw_shape, deflection: float = CHORD_DEFL) -> dict[str, Any]:
         bvh.endModel()
     return {
         "bvh": bvh,
+        "bvh_offset": None,
         "verts": verts,
         "tris": tris,
         "center": center,
@@ -103,6 +104,78 @@ def build_coal_bvh(raw_shape, deflection: float = CHORD_DEFL) -> dict[str, Any]:
         "origin_radius": max(1.0, max_origin_rad),
         "deflection": deflection,
     }
+
+
+def build_coal_bvhs(
+    raw_shapes: dict[str, Any],
+    parts_meta: list[dict[str, Any]] | None = None,
+    deflection: float = CHORD_DEFL,
+) -> dict[str, dict[str, Any]]:
+    """Build Coal BVHs reusing a single tessellation/BVH prototype across identical rigid part_def instances."""
+    meta_by_key: dict[str, dict[str, Any]] = {
+        str(m["key"]): m for m in (parts_meta or []) if isinstance(m, dict) and m.get("key")
+    }
+    proto_by_def: dict[str, tuple[dict[str, Any], np.ndarray, float]] = {}
+    out: dict[str, dict[str, Any]] = {}
+
+    for key in sorted(raw_shapes):
+        raw = raw_shapes[key]
+        pm = meta_by_key.get(key)
+        pdef = pm.get("part_def") if pm else None
+        raw_tf = pm.get("transform") if pm else None
+        is_mirror = bool(pm.get("mirror")) if pm else False
+        vol = float(pm.get("volume") or 0.0) if pm else 0.0
+
+        mat4: np.ndarray | None = None
+        if pdef and not is_mirror and isinstance(raw_tf, (list, tuple)) and len(raw_tf) == 16:
+            cand = np.asarray(raw_tf, dtype=np.float64).reshape(4, 4)
+            rot = cand[:3, :3]
+            if (
+                np.all(np.isfinite(cand))
+                and abs(float(np.linalg.det(rot)) - 1.0) < 1e-3
+                and float(np.max(np.abs(rot.T @ rot - np.eye(3)))) < 1e-3
+            ):
+                mat4 = cand
+
+        reused = False
+        if pdef and mat4 is not None and pdef in proto_by_def:
+            base_meta, m0_inv, base_vol = proto_by_def[pdef]
+            if base_meta["bvh"] is not None and abs(vol - base_vol) <= max(1e-2, 1e-3 * abs(base_vol)):
+                offset = mat4 @ m0_inv
+                est_center = offset[:3, :3] @ base_meta["center"] + offset[:3, 3]
+                box = Bnd_Box()
+                BRepBndLib.Add_s(raw, box, False)
+                if not box.IsVoid():
+                    mn, mx = box.CornerMin(), box.CornerMax()
+                    true_c = np.array(
+                        [0.5 * (mn.X() + mx.X()), 0.5 * (mn.Y() + mx.Y()), 0.5 * (mn.Z() + mx.Z())],
+                        dtype=np.float64,
+                    )
+                    if float(np.linalg.norm(est_center - true_c)) <= 0.5:
+                        out[key] = {
+                            "bvh": base_meta["bvh"],
+                            "bvh_offset": offset,
+                            "verts": base_meta["verts"],
+                            "tris": base_meta["tris"],
+                            "center": est_center,
+                            "radius": base_meta["radius"],
+                            "origin_radius": max(
+                                1.0, float(np.linalg.norm(est_center)) + base_meta["radius"]
+                            ),
+                            "deflection": deflection,
+                        }
+                        reused = True
+
+        if not reused:
+            built = build_coal_bvh(raw, deflection=deflection)
+            out[key] = built
+            if pdef and mat4 is not None and pdef not in proto_by_def and built["bvh"] is not None:
+                m_inv = np.eye(4, dtype=np.float64)
+                r0 = mat4[:3, :3]
+                m_inv[:3, :3] = r0.T
+                m_inv[:3, 3] = -(r0.T @ mat4[:3, 3])
+                proto_by_def[pdef] = (built, m_inv, vol)
+    return out
 
 
 def _coal_transform(mat4: np.ndarray) -> coal.Transform3s:
@@ -120,19 +193,51 @@ def coal_pair_distance(
     """Fast exact concave-mesh minimum distance via Coal OBBRSS BVH."""
     if meta_a["bvh"] is None or meta_b["bvh"] is None:
         return 0.0
+    off_a = meta_a.get("bvh_offset")
+    off_b = meta_b.get("bvh_offset")
+    eff_a = (pose_a @ off_a) if off_a is not None else pose_a
+    eff_b = (pose_b @ off_b) if off_b is not None else pose_b
     req = coal.DistanceRequest()
     res = coal.DistanceResult()
     d = float(
         coal.distance(
             meta_a["bvh"],
-            _coal_transform(pose_a),
+            _coal_transform(eff_a),
             meta_b["bvh"],
-            _coal_transform(pose_b),
+            _coal_transform(eff_b),
             req,
             res,
         )
     )
     return max(0.0, d)
+
+
+def _aabb_overlap_min_span(raw_a, raw_b) -> float:
+    """Return minimum 1D overlap span across X/Y/Z of two OCCT Bnd_Boxes (<=0 means disjoint or face-kissing)."""
+    ba, bb = Bnd_Box(), Bnd_Box()
+    BRepBndLib.Add_s(raw_a, ba, False)
+    BRepBndLib.Add_s(raw_b, bb, False)
+    if ba.IsVoid() or bb.IsVoid():
+        return 0.0
+    amn, amx = ba.CornerMin(), ba.CornerMax()
+    bmn, bmx = bb.CornerMin(), bb.CornerMax()
+    sx = min(amx.X(), bmx.X()) - max(amn.X(), bmn.X())
+    sy = min(amx.Y(), bmx.Y()) - max(amn.Y(), bmn.Y())
+    sz = min(amx.Z(), bmx.Z()) - max(amn.Z(), bmn.Z())
+    return float(min(sx, sy, sz))
+
+
+def _compound_bbox_metrics(cmp: Compound | None) -> tuple[list[float], list[float], list[float]] | None:
+    if cmp is None:
+        return None
+    try:
+        bb = cmp.bounding_box()
+        bmin = [round(float(bb.min.X), 5), round(float(bb.min.Y), 5), round(float(bb.min.Z), 5)]
+        bmax = [round(float(bb.max.X), 5), round(float(bb.max.Y), 5), round(float(bb.max.Z), 5)]
+        span = [round(bmax[i] - bmin[i], 5) for i in range(3)]
+        return span, bmin, bmax
+    except Exception:
+        return None
 
 
 def _pose_raw_shape(raw_shape, pose_mat: np.ndarray):
@@ -226,8 +331,10 @@ def _write_envelope_json(
             if len(t) > 1200:
                 stride = max(1, len(t) // 1200)
                 t = t[::stride]
-            R = pose[:3, :3]
-            p = pose[:3, 3]
+            off = meta.get("bvh_offset")
+            eff_pose = (pose @ off) if off is not None else pose
+            R = eff_pose[:3, :3]
+            p = eff_pose[:3, 3]
             v_world = (v @ R.T) + p
             all_verts.append(v_world)
             all_tris.append(t + v_offset)
@@ -279,6 +386,9 @@ def run_swept_dmu(
     dynamic_targets: list[dict[str, Any]] | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     coal_metas: dict[str, dict[str, Any]] | None = None,
+    parts_meta: list[dict[str, Any]] | None = None,
+    flexible_keys: set[str] | None = None,
+    exempt_pairs: set[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Run zero-FN Lipschitz adaptive swept DMU with Coal broadphase + OCCT exact truth + bisection hard-stop."""
     model = KinematicChainModel(assembly, driver_index=joint_index)
@@ -298,11 +408,24 @@ def run_swept_dmu(
     keys = sorted(shapes.keys())
     raw_shapes = {k: (shapes[k].wrapped if hasattr(shapes[k], "wrapped") else shapes[k]) for k in keys}
     if coal_metas is None:
-        coal_metas = {k: build_coal_bvh(raw_shapes[k]) for k in keys}
+        coal_metas = build_coal_bvhs(raw_shapes, parts_meta=parts_meta)
     else:
-        coal_metas = {k: (coal_metas[k] if k in coal_metas else build_coal_bvh(raw_shapes[k])) for k in keys}
+        missing = {k: raw_shapes[k] for k in keys if k not in coal_metas}
+        if missing:
+            built_missing = build_coal_bvhs(missing, parts_meta=parts_meta)
+            coal_metas = {**coal_metas, **built_missing}
     part_centers = {k: coal_metas[k]["center"] for k in keys}
     part_sphere_r = {k: coal_metas[k]["radius"] for k in keys}
+    flex_set = set(flexible_keys or ())
+    exempt_set = {tuple(sorted(p)) for p in (exempt_pairs or ())}
+    for pm in parts_meta or []:
+        if not isinstance(pm, dict) or not pm.get("key"):
+            continue
+        pk = str(pm["key"])
+        if pm.get("role") == "flexible":
+            flex_set.add(pk)
+        for other in pm.get("allow_interference_with") or []:
+            exempt_set.add(tuple(sorted((pk, str(other)))))
 
     # Probe small displacement to determine which pairs actually move relative to each other
     probe_val = 0.0
@@ -318,7 +441,11 @@ def run_swept_dmu(
     else:
         probe_poses = model.eval_poses(np.zeros(model.n_free), 0.0)
 
-    moving_pairs = _relative_moving_pairs(keys, model, probe_poses)
+    moving_pairs = [
+        (a, b)
+        for a, b in _relative_moving_pairs(keys, model, probe_poses)
+        if a not in flex_set and b not in flex_set and tuple(sorted((a, b))) not in exempt_set
+    ]
     moving_keys = sorted(
         k for k in keys if k in probe_poses and float(np.max(np.abs(probe_poses[k] - np.eye(4)))) > 1e-6
     )
@@ -508,48 +635,66 @@ def run_swept_dmu(
             return shp
 
         overlap_pairs: set[tuple[str, str]] = set()
-        for a, b, _ in collision_candidates:
+        exact_dist_cache: dict[tuple[str, str], tuple[float, list[list[float]] | None]] = {}
+        worst_overlap_item: dict[str, Any] | None = None
+        for a, b, cd_val in collision_candidates:
             ra, rb = _get_posed(a), _get_posed(b)
+            # Fast mathematically exact disjoint/kissing guards avoid redundant OCCT booleans on clearance/contact fits
+            if _aabb_overlap_min_span(ra, rb) <= 1e-5:
+                continue
+            if cd_val > 1e-6:
+                ex_d, ex_pts = _exact_brep_distance(ra, rb)
+                exact_dist_cache[(a, b)] = (ex_d, ex_pts)
+                if ex_d > 1e-5:
+                    continue
             vol, common_cmp = _exact_boolean_overlap(ra, rb)
             if vol > VOLUME_EPS:
                 overlap_pairs.add((a, b))
-                overlaps.append({"a": a, "b": b, "overlap_mm3": round(vol, 6)})
+                item: dict[str, Any] = {"a": a, "b": b, "overlap_mm3": round(vol, 6)}
+                bb_info = _compound_bbox_metrics(common_cmp)
+                if bb_info is not None:
+                    item["bbox_span_mm"], item["bbox_min_mm"], item["bbox_max_mm"] = bb_info
+                overlaps.append(item)
                 min_dist = 0.0
                 min_pair = (a, b)
                 if vol > worst_overlap_vol:
                     worst_overlap_vol = vol
                     worst_overlap_compound = common_cmp
+                    worst_overlap_item = item
 
-        # Pass 3: exact OCCT BRepExtrema distance ONLY for truly close non-touch pairs
+        # Pass 3: exact OCCT BRepExtrema distance for truly close non-touch pairs (never masked by unrelated overlaps)
         tight_pairs: list[dict[str, Any]] = []
-        if not overlaps:
-            if close_non_touch:
-                close_non_touch.sort(key=lambda item: item[0])
-                cutoff = max(close_non_touch[0][0] + MESH_SAFETY_MARGIN, float(min_gap_mm) + MESH_SAFETY_MARGIN)
-                for cd, a, b in close_non_touch:
-                    if not need_exact_all and cd > cutoff:
-                        break
-                    if (a, b) in overlap_pairs:
-                        continue
+        if close_non_touch:
+            close_non_touch.sort(key=lambda item: item[0])
+            cutoff = max(close_non_touch[0][0] + MESH_SAFETY_MARGIN, float(min_gap_mm) + MESH_SAFETY_MARGIN)
+            for cd, a, b in close_non_touch:
+                if not need_exact_all and cd > cutoff:
+                    break
+                if (a, b) in overlap_pairs:
+                    continue
+                cached = exact_dist_cache.get((a, b))
+                if cached is not None:
+                    exact_d, pts = cached
+                else:
                     exact_d, pts = _exact_brep_distance(_get_posed(a), _get_posed(b))
-                    if min_gap_mm > 0.0 and exact_d < float(min_gap_mm) - 1e-6:
-                        tight_pairs.append(
-                            {
-                                "a": a,
-                                "b": b,
-                                "distance_mm": round(exact_d, 6),
-                                "required_mm": round(float(min_gap_mm), 6),
-                                "deficit_mm": round(float(min_gap_mm) - exact_d, 6),
-                            }
-                        )
-                    if exact_d < min_dist:
-                        min_dist = exact_d
-                        min_pair = (a, b)
-                        min_points = pts
-            elif isfinite(best_coal_non_touch) and best_coal_pair is not None:
-                # Comfortably clear pose (> exact_dist_threshold): Coal concave mesh distance (within +-0.03mm)
-                min_dist = best_coal_non_touch
-                min_pair = best_coal_pair
+                if min_gap_mm > 0.0 and exact_d < float(min_gap_mm) - 1e-6:
+                    tight_pairs.append(
+                        {
+                            "a": a,
+                            "b": b,
+                            "distance_mm": round(exact_d, 6),
+                            "required_mm": round(float(min_gap_mm), 6),
+                            "deficit_mm": round(float(min_gap_mm) - exact_d, 6),
+                        }
+                    )
+                if not overlaps and exact_d < min_dist:
+                    min_dist = exact_d
+                    min_pair = (a, b)
+                    min_points = pts
+        elif not overlaps and isfinite(best_coal_non_touch) and best_coal_pair is not None:
+            # Comfortably clear pose (> exact_dist_threshold): Coal concave mesh distance (within +-0.03mm)
+            min_dist = best_coal_non_touch
+            min_pair = best_coal_pair
 
         return {
             "value": float(q_val),
@@ -566,6 +711,7 @@ def run_swept_dmu(
             "lipschitz_max": max(1e-3, lipschitz_bound),
             "safe_step": per_pair_safe_step,
             "_worst_overlap_vol": worst_overlap_vol,
+            "_worst_overlap_item": worst_overlap_item,
             "_worst_overlap_compound": worst_overlap_compound,
         }
 
@@ -710,9 +856,62 @@ def run_swept_dmu(
         if stop_info is not None:
             hard_stops.append(stop_info)
 
+    # Local peak-overlap refinement around the worst colliding frame to pinpoint true peak angle & volume
+    worst_ev = max(all_evals, key=lambda e: e["_worst_overlap_vol"], default=None)
+    if worst_ev is not None and worst_ev["_worst_overlap_vol"] > VOLUME_EPS and len(all_evals) >= 2:
+        w_idx = all_evals.index(worst_ev)
+        q_left = all_evals[max(0, w_idx - 1)]["value"]
+        q_right = all_evals[min(len(all_evals) - 1, w_idx + 1)]["value"]
+        if q_right - q_left > 0.05:
+            # Golden-section search on [q_left, q_right] (up to 10 evals) to maximize exact B-Rep overlap volume
+            phi_inv = (5.0**0.5 - 1.0) * 0.5
+            a_q, b_q = q_left, q_right
+            c_q = b_q - phi_inv * (b_q - a_q)
+            d_q = a_q + phi_inv * (b_q - a_q)
+            g_ref = worst_ev["q_free"]
+            try:
+                ev_c = evaluate_pose(c_q, g_ref)
+                ev_d = evaluate_pose(d_q, g_ref)
+                for ev_cand in (ev_c, ev_d):
+                    if ev_cand["_worst_overlap_vol"] > worst_ev["_worst_overlap_vol"]:
+                        worst_ev = ev_cand
+                for _ in range(8):
+                    if b_q - a_q <= (0.02 if unit == "deg" else 0.005):
+                        break
+                    if ev_c["_worst_overlap_vol"] >= ev_d["_worst_overlap_vol"]:
+                        b_q = d_q
+                        d_q, ev_d = c_q, ev_c
+                        c_q = b_q - phi_inv * (b_q - a_q)
+                        ev_c = evaluate_pose(c_q, worst_ev["q_free"])
+                        if ev_c["_worst_overlap_vol"] > worst_ev["_worst_overlap_vol"]:
+                            worst_ev = ev_c
+                    else:
+                        a_q = c_q
+                        c_q, ev_c = d_q, ev_d
+                        d_q = a_q + phi_inv * (b_q - a_q)
+                        ev_d = evaluate_pose(d_q, worst_ev["q_free"])
+                        if ev_d["_worst_overlap_vol"] > worst_ev["_worst_overlap_vol"]:
+                            worst_ev = ev_d
+            except ValueError:
+                pass
+
+    worst_overlap: dict[str, Any] | None = None
+    if worst_ev is not None and worst_ev["_worst_overlap_vol"] > VOLUME_EPS:
+        w_item = worst_ev.get("_worst_overlap_item") or (worst_ev["overlaps"][0] if worst_ev["overlaps"] else {})
+        worst_overlap = {
+            "value": round(worst_ev["value"], 5),
+            "unit": unit,
+            "a": w_item.get("a"),
+            "b": w_item.get("b"),
+            "overlap_mm3": round(worst_ev["_worst_overlap_vol"], 6),
+            "bbox_span_mm": w_item.get("bbox_span_mm"),
+            "bbox_min_mm": w_item.get("bbox_min_mm"),
+            "bbox_max_mm": w_item.get("bbox_max_mm"),
+            "pairs": worst_ev["overlaps"],
+        }
+
     # Export worst intersection mesh & swept envelope mesh if out_dir provided
     overlap_meshes: list[dict[str, Any]] = []
-    worst_ev = max(all_evals, key=lambda e: e["_worst_overlap_vol"], default=None)
     if out_dir is not None and worst_ev is not None and worst_ev["_worst_overlap_compound"] is not None:
         mesh_name = f"x-dmu-j{joint_index}.json"
         if _write_mesh_json(worst_ev["_worst_overlap_compound"].wrapped, out_dir / mesh_name):
@@ -810,6 +1009,68 @@ def run_swept_dmu(
 
     tight_clearances = _aggregate_tight(all_evals)
 
+    # Per-moving-part world center extrema & stroke across the swept cycle (pure rigid-body kinematics)
+    part_motion_extrema: list[dict[str, Any]] = []
+    if all_evals and moving_keys:
+        for mk in moving_keys:
+            c0 = part_centers[mk]
+            pts = np.empty((len(all_evals), 3), dtype=np.float64)
+            for idx_e, ev in enumerate(all_evals):
+                pm = ev["poses"].get(mk, eye4)
+                pts[idx_e] = pm[:3, :3] @ c0 + pm[:3, 3]
+            mn = np.min(pts, axis=0)
+            mx = np.max(pts, axis=0)
+            stroke = mx - mn
+            max_disp = float(np.max(np.linalg.norm(pts - c0, axis=1)))
+            part_motion_extrema.append(
+                {
+                    "key": mk,
+                    "zero_center_mm": [round(float(x), 4) for x in c0],
+                    "min_center_mm": [round(float(x), 4) for x in mn],
+                    "max_center_mm": [round(float(x), 4) for x in mx],
+                    "stroke_mm": [round(float(x), 4) for x in stroke],
+                    "max_displacement_mm": round(max_disp, 4),
+                }
+            )
+
+    # Per-joint solved coordinate extrema & checkpoint samples across the swept cycle
+    joint_trajectories: list[dict[str, Any]] = []
+    if all_evals:
+        n_ev = len(all_evals)
+        ckpt_idxs = sorted(set(np.linspace(0, n_ev - 1, min(13, n_ev), dtype=int).tolist()))
+        all_joints_list = assembly.get("joints") or []
+        for j_id, j_meta in enumerate(all_joints_list):
+            if j_id != joint_index and j_id not in model.free_var_slices:
+                continue
+            j_kind = j_meta.get("kind")
+            if j_kind not in ("revolute", "slider", "cylindrical"):
+                continue
+            j_unit = "deg" if j_kind == "revolute" else ("mm" if j_kind == "slider" else "deg")
+            if j_id == joint_index:
+                vals = [float(ev["value"]) for ev in all_evals]
+            else:
+                sl = model.free_var_slices[j_id]
+                vals = [float(ev["q_free"][sl.start]) for ev in all_evals]
+            joint_trajectories.append(
+                {
+                    "joint": j_id,
+                    "label": j_meta.get("label") or f"#{j_id}",
+                    "kind": j_kind,
+                    "a": j_meta.get("a"),
+                    "b": j_meta.get("b"),
+                    "unit": j_unit,
+                    "min": round(min(vals), 5),
+                    "max": round(max(vals), 5),
+                    "span": round(max(vals) - min(vals), 5),
+                    "at_start": round(vals[0], 5),
+                    "at_end": round(vals[-1], 5),
+                    "checkpoints": [
+                        {"driver": round(float(all_evals[ci]["value"]), 4), "value": round(vals[ci], 4)}
+                        for ci in ckpt_idxs
+                    ],
+                }
+            )
+
     return {
         "joint": joint_index,
         "kind": joint["kind"],
@@ -820,6 +1081,7 @@ def run_swept_dmu(
         "min_gap_mm": float(min_gap_mm),
         "samples_count": len(spectrum),
         "has_collision": any_collision,
+        "worst_overlap": worst_overlap,
         "min_clearance_mm": round(global_min_dist, 6) if isfinite(global_min_dist) else None,
         "min_clearance_at": round(global_min_at, 5) if global_min_at is not None else None,
         "min_clearance_pair": global_min_pair,
@@ -828,6 +1090,8 @@ def run_swept_dmu(
         "envelope_mesh": envelope_mesh,
         "max_pos_residual_mm": round(max_pos_res, 9),
         "max_rot_residual_rad": round(max_rot_res, 9),
+        "part_motion_extrema": part_motion_extrema,
+        "joint_trajectories": joint_trajectories,
         "spectrum": spectrum,
         "targets": target_results,
         "probe_value": probe_val,

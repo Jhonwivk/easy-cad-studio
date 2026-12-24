@@ -765,6 +765,124 @@ def sweep_interference(
     return out
 
 
+def _select_default_dmu_drivers(assembly: dict) -> list[int]:
+    """Select independent 1-DOF driver joints per coupled kinematic component when no explicit joint is given.
+
+    Avoids running N redundant full sweeps across every follower joint of a 1-DOF closed-loop or coupled chain.
+    """
+    from studio.assembly.solver import KinematicChainModel, _coupling_joint_indices
+
+    joints = list(assembly.get("joints") or [])
+    couplings = list(assembly.get("couplings") or [])
+    movable = [i for i, j in enumerate(joints) if j.get("kind") in ("revolute", "slider")]
+    if len(movable) <= 1:
+        return movable
+
+    grounded = set(assembly.get("grounded") or [])
+    # Propagate rigid links from grounded bodies to identify the full grounded frame cluster
+    ground_cluster = set(grounded)
+    changed = True
+    while changed:
+        changed = False
+        for j in joints:
+            if j.get("kind") == "rigid":
+                a, b = j.get("a"), j.get("b")
+                if a in ground_cluster and b not in ground_cluster:
+                    ground_cluster.add(b)
+                    changed = True
+                elif b in ground_cluster and a not in ground_cluster:
+                    ground_cluster.add(a)
+                    changed = True
+
+    # Partition movable joints into coupled mechanism components (connecting through non-ground parts & couplings)
+    uf: dict[int, int] = {i: i for i in movable}
+
+    def _find(x: int) -> int:
+        while uf[x] != x:
+            uf[x] = uf[uf[x]]
+            x = uf[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            uf[ry] = rx
+
+    part_to_joints: dict[str, list[int]] = {}
+    for i in movable:
+        for pt in (joints[i].get("a"), joints[i].get("b")):
+            if pt and pt not in ground_cluster:
+                part_to_joints.setdefault(pt, []).append(i)
+    # Also bridge moving parts joined by rigid/ball/cylindrical/planar joints
+    moving_uf: dict[str, str] = {}
+
+    def _mfind(p: str) -> str:
+        moving_uf.setdefault(p, p)
+        while moving_uf[p] != p:
+            moving_uf[p] = moving_uf[moving_uf[p]]
+            p = moving_uf[p]
+        return p
+
+    for j in joints:
+        a, b = j.get("a"), j.get("b")
+        if a and b and a not in ground_cluster and b not in ground_cluster:
+            ra, rb = _mfind(a), _mfind(b)
+            if ra != rb:
+                moving_uf[rb] = ra
+
+    comp_part_joints: dict[str, list[int]] = {}
+    for pt, j_list in part_to_joints.items():
+        comp_part_joints.setdefault(_mfind(pt), []).extend(j_list)
+    for j_list in comp_part_joints.values():
+        for other in j_list[1:]:
+            _union(j_list[0], other)
+
+    coupling_masters: set[int] = set()
+    coupling_followers: set[int] = set()
+    for c in couplings:
+        c_idxs = [idx for idx in _coupling_joint_indices(c, len(joints)) if idx in uf]
+        for other in c_idxs[1:]:
+            _union(c_idxs[0], other)
+        if c.get("joint_a") is not None:
+            coupling_masters.add(int(c["joint_a"]))
+        if c.get("joint_b") is not None:
+            coupling_followers.add(int(c["joint_b"]))
+        if c.get("joint_sun") is not None:
+            coupling_masters.add(int(c["joint_sun"]))
+
+    groups: dict[int, list[int]] = {}
+    for i in movable:
+        groups.setdefault(_find(i), []).append(i)
+
+    selected: list[int] = []
+    for comp_joints in groups.values():
+        comp_joints = sorted(comp_joints)
+        if len(comp_joints) == 1:
+            selected.append(comp_joints[0])
+            continue
+        # Rank candidates: coupling master first, then grounded joints, then joints with limits
+        ranked = sorted(
+            comp_joints,
+            key=lambda idx: (
+                0 if (idx in coupling_masters and idx not in coupling_followers) else (1 if idx in coupling_masters else 2),
+                0 if (joints[idx].get("a") in ground_cluster or joints[idx].get("b") in ground_cluster) else 1,
+                0 if joints[idx].get("limits") is not None else 1,
+                idx,
+            ),
+        )
+        # Estimate component mobility using the first candidate's connected kinematic model
+        try:
+            sub_model = KinematicChainModel(assembly, driver_index=ranked[0])
+            comp_dof = max(1, int(sub_model.diagnose().get("dof", 1)))
+        except Exception:
+            comp_dof = 1
+        if comp_dof >= len(ranked):
+            selected.extend(comp_joints)
+        else:
+            selected.extend(ranked[:comp_dof])
+    return sorted(dict.fromkeys(selected))
+
+
 def run_inspection():
     spec = json.loads(Path("../inspect.json").read_bytes())
     keys = spec["keys"]
@@ -910,13 +1028,12 @@ def run_inspection():
         if req_joint is not None:
             joint_indices = [int(req_joint)]
         else:
-            joint_indices = [
-                i for i, j in enumerate(joints) if j.get("kind") in ("revolute", "slider")
-            ]
+            joint_indices = _select_default_dmu_drivers(assembly)
 
+        parts_meta = dmu_spec.get("parts_meta") or []
         shared_coal_metas: dict | None = None
         if dmu_spec.get("sweep") or dmu_spec.get("disassembly") or len(set(dmu_spec.get("coupled_joints") or [])) >= 2:
-            from studio.checks.swept_dmu import build_coal_bvh
+            from studio.checks.swept_dmu import build_coal_bvhs
 
             save(
                 "state.json",
@@ -927,10 +1044,8 @@ def run_inspection():
                     "detail": f"正在准备 {len(shapes)} 个零件的碰撞几何索引…",
                 },
             )
-            shared_coal_metas = {
-                k: build_coal_bvh(s.wrapped if hasattr(s, "wrapped") else s)
-                for k, s in sorted(shapes.items())
-            }
+            raw_map = {k: (s.wrapped if hasattr(s, "wrapped") else s) for k, s in sorted(shapes.items())}
+            shared_coal_metas = build_coal_bvhs(raw_map, parts_meta=parts_meta)
 
         if dmu_spec.get("sweep") and assembly and joint_indices:
             from studio.checks.swept_dmu import run_swept_dmu
@@ -974,6 +1089,7 @@ def run_inspection():
                         dynamic_targets=dmu_spec.get("dynamic_targets") or [],
                         progress_cb=_sweep_cb,
                         coal_metas=shared_coal_metas,
+                        parts_meta=parts_meta,
                     )
                     dmu_out["sweeps"].append(sw)
                 except Exception as exc:

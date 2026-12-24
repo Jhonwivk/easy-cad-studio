@@ -178,6 +178,7 @@ def _run_dmu_sync(version: str, report: dict, files: dict[str, Path], req: DmuRu
                     cancel_ev,
                     publish=on_publish,
                     inspection=(files, {"targets": [], "dmu": dmu_spec}),
+                    timeout_s=480.0,
                 )
             except RuntimeError:
                 if cancel_ev.is_set():

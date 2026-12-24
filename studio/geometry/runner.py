@@ -43,6 +43,7 @@ class SandboxRunner:
         package_dir: Path | None = None,
         skip_step: bool = False,
         aux_files: dict[str, str] | None = None,
+        timeout_s: float = 240.0,
     ):
         if sys.platform != "darwin":
             raise RuntimeError("当前版本的建模执行器需要 macOS")
@@ -140,8 +141,8 @@ class SandboxRunner:
                 while proc.poll() is None:
                     if cancel.wait(0.08):
                         raise RuntimeError("已停止建模")
-                    if time.monotonic() - start > 240:
-                        raise RuntimeError("单次几何计算超过 240 秒，上一版本已保留")
+                    if time.monotonic() - start > float(timeout_s):
+                        raise RuntimeError(f"单次几何计算超过 {int(timeout_s)} 秒，上一版本已保留")
                     state = work / "state.json"
                     if state.is_file() and not state.is_symlink() and current != state.stat().st_mtime_ns:
                         current = state.stat().st_mtime_ns
