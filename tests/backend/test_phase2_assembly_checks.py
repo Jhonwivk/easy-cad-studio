@@ -175,6 +175,43 @@ def test_multi_dof_coupled_motion_and_graceful_closed_loop_fallback():
     assert 2 in degraded["degraded_joints"]
     assert "arm" in degraded["poses"]
     assert "knuckle" in degraded["poses"]
+    # Knuckle must remain attached to the driven arm (not frozen to ground)
+    p_arm_deg = (degraded["poses"]["arm"] @ np.array([0.0, 200.0, 0.0, 1.0]))[:3]
+    p_knk_deg = (degraded["poses"]["knuckle"] @ np.array([0.0, 200.0, 0.0, 1.0]))[:3]
+    assert np.allclose(p_arm_deg, p_knk_deg, atol=1e-5)
+
+    # Parallel rigid conflict on an actively driven non-rigid joint also degrades the rigid lock
+    parallel_conflict = {
+        "grounded": ["ground"],
+        "joints": [
+            *assembly["joints"],
+            {"kind": "rigid", "a": "arm", "b": "knuckle", "label": "并行刚性冲突"},
+        ],
+        "constraints": [],
+        "issues": [],
+    }
+    degraded_par = solve_multi_pose(parallel_conflict, {0: 15.0, 1: 20.0}, graceful=True)
+    assert degraded_par["degraded"] is True
+    assert degraded_par["degraded_joints"] == [2]
+
+    # A welded moving link inside a valid 4-bar linkage hitting stroke lockout must release the loop revolute, not the weld
+    welded_fourbar = {
+        "grounded": ["ground"],
+        "joints": [
+            {"kind": "revolute", "a": "ground", "b": "crank", "label": "主动曲柄", "origin": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0]},
+            {"kind": "rigid", "a": "crank", "b": "crank_ear", "label": "曲柄焊耳"},
+            {"kind": "revolute", "a": "crank_ear", "b": "coupler", "label": "连杆销", "origin": [60.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0]},
+            {"kind": "revolute", "a": "coupler", "b": "rocker", "label": "摇杆销", "origin": [120.0, 40.0, 0.0], "axis": [0.0, 0.0, 1.0]},
+            {"kind": "revolute", "a": "ground", "b": "rocker", "label": "摇杆支座", "origin": [100.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0]},
+        ],
+        "constraints": [],
+        "issues": [],
+    }
+    # At 180 deg, crank pin is at (-60, 0), distance to rocker pivot (100, 0) is 160 > coupler (72.1) + rocker (44.7) -> lockout
+    degraded_4bar = solve_pose(welded_fourbar, 0, 180.0, graceful=True, ignore_limits=True)
+    assert degraded_4bar["degraded"] is True
+    assert 1 not in degraded_4bar["degraded_joints"]
+    assert np.allclose(degraded_4bar["poses"]["crank"], degraded_4bar["poses"]["crank_ear"], atol=1e-6)
 
 
 def test_apply_exemptions_flexible_part_and_pair_reason():

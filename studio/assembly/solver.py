@@ -1103,6 +1103,80 @@ def _remap_and_solve_without(
     return res
 
 
+def _graceful_drop_candidates(model: KinematicChainModel, clean_drivers: dict[int, float]) -> list[int]:
+    """Order non-driver cycle edges for graceful over-constraint release.
+
+    Prioritizes rigid over-constraints locking a movable cycle (e.g. a rigid joint absorbed into
+    the ground cluster during rigid-cluster condensation, or a rigid lock across <=2 DOF) before
+    falling back to loop-closing kinematic joints and remaining cycle edges.
+    """
+    parent_of: dict[str, tuple[str, int]] = {}
+    depth_of: dict[str, int] = {g: 0 for g in model.grounds}
+    for edge_idx, parent, child, _ in model.tree_edges:
+        parent_of[child] = (parent, edge_idx)
+        depth_of[child] = depth_of.get(parent, 0) + 1
+
+    def _path_edges(node: str) -> set[int]:
+        edges: set[int] = set()
+        cur = node
+        while cur in parent_of:
+            parent, eidx = parent_of[cur]
+            edges.add(eidx)
+            cur = parent
+        return edges
+
+    driver_set = set(clean_drivers)
+    loop_set = set(model.loop_joints)
+    priority_rigid: set[int] = set()
+    cycle_edges: set[int] = set()
+
+    for lj in model.loop_joints:
+        j_loop = model.joints[lj]
+        fund_cycle = {lj} | (_path_edges(j_loop["a"]) ^ _path_edges(j_loop["b"]))
+        cycle_edges.update(fund_cycle)
+        cycle_dof = sum(JOINT_DOF[model.joints[e]["kind"]] for e in fund_cycle)
+        if cycle_dof == 0:
+            continue
+        for e in fund_cycle:
+            if e in driver_set:
+                continue
+            je = model.joints[e]
+            if je["kind"] != "rigid":
+                continue
+            in_ground_cluster = (
+                model.cluster_of.get(je["a"]) == model.ground_cluster
+                and model.cluster_of.get(je["b"]) == model.ground_cluster
+            )
+            if e in loop_set or in_ground_cluster or cycle_dof <= 2:
+                priority_rigid.add(e)
+
+    def _edge_depth(idx: int) -> int:
+        je = model.joints[idx]
+        return max(depth_of.get(je["a"], 0), depth_of.get(je["b"], 0))
+
+    ordered: list[int] = []
+    seen: set[int] = set()
+
+    for idx in sorted(
+        priority_rigid,
+        key=lambda e: (0 if e in loop_set else 1, -_edge_depth(e), -e),
+    ):
+        ordered.append(idx)
+        seen.add(idx)
+
+    for lj in model.loop_joints:
+        if lj not in driver_set and lj not in seen:
+            ordered.append(lj)
+            seen.add(lj)
+
+    remaining = [e for e in cycle_edges if e not in driver_set and e not in seen]
+    for idx in sorted(remaining, key=lambda e: (-_edge_depth(e), -e)):
+        ordered.append(idx)
+        seen.add(idx)
+
+    return ordered
+
+
 def solve_multi_pose(
     assembly: dict,
     driver_values: dict[int, float],
@@ -1125,12 +1199,10 @@ def solve_multi_pose(
     except ValueError:
         if not graceful or not model.loop_joints:
             raise
-        # Try dropping single conflicting loop-closing joints first, then all loop joints
-        for lj in model.loop_joints:
-            if lj in clean_drivers:
-                continue
+        # Try dropping single conflicting cycle/loop joints first, then all loop joints
+        for cand in _graceful_drop_candidates(model, clean_drivers):
             try:
-                return _remap_and_solve_without(assembly, clean_drivers, {lj}, ignore_limits=ignore_limits)
+                return _remap_and_solve_without(assembly, clean_drivers, {cand}, ignore_limits=ignore_limits)
             except ValueError:
                 continue
         droppable = {lj for lj in model.loop_joints if lj not in clean_drivers}
