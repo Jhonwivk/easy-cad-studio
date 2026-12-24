@@ -359,3 +359,110 @@ def test_v0_independent_4332_point_evaluator_passes_and_catches_fault_d(tmp_path
     assert len(anoms) == 1
     assert anoms[0]["station"] == 11
     assert abs(abs(anoms[0]["phase_error_deg"]) - 15.0) < 0.1
+
+
+def test_generic_live_acceptance_fixes_prim_clusters_bom_units_fast_cli_and_timeout(tmp_path: Path, monkeypatch):
+    """Regression coverage for the 4 generic product defects exposed during live acceptance."""
+    from studio.assembly.solver import KinematicChainModel
+    from studio.design import agent
+    from studio.projects.bom import build_bom_report
+
+    # 1. Prim-style rigid-first spanning tree condenses multi-part moving links into exact 3 rigid clusters
+    raw_link = {
+        "grounded": ["frame"],
+        "joints": [
+            {"a": "frame", "b": "crank", "kind": "revolute", "origin": [0, 0, 0], "axis": [0, 0, 1]},
+            {"a": "crank", "b": "bush_a", "kind": "revolute", "origin": [25, 0, 0], "axis": [0, 0, 1]},
+            {"a": "bush_a", "b": "conrod", "kind": "rigid"},
+            {"a": "conrod", "b": "bush_b", "kind": "rigid"},
+            {"a": "bush_b", "b": "slider", "kind": "revolute", "origin": [125, 0, 0], "axis": [0, 0, 1]},
+            {"a": "frame", "b": "slider", "kind": "slider", "origin": [125, 0, 0], "axis": [1, 0, 0]},
+        ],
+    }
+    asm_link = evaluate(
+        raw_link,
+        [{"key": k} for k in ("frame", "crank", "bush_a", "conrod", "bush_b", "slider")],
+        tmp_path,
+    )
+    model = KinematicChainModel(asm_link, driver_index=0)
+    assert len(model.moving_leaders) == 3
+    assert len(model.loop_joints) == 1
+    assert model.cluster_of["bush_a"] == model.cluster_of["conrod"] == model.cluster_of["bush_b"]
+
+    # 2. BOM mass unit conversion: 100 mm cube (1e6 mm^3) of steel (7.85 g/cm^3) == 7.85 kg (not 0.00785 kg!)
+    bom = build_bom_report(
+        {
+            "parts": [
+                {"key": "cube", "label": "钢块", "part_def": "steel_cube", "material": "steel", "volume": 1_000_000.0},
+            ]
+        }
+    )
+    assert bom["estimated_mass_kg"] == pytest.approx(7.85, abs=1e-4)
+    assert bom["items"][0]["unit_mass_kg"] == pytest.approx(7.85, abs=1e-4)
+
+    # 3. CLI `easycad build` defaults to fast draft (deferred STEP), while `--step` forces full STEP export
+    work = tmp_path / "cli_work"
+    work.mkdir()
+    (work / "model.py").write_text('from build123d import Box\nshow("b", Box(20, 20, 10), "块")\n', encoding="utf-8")
+    sess = ToolSession(
+        root=tmp_path,
+        work=work,
+        context={},
+        initial_source="",
+        original=None,
+        stop=Event(),
+        progress=lambda **kw: None,
+    )
+    try:
+        r_default = sess.dispatch("build", {})
+        assert r_default["ok"] is True
+        assert (r_default.get("exchange") or {}).get("deferred") is True
+
+        r_step = sess.dispatch("build", {"step": True})
+        assert r_step["ok"] is True
+        assert not (r_step.get("exchange") or {}).get("deferred")
+        assert (r_step.get("exchange") or {}).get("valid") is True
+    finally:
+        sess.close()
+
+    # 4. Agent timeout preserves already-built valid draft revision instead of discarding it!
+    class _FakeProc:
+        pid = 999999
+        stdin = None
+        returncode = None
+
+        def poll(self):
+            return None
+
+        def wait(self):
+            self.returncode = -9
+            return -9
+
+    monkeypatch.setenv("EASYCAD_AGENT_TIMEOUT_S", "120")
+    # Simulate immediate timeout right after live/existing build revision is present
+    ticks = iter([0.0, 200.0, 200.0, 200.0])
+    monkeypatch.setattr(agent.time, "monotonic", lambda: next(ticks, 200.0))
+    monkeypatch.setattr(agent.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    monkeypatch.setattr(agent.os, "killpg", lambda *a, **kw: None)
+    monkeypatch.setattr(agent, "resolve_engine_bin", lambda name: "/bin/echo")
+
+    built_rev = r_step["revision"]
+    fake_context = {
+        "engine": "agy",
+        "revision": built_rev,
+        "preview_complete": True,
+        "geometry": {"exchange": {"valid": True, "expected": 1, "read": 1}},
+        "continuing": [{"version": "other-prev"}],
+    }
+    reply, returned_rev = agent.run_design(
+        tmp_path,
+        "测试超时保留草稿",
+        fake_context,
+        'from build123d import Box\nshow("b", Box(20, 20, 10), "块")\n',
+        None,
+        Event(),
+        lambda **kw: None,
+    )
+    assert returned_rev == built_rev
+    assert "时长上限" in reply and "已保留" in reply
+

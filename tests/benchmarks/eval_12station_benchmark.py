@@ -134,17 +134,16 @@ def evaluate_12station_assembly(
             driver_index = rev_idxs[0] if rev_idxs else 0
 
     model = KinematicChainModel(asm, driver_index=driver_index)
-    # Count moving parts & independent moving rigid groups at a non-zero test pose
+    # Count moving parts & independent moving rigid groups directly from condensed rigid clusters
     probe_sol = model.solve(17.0, ignore_limits=True)
     eye4 = np.eye(4)
     moving_keys = []
-    rigid_sigs: set[tuple[float, ...]] = set()
     for p in parts:
         k = p["key"]
         mat = probe_sol["poses"].get(k, eye4)
         if float(np.max(np.abs(mat - eye4))) > 1e-4:
             moving_keys.append(k)
-            rigid_sigs.add(tuple(np.round(mat.reshape(-1), 4).tolist()))
+    moving_rigid_groups = len(model.moving_leaders)
 
     tree_depth, subasm_count = _tree_stats(report.get("roots") or [])
     rev_count = sum(1 for j in joints if j.get("kind") == "revolute")
@@ -271,7 +270,7 @@ def evaluate_12station_assembly(
         "stations_detected": len(slider_keys),
         "part_instances": len(parts),
         "moving_instances": len(moving_keys),
-        "moving_rigid_groups": len(rigid_sigs),
+        "moving_rigid_groups": moving_rigid_groups,
         "subassemblies": subasm_count,
         "tree_depth": tree_depth,
         "revolute_joints": rev_count,
@@ -283,7 +282,7 @@ def evaluate_12station_assembly(
             "stations_12": len(slider_keys) == 12,
             "instances_ge_150": len(parts) >= 150,
             "moving_ge_60": len(moving_keys) >= 60,
-            "rigid_groups_36": len(rigid_sigs) == 36,
+            "rigid_groups_36": moving_rigid_groups == 36,
             "subassemblies_ge_12": subasm_count >= 12,
             "tree_depth_ge_3": tree_depth >= 3,
             "revolute_36": rev_count >= 36,

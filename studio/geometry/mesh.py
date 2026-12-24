@@ -10,6 +10,7 @@ from OCP.BinTools import BinTools
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepGProp import BRepGProp
+from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.GCPnts import GCPnts_TangentialDeflection
 from OCP.gp import gp_Trsf
 from OCP.GProp import GProp_GProps
@@ -177,6 +178,28 @@ def _face_adjacency(ordered_faces) -> list[list[int]]:
     return [sorted(s) for s in adj]
 
 
+def _ensure_face_triangulation(face_wrapped, linear: float, angular: float):
+    """Fetch face triangulation, retrying tighter local deflection passes on tiny chamfers/fillets."""
+    loc = TopLoc_Location()
+    rep = BRep_Tool.Triangulation_s(face_wrapped, loc)
+    if rep:
+        return rep, loc
+    for f_lin, f_ang in (
+        (min(linear * 0.25, 0.02), min(angular, 0.1)),
+        (0.005, 0.05),
+        (0.001, 0.05),
+    ):
+        try:
+            BRepMesh_IncrementalMesh(face_wrapped, f_lin, False, f_ang, True)
+        except Exception:
+            continue
+        loc = TopLoc_Location()
+        rep = BRep_Tool.Triangulation_s(face_wrapped, loc)
+        if rep:
+            return rep, loc
+    return None, loc
+
+
 def _mesh_document(shape, *, include_topology: bool = True, brep_filename: str | None = None):
     linear, angular = adaptive_deflection(shape)
     shape.mesh(linear, angular)
@@ -184,23 +207,25 @@ def _mesh_document(shape, *, include_topology: bool = True, brep_filename: str |
     ordered_faces = shape.faces()
     adjacency = _face_adjacency(ordered_faces) if include_topology else [[] for _ in ordered_faces]
     for face_idx, face in enumerate(ordered_faces):
-        loc = TopLoc_Location()
-        rep = BRep_Tool.Triangulation_s(face.wrapped, loc)
+        rep, loc = _ensure_face_triangulation(face.wrapped, linear, angular)
+        face_area = float(face.area)
         if not rep:
-            raise ValueError("曲面未能三角化")
-        tr = loc.Transformation()
-        offset = len(vertices) // 3 - 1
-        for i in range(1, rep.NbNodes() + 1):
-            p = rep.Node(i).Transformed(tr)
-            vertices.extend(round(x, 5) for x in p.Coord())
-        flip = face.wrapped.Orientation() == TopAbs_REVERSED
-        for i in range(1, rep.NbTriangles() + 1):
-            a, b, c = rep.Triangle(i).Get()
-            triangles.extend((a + offset, (c if flip else b) + offset, (b if flip else c) + offset))
+            if face_area >= 1e-4:
+                raise ValueError("曲面未能三角化")
+        else:
+            tr = loc.Transformation()
+            offset = len(vertices) // 3 - 1
+            for i in range(1, rep.NbNodes() + 1):
+                p = rep.Node(i).Transformed(tr)
+                vertices.extend(round(x, 5) for x in p.Coord())
+            flip = face.wrapped.Orientation() == TopAbs_REVERSED
+            for i in range(1, rep.NbTriangles() + 1):
+                a, b, c = rep.Triangle(i).Get()
+                triangles.extend((a + offset, (c if flip else b) + offset, (b if flip else c) + offset))
         fbox = face.bounding_box()
         info = {
             "type": face.geom_type.name,
-            "area": round(float(face.area), 6),
+            "area": round(face_area, 6),
             "bounds_mm": [
                 [round(float(x), 5) for x in fbox.min],
                 [round(float(x), 5) for x in fbox.max],
@@ -245,6 +270,8 @@ def _mesh_document(shape, *, include_topology: bool = True, brep_filename: str |
             except Exception:
                 pass
         faces.append([len(triangles) // 3, info])
+    if not triangles:
+        raise ValueError("曲面未能三角化")
     doc = dict(vertices=vertices, triangles=triangles, faces=faces)
     indexed_root = None
     if include_topology:

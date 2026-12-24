@@ -311,7 +311,8 @@ class KinematicChainModel:
         if any(m.get("status") != "verified" for m in self.mates):
             raise ValueError("有未核实的配合面，无法确认机构联动")
 
-        # Spanning tree from grounded bodies + loop-closing edges (prioritize rigid edges first for clean rigid clusters)
+        # Spanning tree from grounded bodies + loop-closing edges (Prim-style: exhaust reachable rigid edges
+        # before adding each movable edge so welded/fastened multi-part assemblies condense into clean rigid clusters)
         connected = set(self.grounds)
         pending = sorted(
             [i for i, j in enumerate(self.joints) if j["a"] in active and j["b"] in active],
@@ -319,8 +320,24 @@ class KinematicChainModel:
         )
         self.tree_edges: list[tuple[int, str, str, bool]] = []
         while True:
-            added = False
+            rigid_added = True
+            while rigid_added:
+                rigid_added = False
+                for i in list(pending):
+                    if self.joints[i]["kind"] != "rigid":
+                        continue
+                    a, b = self.joints[i]["a"], self.joints[i]["b"]
+                    if (a in connected) == (b in connected):
+                        continue
+                    reverse = b in connected
+                    self.tree_edges.append((i, b if reverse else a, a if reverse else b, reverse))
+                    pending.remove(i)
+                    connected.update((a, b))
+                    rigid_added = True
+            nonrigid_added = False
             for i in list(pending):
+                if self.joints[i]["kind"] == "rigid":
+                    continue
                 a, b = self.joints[i]["a"], self.joints[i]["b"]
                 if (a in connected) == (b in connected):
                     continue
@@ -328,8 +345,9 @@ class KinematicChainModel:
                 self.tree_edges.append((i, b if reverse else a, a if reverse else b, reverse))
                 pending.remove(i)
                 connected.update((a, b))
-                added = True
-            if not added:
+                nonrigid_added = True
+                break
+            if not nonrigid_added:
                 break
         self.connected_parts = sorted(connected)
         self.ungrounded_parts = sorted(active - connected)

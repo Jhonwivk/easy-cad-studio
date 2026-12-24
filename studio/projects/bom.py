@@ -57,7 +57,8 @@ def build_bom_report(report: dict[str, Any], source_dir: Path | None = None) -> 
         mat_id = str(p.get("material") or "")
         vol_mm3 = float(p.get("volume") or 0.0)
         density = density_by_mat.get(mat_id)
-        mass_kg = (vol_mm3 * 1e-9 * density) if (density and role != "reference") else None
+        # MATERIAL_PRESET_LIST density is in g/cm^3 (= 1e-6 kg/mm^3)
+        mass_kg = (vol_mm3 * 1e-6 * density) if (density and role != "reference") else None
         if role != "reference":
             total_vol += vol_mm3
             if mass_kg is not None:

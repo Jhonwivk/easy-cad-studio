@@ -40,16 +40,17 @@ from studio.projects.workspace import summarize_revision_diff
 
 TOOL_SPECS: dict[str, dict] = {
     "build": {
-        "summary": "在隔离沙箱中同步执行 model.py 或 assembly.py，实时更新工作台三维预览并返回几何摘要（超 30 件自动返回精简总览以节省上下文）。",
-        "usage": "easycad build [--force] [--fast] [--verbose]",
+        "summary": "在隔离沙箱中同步执行 model.py 或 assembly.py，实时更新工作台三维预览并返回几何摘要（默认跳过耗时的中间全量 STEP 往返以提速，会话结束自动补齐完整 STEP 导出；超 30 件自动精简总览）。",
+        "usage": "easycad build [--force] [--fast | --step] [--verbose]",
         "args": {
             "--force": "即使源码与上次构建相同也重新计算",
-            "--fast": "中间快速迭代构建（跳过耗时的全量 STEP 导出回读；定稿构建会自动补齐 STEP 校验）",
+            "--fast": "快速迭代构建（跳过中间全量 STEP 导出回读；CLI 默认开启）",
+            "--step": "立即执行完整 STEP 导出与回读核验（适合定稿前显式核验 STEP）",
             "--verbose": "即使零件超过 30 件也输出每个实例的完整摘要与连接器",
         },
         "units": "长度 mm，体积 mm³，直径 mm",
         "output": "revision, reused, part_count, parts, exchange, assembly, requirements_declared",
-        "example": "easycad build --fast",
+        "example": "easycad build",
     },
     "check": {
         "summary": "同步运行静态实体干涉求交与 CHECKS 要求实测；若 model.py 有改动则先自动构建。",
@@ -374,6 +375,7 @@ def parse_args(argv):
         if tok in (
             "--force",
             "--fast",
+            "--step",
             "--verbose",
             "--overlaps",
             "--ghost-others",
@@ -808,7 +810,7 @@ class ToolSession:
 
     def _active_revision(self, *, auto_build: bool = True) -> tuple[str, dict]:
         if auto_build and self.has_unbuilt_changes():
-            self.build(force=False)
+            self.build(force=False, fast=True)
         ident = self.revision or self.base_revision
         if not ident:
             raise ValueError("当前尚无已构建几何，请先编写 model.py 或 assembly.py 并运行 easycad build")
@@ -2211,11 +2213,13 @@ class ToolSession:
 
     def dispatch(self, cmd: str, params: dict) -> dict:
         if cmd == "build":
+            want_step = bool(params.get("step", False))
+            fast_mode = False if want_step else bool(params.get("fast", True))
             return {
                 "ok": True,
                 **self.build(
                     force=bool(params.get("force", False)),
-                    fast=bool(params.get("fast", False)),
+                    fast=fast_mode,
                     verbose=bool(params.get("verbose", False)),
                 ),
             }

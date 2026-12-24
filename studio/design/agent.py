@@ -429,11 +429,13 @@ def run_design(
                     }
                 )
             agent_timeout_s = max(120.0, float(os.environ.get("EASYCAD_AGENT_TIMEOUT_S") or 1800.0))
+            timed_out = False
             while True:
                 if stop.is_set():
                     raise InterruptedError("已停止")
                 if time.monotonic() - started > agent_timeout_s:
-                    raise TimeoutError("设计超时，已保留原版本")
+                    timed_out = True
+                    break
                 done = proc.poll() is not None
                 # pread doesn't disturb the child's file position.
                 block = os.pread(log.fileno(), 4 * 1024 * 1024, offset)
@@ -864,6 +866,30 @@ def run_design(
                     stop.wait(0.05)
             if stop.is_set():
                 raise InterruptedError("已停止")
+            if timed_out:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                # Promote any completed live preview so built work is never discarded on timeout
+                if not session.revision and getattr(session, "_live_ready_rev", None):
+                    session.revision = session._live_ready_rev
+                if session.revision:
+                    if session.needs_final_step_export():
+                        try:
+                            session.build(force=True, fast=False)
+                        except Exception:
+                            pass
+                    notice = (
+                        f"本轮设计已达到时长上限（{int(agent_timeout_s)} 秒），"
+                        "已保留最新构建完成的有效草稿，可在工作台直接查看、驱动或继续让 AI 补跑剩余步骤。"
+                    )
+                    final_text = f"{answer.rstrip()}\n\n{notice}" if answer.strip() else notice
+                    progress(status="已达到时长上限，保留最新草稿", note=final_text[-32000:], thinking_active=False)
+                    return final_text, session.revision
+                raise TimeoutError("设计超时，尚未产出有效几何，已保留原版本")
             if proc.returncode or (engine != "gemini" and failure):
                 label = {"agy": "Antigravity", "gemini": "Gemini", "codex": "Codex"}.get(engine, engine)
                 fallback = (
