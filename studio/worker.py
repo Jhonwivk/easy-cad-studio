@@ -28,6 +28,11 @@ def main():
         import studio.assembly.dynamics  # noqa: F401
         import studio.assembly.solver  # noqa: F401
         import studio.checks.swept_dmu  # noqa: F401
+        import studio.checks.swept_dmu_coupled  # noqa: F401
+        import studio.dmu.engine  # noqa: F401
+        import studio.dmu.envelope  # noqa: F401
+        import studio.dmu.reachability  # noqa: F401
+        import studio.dmu.recognition  # noqa: F401
         from studio.checks.interference import run_inspection as run
     else:
         import studio.assembly.connectors  # noqa: F401

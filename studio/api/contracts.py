@@ -80,6 +80,7 @@ class Design(Action):
     hidden: list[str] = Field(default_factory=list)
     image: str | None = Field(default=None, max_length=4_000_000)
     instance_scope: Literal["shared", "fork"] | None = None
+    dmu_context: dict | None = None
 
 
 class MeasureRequest(Action):

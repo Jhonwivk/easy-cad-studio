@@ -1,0 +1,568 @@
+/* DMU Professional Workspace — Metrological Instrument UI (Dual Theme: Studio Dark & Drafting Light) */
+
+main.dmu-mode .dock {
+  top: 102px;
+}
+
+main.dmu-mode .assistant-dock {
+  top: 102px;
+}
+
+/* Top Professional DMU Command Bar (Ribbon) */
+.dmu-cmdbar {
+  position: absolute;
+  top: 58px;
+  left: 10px;
+  right: 10px;
+  height: 38px;
+  z-index: 18;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 9px;
+  border-radius: var(--r-lg);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.dmu-cmdbar::-webkit-scrollbar {
+  display: none;
+}
+.dmu-cmd-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.dmu-cmd-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--subtle);
+  padding: 0 3px;
+  user-select: none;
+}
+.dmu-select {
+  height: 26px;
+  padding: 0 7px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--rule-strong);
+  background: var(--base);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  max-width: 196px;
+}
+.dmu-btn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink);
+  gap: 5px;
+  white-space: nowrap;
+}
+.dmu-btn.outlined {
+  border-color: var(--rule-strong);
+  background: var(--slot);
+}
+.dmu-btn.run {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  padding: 0 11px;
+}
+.dmu-btn.run:hover:not(:disabled) {
+  background: var(--accent-hover);
+  color: #fff;
+}
+.dmu-btn.stop {
+  background: var(--danger);
+  color: #fff;
+  font-weight: 600;
+  padding: 0 11px;
+}
+.dmu-context-strip {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: var(--r-md);
+  background: var(--active);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  flex-shrink: 0;
+}
+.dmu-context-strip > span {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  padding-right: 2px;
+}
+
+/* Status Pills (3 orthogonal states) */
+.dmu-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid var(--rule);
+  background: var(--slot);
+  color: var(--muted);
+}
+.dmu-pill.pass,
+.dmu-pill.valid,
+.dmu-pill.completed {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  border-color: rgba(16, 185, 129, 0.3);
+}
+.dmu-pill.warn,
+.dmu-pill.warning,
+.dmu-pill.partially_stale,
+.dmu-pill.partial,
+.dmu-pill.pending_confirmation {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.34);
+}
+.dmu-pill.fail,
+.dmu-pill.stale,
+.dmu-pill.failed {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: rgba(239, 68, 68, 0.34);
+}
+
+/* Left & Right DMU Docks */
+.dmu-dock-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--slot);
+  flex-shrink: 0;
+}
+.dmu-dock-tabs.three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.dmu-dock-tab {
+  height: 26px;
+  font-size: 11.5px;
+  font-weight: 550;
+  border-radius: var(--r-sm);
+  color: var(--muted);
+  gap: 4px;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+.dmu-dock-tab.on {
+  background: var(--elevated);
+  color: var(--ink);
+  border: 1px solid var(--rule-strong);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+.dmu-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  scrollbar-width: thin;
+}
+
+.dmu-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.dmu-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--muted);
+  padding: 2px 2px 3px;
+  border-bottom: 1px solid var(--rule);
+}
+.dmu-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 7px;
+  border-radius: var(--r-sm);
+  text-align: left;
+  font-size: 11.5px;
+  border: 1px solid transparent;
+}
+.dmu-row:hover {
+  background: var(--slot-hover);
+}
+.dmu-row.selected {
+  background: var(--active);
+  border-color: rgba(59, 130, 246, 0.35);
+  color: var(--ink);
+}
+.dmu-row-main {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dmu-row-sub {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+/* 2D SVG Mechanism Schematic */
+.dmu-schematic-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  min-height: 280px;
+}
+.dmu-schematic-svg {
+  width: 100%;
+  height: 310px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--rule);
+  background: var(--base);
+  user-select: none;
+}
+.dmu-schematic-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+/* Property Sheet Forms */
+.dmu-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dmu-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+}
+.dmu-field > span {
+  color: var(--muted);
+  font-size: 11px;
+}
+.dmu-field input[type='text'],
+.dmu-field input[type='number'],
+.dmu-field select,
+.dmu-field textarea {
+  height: 27px;
+  padding: 0 7px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--rule-strong);
+  background: var(--base);
+  color: var(--ink);
+  font-size: 11.5px;
+}
+.dmu-field textarea {
+  height: 54px;
+  padding: 5px 7px;
+  resize: vertical;
+}
+.dmu-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.dmu-grid-3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 5px;
+}
+.dmu-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  padding: 3px 0;
+}
+
+/* Right Results Panel */
+.dmu-right-shell {
+  position: absolute;
+  top: 102px;
+  bottom: 34px;
+  right: 10px;
+  width: var(--right-w);
+  z-index: 15;
+  border-radius: var(--r-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: visible;
+}
+.dmu-right-inner {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: inherit;
+}
+.dmu-telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+.dmu-stat-cell {
+  padding: 6px 7px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--rule);
+  background: var(--base);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dmu-stat-cell > small {
+  font-size: 10px;
+  color: var(--muted);
+}
+.dmu-stat-cell > strong {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+
+.dmu-event-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--rule);
+  background: var(--base);
+  text-align: left;
+  width: 100%;
+}
+.dmu-event-item:hover {
+  border-color: var(--accent);
+}
+.dmu-event-item.critical {
+  border-left: 3px solid var(--danger);
+}
+.dmu-event-item.warning {
+  border-left: 3px solid var(--amber);
+}
+.dmu-event-item.info {
+  border-left: 3px solid var(--emerald);
+}
+
+.dmu-guardrail-alert {
+  padding: 8px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 11.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* AI Context Bar above persistent DesignPanel in DMU mode */
+.dmu-ai-context-bar {
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--slot);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.dmu-ai-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.dmu-ai-quick {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--rule-strong);
+  background: var(--elevated);
+  font-size: 11px;
+  color: var(--ink);
+}
+.dmu-ai-host {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.dmu-ai-host > .panel {
+  height: 100%;
+  border: 0;
+  box-shadow: none;
+  border-radius: 0;
+}
+
+/* Bottom 4-Mode Metrological Analysis Deck */
+.dmu-bottom-deck {
+  position: absolute;
+  left: calc(var(--left-offset, 0px) + 10px);
+  right: calc(var(--right-offset, 0px) + 10px);
+  bottom: 34px;
+  height: 222px;
+  z-index: 14;
+  border-radius: var(--r-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.dmu-bottom-deck.collapsed {
+  height: 36px;
+}
+.dmu-bottom-head {
+  height: 36px;
+  padding: 0 9px;
+  border-bottom: 1px solid var(--rule);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.dmu-bottom-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.dmu-timeline-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  padding: 6px 10px 8px;
+  display: flex;
+  flex-direction: column;
+}
+.dmu-timeline-canvas {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--rule);
+  background: var(--base);
+  cursor: ew-resize;
+  display: block;
+}
+
+/* XY Engineering Chart & 2D Parameter Heatmap */
+.dmu-chart-layout {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 6px 10px 8px;
+  gap: 5px;
+}
+.dmu-chart-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+.dmu-chart-svg {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm);
+  background: var(--base);
+  cursor: crosshair;
+}
+
+.dmu-heatmap-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 10px 8px;
+}
+.dmu-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.dmu-table th,
+.dmu-table td {
+  padding: 5px 7px;
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+}
+.dmu-table th {
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--muted);
+  position: sticky;
+  top: 0;
+  background: var(--panel-solid);
+}
+.dmu-hm-cell {
+  text-align: center !important;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  border: 1px solid var(--rule);
+  min-width: 54px;
+  padding: 4px 5px !important;
+}
+.dmu-hm-cell.safe {
+  background: rgba(16, 185, 129, 0.16);
+  color: var(--emerald);
+}
+.dmu-hm-cell.warn {
+  background: rgba(245, 158, 11, 0.2);
+  color: var(--amber);
+}
+.dmu-hm-cell.clash {
+  background: rgba(239, 68, 68, 0.24);
+  color: var(--danger);
+  font-weight: 700;
+}
+.dmu-hm-cell.unsolved {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(148, 163, 184, 0.12),
+    rgba(148, 163, 184, 0.12) 4px,
+    rgba(148, 163, 184, 0.26) 4px,
+    rgba(148, 163, 184, 0.26) 8px
+  );
+  color: var(--muted);
+}
+.dmu-hm-cell.active {
+  outline: 2px solid #f59e0b;
+  outline-offset: -2px;
+}

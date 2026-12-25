@@ -31,6 +31,7 @@ class DmuInferRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project: str
     version: str
+    probe: bool = False
 
 
 class DmuConfirmRelationsRequest(BaseModel):
@@ -113,10 +114,10 @@ def _resolve_revision(project_id: str, version: str) -> tuple[dict, dict, dict[s
     return project, report, files
 
 
-def _run_infer_sync(version: str, files: dict[str, Path]) -> dict[str, Any]:
+def _run_infer_sync(version: str, files: dict[str, Path], *, probe: bool = False, parts_meta: list | None = None) -> dict[str, Any]:
     with TemporaryDirectory(prefix="easycad-dmu-infer-") as tmp:
         out = Path(tmp) / "infer"
-        spec = {"targets": [], "dmu": {"mode": "infer"}}
+        spec = {"targets": [], "dmu": {"mode": "infer", "probe": bool(probe), "parts_meta": parts_meta or []}}
         return SandboxRunner().run("", out, Event(), inspection=(files, spec))
 
 
@@ -203,8 +204,8 @@ def _run_dmu_sync(version: str, report: dict, files: dict[str, Path], req: DmuRu
 
 @router.post("/api/dmu/infer")
 async def dmu_infer(req: DmuInferRequest):
-    _, _, files = _resolve_revision(req.project, req.version)
-    inferred = await run_in_threadpool(_run_infer_sync, req.version, files)
+    _, rep_meta, files = _resolve_revision(req.project, req.version)
+    inferred = await run_in_threadpool(_run_infer_sync, req.version, files, probe=req.probe, parts_meta=(rep_meta or {}).get("parts"))
     raw_report_path = ws.ROOT / req.version / "geometry" / "report.json"
     raw_report = {}
     if raw_report_path.is_file():

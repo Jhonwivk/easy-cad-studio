@@ -44,6 +44,13 @@ import './style.css'
 import { AssemblyPanel, type Inspection } from '../assembly/assembly'
 import { MotionScrubber } from '../assembly/MotionScrubber'
 import type { DmuReport, DmuRunOptions, InferredAssembly } from '../assembly/dmuTypes'
+import { DmuBottomDeck } from '../dmu/DmuBottomDeck'
+import { DmuCommandBar } from '../dmu/DmuCommandBar'
+import { DmuLeftDock } from '../dmu/DmuLeftDock'
+import { DmuRightDock } from '../dmu/DmuRightDock'
+import type { WorkspaceMode } from '../dmu/types'
+import { buildDmuContextPayload, useDmuWorkspace } from '../dmu/useDmuWorkspace'
+import '../dmu/dmu.css'
 import { DesignPanel } from '../design/DesignPanel'
 import { EvolutionPlayer, type PlaybackSpeed } from '../design/EvolutionPlayer'
 import { useSession, type Model } from '../design/session'
@@ -245,6 +252,7 @@ export function Workbench() {
   const [dmuEnvelopeVisible, setDmuEnvelopeVisible] = useState(false)
   const [dmuDfaVisible, setDmuDfaVisible] = useState(false)
   const [draftInsert, setDraftInsert] = useState('')
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('design')
   const loadedRevWaiters = useRef<Array<{ rev: string; resolve: () => void }>>([])
   const modelIdRef = useRef(model.id)
   modelIdRef.current = model.id
@@ -680,10 +688,98 @@ export function Workbench() {
   const activeDynamics =
     activeJointIdx >= 0 ? activeDmu?.dynamics?.find((d) => d.joint === activeJointIdx) || null : null
 
-  // Sync 3D DMU overlays (swept envelope, intersection mesh, nearest points, DFA arrows)
+  const dmuWs = useDmuWorkspace({
+    enabled: workspaceMode === 'dmu',
+    project: state?.active || '',
+    version: id,
+    onError: notifyError,
+    onNotice: (msg) => toast.success(msg),
+  })
+
+  function switchWorkspaceMode(next: WorkspaceMode) {
+    if (next === workspaceMode) return
+    if (next === 'dmu') {
+      if (measuring) changeTool(false)
+      setEvolutionOpen(false)
+      setPlaybackPlaying(false)
+      inspect(null)
+      setTree(true)
+      setPanel(true)
+    } else {
+      dmuWs.setPlaying(false)
+    }
+    setWorkspaceMode(next)
+  }
+
+  // Sync 3D DMU overlays (both Design-mode quick scrubber AND DMU Workspace V2)
   useEffect(() => {
     const scene = view.current
     if (!scene || !id) return
+    if (workspaceMode === 'dmu') {
+      const proj = state?.active || ''
+      const run = dmuWs.runDetail
+      const frame = dmuWs.currentFrame
+      const actCase = dmuWs.activeCase
+      const art = (fname?: string | null) =>
+        proj && run?.id && fname
+          ? `/api/dmu/runs/artifact/${encodeURIComponent(proj)}/${encodeURIComponent(run.id)}/${encodeURIComponent(fname)}`
+          : null
+
+      const extraEnvelopeUrls = (run?.envelopes || [])
+        .filter((e) => dmuWs.visibleEnvelopeIds.includes(e.id) && e.mesh_file)
+        .map((e) => art(e.mesh_file))
+        .filter((u): u is string => !!u)
+
+      const hitEv = actCase?.events?.find(
+        (ev) => ev.mesh && Math.abs(ev.frame_index - dmuWs.activeFrameIndex) <= 1,
+      )
+      const overlapUrl = frame?.has_collision ? art(hitEv?.mesh) : null
+
+      const trajectories =
+        actCase && run?.sensors_by_case?.[actCase.case_id]
+          ? run.sensors_by_case[actCase.case_id]
+              .filter(
+                (s) =>
+                  s.kind === 'point_trajectory' &&
+                  dmuWs.visibleTrajectoryIds.includes(s.id) &&
+                  s.trajectory_mm?.length,
+              )
+              .map((s) => ({
+                points: (s.trajectory_mm || []).filter((p): p is [number, number, number] => Array.isArray(p)),
+                color: 0x38bdf8,
+              }))
+          : null
+
+      const dfaArrows =
+        dmuWs.visibleDfa && run?.disassembly?.parts?.length
+          ? run.disassembly.parts.map((p) => ({
+              origin: p.origin,
+              direction: p.best_direction,
+              extractable: p.extractable,
+              travel: p.clearance_travel_mm,
+            }))
+          : null
+
+      const clearanceLabel =
+        frame && (frame.has_collision || frame.min_distance_mm != null)
+          ? {
+              text: frame.has_collision
+                ? `干涉 ${frame.overlap_mm3.toFixed(2)} mm³`
+                : `d_min = ${frame.min_distance_mm!.toFixed(2)} mm`,
+              collision: frame.has_collision,
+            }
+          : null
+
+      scene.showDmuOverlay({
+        extraEnvelopeUrls,
+        overlapUrl,
+        nearestPoints: frame?.nearest_points_mm || null,
+        clearanceLabel,
+        trajectories,
+        dfaArrows,
+      })
+      return
+    }
     const closestSample =
       activeSweep && inspection
         ? activeSweep.spectrum.reduce(
@@ -751,7 +847,25 @@ export function Workbench() {
       jointGizmo,
       dfaArrows,
     })
-  }, [id, inspection?.id, inspection?.value, activeJointIdx, activeSweep, activeDmu, dmuEnvelopeVisible, dmuDfaVisible])
+  }, [
+    id,
+    state?.active,
+    workspaceMode,
+    dmuWs.runDetail,
+    dmuWs.activeCase,
+    dmuWs.activeFrameIndex,
+    dmuWs.currentFrame,
+    dmuWs.visibleEnvelopeIds,
+    dmuWs.visibleTrajectoryIds,
+    dmuWs.visibleDfa,
+    inspection?.id,
+    inspection?.value,
+    activeJointIdx,
+    activeSweep,
+    activeDmu,
+    dmuEnvelopeVisible,
+    dmuDfaVisible,
+  ])
 
   const singleSelectedLeaf: Part | null =
     picks.length === 1 && !byKey.get(picks[0].key)?.children.length
@@ -897,6 +1011,18 @@ export function Workbench() {
     const scene = view.current
     if (!scene || !canSend || !state || state.job?.changing) return false
     const pose = scene.nav.pose
+    const dmuContext =
+      workspaceMode === 'dmu'
+        ? buildDmuContextPayload({
+            study: dmuWs.selectedStudy,
+            run: dmuWs.runDetail,
+            activeCase: dmuWs.activeCase,
+            frameIndex: dmuWs.activeFrameIndex,
+            currentFrame: dmuWs.currentFrame,
+            focusedParts: selected.map((s) => s.key),
+            selectedIssue: dmuWs.selectedIssue,
+          })
+        : null
     return act('design/send', {
       text,
       task: state.job?.id,
@@ -906,6 +1032,7 @@ export function Workbench() {
       picks: selected.map(reference),
       instance_scope: instanceScope || null,
       issue: issue ? { token: issue.token, a: issue.a, b: issue.b } : null,
+      dmu_context: dmuContext,
       hidden,
       view: {
         projection: pose.perspective ? 'perspective' : 'orthographic',
@@ -930,6 +1057,7 @@ export function Workbench() {
       mode: filter,
       hidden,
       inspection,
+      dmuPoses: workspaceMode === 'dmu' ? dmuWs.currentFrame?.cluster_poses || null : null,
       picks: inspection ? [] : geometry,
       scope,
       style,
@@ -939,7 +1067,22 @@ export function Workbench() {
       dark: theme === 'studio',
       explode,
     })
-  }, [filter, hidden, geometry, scope, style, grid, ghost, cut, theme, explode, id, inspection])
+  }, [
+    filter,
+    hidden,
+    geometry,
+    scope,
+    style,
+    grid,
+    ghost,
+    cut,
+    theme,
+    explode,
+    id,
+    inspection,
+    workspaceMode,
+    dmuWs.currentFrame,
+  ])
 
   useEffect(() => {
     const scene = view.current
@@ -1028,7 +1171,7 @@ export function Workbench() {
     setFrame(true)
   }
 
-  const rightOpen = measuring || (!!state && panel)
+  const rightOpen = workspaceMode === 'dmu' ? !!state : measuring || (!!state && panel)
   useEffect(() => {
     const narrow = innerWidth <= 820
     view.current?.setInsets(tree && !narrow ? leftW + 18 : 0, rightOpen && !narrow ? rightW + 18 : 0)
@@ -1040,11 +1183,71 @@ export function Workbench() {
     '--right-offset': rightOpen ? `${rightW + 10}px` : '0px',
   } as CSSProperties
 
+  const focusPartsInViewport = (partKeys: string[]) => {
+    if (!partKeys.length) return
+    setHidden((old) => old.filter((k) => !partKeys.includes(k)))
+    setSelected(partKeys.map((key) => ({ key })))
+    requestAnimationFrame(() => view.current?.fit('focus'))
+  }
+
+  const persistentDesignPanel = state ? (
+    <DesignPanel
+      key={state.active}
+      issue={issue}
+      clearIssue={clear}
+      session={session}
+      relation={
+        inspection
+          ? inspection.link.label ||
+            title(inspection.link.a) +
+              (inspection.link.b ? ' ↔ ' + title(inspection.link.b) : ' · 固定基准')
+          : ''
+      }
+      clearRelation={() => inspect(null)}
+      picks={selected}
+      label={(h) => (issue ? partLabel(h.key) : partLabel(h.key) + ' · ' + describeHit(h))}
+      drop={drop}
+      ready={ready}
+      displayedId={id}
+      canSend={canSend}
+      reviewing={reviewing}
+      choosePart={(key) => {
+        inspect(null)
+        setIssue(undefined)
+        setSelected([{ key }])
+        setHidden((old) => old.filter((k) => k !== key))
+        requestAnimationFrame(() => view.current?.fit('focus'))
+      }}
+      onPinCandidate={() => setFollowLive(false)}
+      onRunDmu={(opts) => void handleRunDmu(opts)}
+      onInferDmu={() => void handleInferDmu()}
+      onSelectPose={(poseLabel, val) => {
+        const joints = model.assembly?.joints || []
+        let idx = joints.findIndex(
+          (j) =>
+            j.label &&
+            (j.label === poseLabel || j.label.includes(poseLabel) || poseLabel.includes(j.label)),
+        )
+        if (idx < 0) idx = joints.findIndex((j) => j.kind === 'revolute' || j.kind === 'slider')
+        if (idx >= 0) void jumpToJointPose(idx, val)
+      }}
+      draftInsert={draftInsert}
+      onConsumeDraftInsert={() => setDraftInsert('')}
+      switchView={() => showPriorDraft(reviewing ? '' : state.model.id)}
+      close={() => setPanel(false)}
+      send={send}
+    />
+  ) : null
+
   return (
     <Tooltip.Provider delayDuration={240}>
       <main
         style={dockStyle}
-        className={theme + (measuring ? ' measuring' : panel ? ' designing' : '')}
+        className={
+          theme +
+          (workspaceMode === 'dmu' ? ' dmu-mode' : '') +
+          (measuring ? ' measuring' : panel ? ' designing' : '')
+        }
         onPointerDown={(e) => {
           if (!(e.target as Element).closest('[data-menu]')) setMenu('')
         }}
@@ -1205,7 +1408,8 @@ export function Workbench() {
               </button>
             </div>
           )}
-          {inspection &&
+          {workspaceMode === 'design' &&
+            inspection &&
             activeJointIdx >= 0 &&
             (inspection.link.kind === 'revolute' || inspection.link.kind === 'slider') &&
             !evolutionOpen && (
@@ -1348,10 +1552,67 @@ export function Workbench() {
               setEvolutionOpen(true)
             }
           }}
+          workspaceMode={workspaceMode}
+          onChangeWorkspaceMode={switchWorkspaceMode}
         />
 
-        {/* Floating Resizable Left Assembly & Checks Dock */}
-        {tree && (
+        {workspaceMode === 'dmu' && state?.active && (
+          <DmuCommandBar
+            project={state.active}
+            dmu={dmuWs}
+            onExitDmu={() => switchWorkspaceMode('design')}
+          />
+        )}
+
+        {workspaceMode === 'dmu' && state?.active && (
+          <DmuBottomDeck dmu={dmuWs} partLabel={partLabel} />
+        )}
+
+        {/* Floating Resizable Left Dock (Design Tree OR DMU 4-Tab Dock) */}
+        {tree && workspaceMode === 'dmu' && (
+          <DmuLeftDock
+            dmu={dmuWs}
+            leftW={leftW}
+            setLeftW={setLeftW}
+            resetLeftW={resetLeftW}
+            partLabel={partLabel}
+            assemblyTreeNode={
+              <ModelTree
+                {...{
+                  roots,
+                  parts,
+                  assembly: liveAssembly || undefined,
+                  getMesh,
+                  meshVersion,
+                  expanded,
+                  setExpanded,
+                  hidden,
+                  locked,
+                  onToggleLock: !reviewing ? toggleLock : undefined,
+                  keys,
+                  select,
+                  hide,
+                  multi,
+                  setTree,
+                }}
+              />
+            }
+            hiddenCount={hidden.length}
+            priorActive={!!prior}
+            hasPicks={!!picks.length}
+            partsCount={parts.length}
+            onShowAll={showAll}
+            onIsolate={isolate}
+            onCollapse={() => setTree(false)}
+            onFocusParts={focusPartsInViewport}
+            onInferDmu={handleInferDmu}
+            onConfirmRelations={handleConfirmDmuRelations}
+            onResetRelations={handleResetDmuRelations}
+            onAiInferRelations={(snap) => void handleAiInferRelations(snap)}
+            onUpdateJointKind={handleUpdateJointKind}
+          />
+        )}
+        {tree && workspaceMode === 'design' && (
           <aside className="dock">
             <div className="dock-inner">
               <div className="treehead">
@@ -1482,54 +1743,35 @@ export function Workbench() {
           </aside>
         )}
 
-        {/* Floating Resizable Right Engineering Copilot Dock */}
-        {state && (
+        {/* Floating Resizable Right Dock (DMU 3-Tab Dock OR Design Copilot Dock) */}
+        {state && workspaceMode === 'dmu' && (
+          <DmuRightDock
+            project={state.active}
+            dmu={dmuWs}
+            parts={parts}
+            picks={picks}
+            partLabel={partLabel}
+            rightW={rightW}
+            setRightW={setRightW}
+            resetRightW={resetRightW}
+            aiHost={persistentDesignPanel}
+            onFocusParts={focusPartsInViewport}
+            onUpdateJointKind={handleUpdateJointKind}
+            onSendQuickPrompt={(text, focus) => {
+              if (focus?.length) focusPartsInViewport(focus)
+              dmuWs.setRightTab('ai')
+              if (canSend && !state.job?.changing) {
+                void send(text, true, '')
+              } else {
+                setDraftInsert(text + '\n')
+              }
+            }}
+          />
+        )}
+        {state && workspaceMode === 'design' && (
           <div hidden={!panel || measuring} className="assistant-dock">
             <DockResizer side="left" width={rightW} onResize={setRightW} onReset={resetRightW} />
-            <DesignPanel
-              key={state.active}
-              issue={issue}
-              clearIssue={clear}
-              session={session}
-              relation={
-                inspection
-                  ? inspection.link.label ||
-                    title(inspection.link.a) +
-                      (inspection.link.b ? ' ↔ ' + title(inspection.link.b) : ' · 固定基准')
-                  : ''
-              }
-              clearRelation={() => inspect(null)}
-              picks={selected}
-              label={(h) => (issue ? partLabel(h.key) : partLabel(h.key) + ' · ' + describeHit(h))}
-              drop={drop}
-              ready={ready}
-              displayedId={id}
-              canSend={canSend}
-              reviewing={reviewing}
-              choosePart={(key) => {
-                inspect(null)
-                setIssue(undefined)
-                setSelected([{ key }])
-                setHidden((old) => old.filter((k) => k !== key))
-                requestAnimationFrame(() => view.current?.fit('focus'))
-              }}
-              onPinCandidate={() => setFollowLive(false)}
-              onRunDmu={(opts) => void handleRunDmu(opts)}
-              onInferDmu={() => void handleInferDmu()}
-              onSelectPose={(poseLabel, val) => {
-                const joints = model.assembly?.joints || []
-                let idx = joints.findIndex(
-                  (j) => j.label && (j.label === poseLabel || j.label.includes(poseLabel) || poseLabel.includes(j.label)),
-                )
-                if (idx < 0) idx = joints.findIndex((j) => j.kind === 'revolute' || j.kind === 'slider')
-                if (idx >= 0) void jumpToJointPose(idx, val)
-              }}
-              draftInsert={draftInsert}
-              onConsumeDraftInsert={() => setDraftInsert('')}
-              switchView={() => showPriorDraft(reviewing ? '' : state.model.id)}
-              close={() => setPanel(false)}
-              send={send}
-            />
+            {persistentDesignPanel}
           </div>
         )}
 
@@ -1590,6 +1832,7 @@ export function Workbench() {
             setPanel(measuring || !panel)
           }}
           onOpenStep={() => document.querySelector<HTMLInputElement>('header input[type="file"]')?.click()}
+          onToggleDmuWorkspace={() => switchWorkspaceMode(workspaceMode === 'dmu' ? 'design' : 'dmu')}
           onDmuInfer={parts.length >= 2 && id ? () => void handleInferDmu() : undefined}
           onDmuSweep={
             model.assembly?.joints?.length && id

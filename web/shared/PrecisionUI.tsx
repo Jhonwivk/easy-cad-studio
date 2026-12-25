@@ -214,6 +214,7 @@ export function CommandPalette({
   onDmuSweep,
   onDmuDisassembly,
   onDmuDynamics,
+  onToggleDmuWorkspace,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -233,6 +234,7 @@ export function CommandPalette({
   onDmuSweep?: () => void
   onDmuDisassembly?: () => void
   onDmuDynamics?: () => void
+  onToggleDmuWorkspace?: () => void
 }) {
   const run = (fn: () => void) => {
     onOpenChange(false)
@@ -280,8 +282,14 @@ export function CommandPalette({
                   打开本地 STEP 文件
                 </Command.Item>
               </Command.Group>
-              {(onDmuInfer || onDmuSweep || onDmuDisassembly || onDmuDynamics) && (
+              {(onToggleDmuWorkspace || onDmuInfer || onDmuSweep || onDmuDisassembly || onDmuDynamics) && (
                 <Command.Group heading="DMU 运动与核验" className="cmd-group">
+                  {onToggleDmuWorkspace && (
+                    <Command.Item className="cmd-item" onSelect={() => run(onToggleDmuWorkspace)}>
+                      <Activity />
+                      切换设计 / DMU 专业工作区
+                    </Command.Item>
+                  )}
                   {onDmuInfer && (
                     <Command.Item className="cmd-item" onSelect={() => run(onDmuInfer)}>
                       <Sparkles />

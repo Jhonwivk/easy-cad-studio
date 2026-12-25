@@ -310,6 +310,7 @@ def send(req: Design):
             attached=bool(req.reference),
         )
         context = dict(
+            project_id=req.project,
             name=project["name"],
             engine=engine,
             brief=project.get("brief", ""),
@@ -329,6 +330,7 @@ def send(req: Design):
             geometry=digest(report, checks),
             issue=issue,
             issues=batch_issues,
+            dmu_context=req.dmu_context,
             recent=project["messages"][-16:],
             ledger=project.get("ledger", [])[-16:],
             memories=list_memories(ws.ROOT, limit=20),

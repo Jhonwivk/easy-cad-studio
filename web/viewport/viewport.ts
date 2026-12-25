@@ -40,6 +40,7 @@ type Body = {
 import type { Inspection } from '../assembly/assembly'
 type Display = {
   inspection: Inspection | null
+  dmuPoses?: Record<string, number[]> | null
   hidden: string[]
   picks: Hit[]
   grid: boolean
@@ -882,9 +883,11 @@ export class Viewport {
       this.clearGuides()
       if (next.scope) this.buildGuides(next.scope)
     }
-    if (last.inspection !== next.inspection || (reload && next.inspection)) {
+    const prevPoses = last.dmuPoses ?? last.inspection?.poses ?? null
+    const nextPoses = next.dmuPoses ?? next.inspection?.poses ?? null
+    if (prevPoses !== nextPoses || last.inspection !== next.inspection || (reload && nextPoses)) {
       for (const [key, b] of this.bodies) {
-        const pose = next.inspection?.poses?.[key]
+        const pose = nextPoses?.[key]
         const matrix = new T.Matrix4()
         if (pose) matrix.fromArray(pose).transpose()
         for (const obj of [b.solid, b.outline, b.wire, b.nodes]) {
@@ -1142,6 +1145,7 @@ export class Viewport {
   }
   showDmuOverlay(opts: {
     envelopeUrl?: string | null
+    extraEnvelopeUrls?: string[] | null
     overlapUrl?: string | null
     nearestPoints?: [Point, Point] | null
     clearanceLabel?: { text: string; collision?: boolean; point?: Point } | null
@@ -1153,11 +1157,21 @@ export class Viewport {
       value: number
       hardStops?: number[]
     } | null
+    trajectories?: Array<{ points: Point[]; color?: number }> | null
     dfaArrows?: Array<{ origin: Point; direction?: Point | null; extractable: boolean; travel?: number | null }> | null
   }) {
     this.clearDmuOverlay()
     const seq = this.dmuSeq
-    const { envelopeUrl, overlapUrl, nearestPoints, clearanceLabel, jointGizmo, dfaArrows } = opts
+    const {
+      envelopeUrl,
+      extraEnvelopeUrls,
+      overlapUrl,
+      nearestPoints,
+      clearanceLabel,
+      jointGizmo,
+      trajectories,
+      dfaArrows,
+    } = opts
     const scaleRef = Math.max(10, this.nav.pose.scale || 80)
 
     if (jointGizmo) {
@@ -1414,7 +1428,34 @@ export class Viewport {
         .catch(() => {})
     }
 
+    if (trajectories?.length) {
+      const markerR = Math.max(0.8, Math.min(2.6, scaleRef * 0.014))
+      for (const traj of trajectories) {
+        if (!traj.points || traj.points.length < 2) continue
+        const color = traj.color ?? 0x38bdf8
+        const vecs = traj.points.map((p) => new T.Vector3(...p))
+        const line = new T.Line(
+          new T.BufferGeometry().setFromPoints(vecs),
+          new T.LineBasicMaterial({ color, transparent: true, opacity: 0.92, depthTest: false }),
+        )
+        line.renderOrder = 24
+        this.dmuOverlay.add(line)
+        for (const endPt of [vecs[0], vecs[vecs.length - 1]]) {
+          const dot = new T.Mesh(
+            new T.SphereGeometry(markerR, 10, 10),
+            new T.MeshBasicMaterial({ color, depthTest: false }),
+          )
+          dot.position.copy(endPt)
+          dot.renderOrder = 25
+          this.dmuOverlay.add(dot)
+        }
+      }
+    }
+
     if (envelopeUrl) loadMesh(envelopeUrl, 0x38bdf8, 0.16, 12)
+    if (extraEnvelopeUrls?.length) {
+      for (const url of extraEnvelopeUrls) loadMesh(url, 0x38bdf8, 0.18, 12)
+    }
     if (overlapUrl) loadMesh(overlapUrl, 0xef4444, 0.58, 22)
     this.draw()
   }

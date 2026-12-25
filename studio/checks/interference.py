@@ -1008,8 +1008,88 @@ def run_inspection():
             from studio.assembly.contact_graph import infer_assembly_relations
 
             result = infer_assembly_relations(shapes)
+            if dmu_spec.get("probe"):
+                from studio.dmu.recognition import probe_candidates_bidirectional
+
+                result = probe_candidates_bidirectional(shapes, result, parts_meta=dmu_spec.get("parts_meta"))
             result["invalid"] = invalid
             save("report.json", result)
+            return
+
+        if mode == "study_run":
+            import shutil as _shutil
+
+            from studio.dmu.engine import execute_study_run
+            from studio.dmu.models import DmuStudy
+
+            study_obj = DmuStudy.model_validate(dmu_spec["study"])
+            try:
+                run_doc = execute_study_run(
+                    run_id=str(dmu_spec["run_id"]),
+                    seq_label=str(dmu_spec.get("seq_label") or dmu_spec["run_id"]),
+                    project_id=str(dmu_spec["project_id"]),
+                    project_name=str(dmu_spec.get("project_name") or "EasyCAD 工程"),
+                    version_id=str(dmu_spec["version_id"]),
+                    report=dmu_spec["report"],
+                    shapes=shapes,
+                    study=study_obj,
+                    run_dir=out_dir,
+                    baseline_report=dmu_spec.get("baseline_report"),
+                    locked_fingerprints=dmu_spec.get("locked_fingerprints"),
+                    flexible_parts=dmu_spec.get("flexible_parts"),
+                    exempt_overlaps=dmu_spec.get("exempt_overlaps"),
+                    progress_cb=lambda p: save("state.json", p),
+                )
+            finally:
+                _shutil.rmtree(out_dir / "solution", ignore_errors=True)
+            run_doc["invalid"] = invalid
+            save("report.json", run_doc)
+            return
+
+        if mode == "envelope_gen":
+            from studio.dmu.envelope import generate_motion_envelope
+
+            posed_frames = [
+                (
+                    f["header"],
+                    {k: np.asarray(m, dtype=np.float64).reshape(4, 4) for k, m in (f.get("poses") or {}).items()},
+                )
+                for f in (dmu_spec.get("posed_frames") or [])
+            ]
+            env_meta, neighbor_clr = generate_motion_envelope(
+                run_id=str(dmu_spec["run_id"]),
+                study_id=str(dmu_spec["study_id"]),
+                case_id=dmu_spec.get("case_id"),
+                level=str(dmu_spec.get("level") or "L1"),
+                source_parts=list(dmu_spec.get("source_parts") or []),
+                posed_frames=posed_frames,
+                shapes=shapes,
+                out_dir=out_dir,
+                safety_margin_mm=float(dmu_spec.get("safety_margin_mm") or 0.0),
+                precision=str(dmu_spec.get("precision") or "standard"),
+                source_version_id=str(dmu_spec.get("source_version_id") or ""),
+                source_geometry_hash=str(dmu_spec.get("source_geometry_hash") or ""),
+                parts_meta=dmu_spec.get("parts_meta"),
+            )
+            save("report.json", {"envelope": env_meta.model_dump(mode="json"), "neighbor_clearances": neighbor_clr, "invalid": invalid})
+            return
+
+        if mode == "tool_access":
+            from studio.dmu.reachability import check_tool_access
+
+            access_res = check_tool_access(
+                shapes,
+                target_part=str(dmu_spec["target_part"]),
+                origin=dmu_spec["origin"],
+                axis=dmu_spec["axis"],
+                tool_kind=str(dmu_spec.get("tool_kind") or "wrench_sector"),
+                head_radius_mm=float(dmu_spec.get("head_radius_mm") or 14.0),
+                tool_length_mm=float(dmu_spec.get("tool_length_mm") or 95.0),
+                tool_thickness_mm=float(dmu_spec.get("tool_thickness_mm") or 10.0),
+                sweep_deg=float(dmu_spec.get("sweep_deg") or 60.0),
+            )
+            access_res["invalid"] = invalid
+            save("report.json", access_res)
             return
 
         from studio.assembly.solver import diagnose_assembly

@@ -1,6 +1,7 @@
 /** Unified single-tier precision CAD command header. */
 import { useRef, useState } from 'react'
 import {
+  Activity,
   Box,
   Camera,
   Check,
@@ -33,6 +34,12 @@ import type { ExplosionScope } from '../assembly/tree'
 import type { Part, Section, Style } from '../shared/types'
 import type { RenderSettings } from '../viewport/viewport'
 import type { useSelection } from './useSelection'
+import type { WorkspaceMode } from '../dmu/types'
+
+const workspaceModes = [
+  { value: 'design', label: '设计', icon: <Box /> },
+  { value: 'dmu', label: 'DMU', icon: <Activity />, title: 'DMU 专业数字样机工作区' },
+] as const
 
 const actions = [
   { value: 'select', label: '选择', icon: <MousePointer2 /> },
@@ -87,6 +94,8 @@ export function Header({
   evolutionCount,
   evolutionOpen,
   onToggleEvolution,
+  workspaceMode = 'design',
+  onChangeWorkspaceMode,
 }: {
   model: Model
   session: SessionControl
@@ -125,6 +134,8 @@ export function Header({
   evolutionCount: number
   evolutionOpen: boolean
   onToggleEvolution: () => void
+  workspaceMode?: WorkspaceMode
+  onChangeWorkspaceMode?: (mode: WorkspaceMode) => void
 }) {
   const { multi, setMulti, measuring, changeTool, filter, setFilter } = selection
   const input = useRef<HTMLInputElement>(null)
@@ -223,6 +234,15 @@ export function Header({
           <span>命令</span>
           <kbd>⌘K</kbd>
         </button>
+        {onChangeWorkspaceMode && (
+          <SegmentedPill
+            options={workspaceModes}
+            ariaLabel="工作区模式"
+            className="actions accent"
+            value={workspaceMode}
+            onChange={(v) => onChangeWorkspaceMode(v)}
+          />
+        )}
       </div>
 
       <div className="topbar-center">

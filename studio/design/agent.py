@@ -122,6 +122,12 @@ def run_design(
                 + json.dumps(context["issues"][:30], ensure_ascii=False)
                 + "\n"
             )
+        if context.get("dmu_context"):
+            intro += (
+                "\n当前 DMU 数字样机工作区上下文（用户正处于该算例/工况/姿态下提问或要求优化；可用 easycad dmu study/run/sensor/rule/compare 操作并在保持设计锁定约束下自动复验）："
+                + json.dumps(context["dmu_context"], ensure_ascii=False)
+                + "\n"
+            )
         if context.get("flexible_parts") or context.get("exempt_overlaps"):
             intro += (
                 "\n用户已确认的柔性件/预期过盈豁免（无需按硬碰撞消除，建模可对应标记 role='flexible' 或 allow_interference_with）："

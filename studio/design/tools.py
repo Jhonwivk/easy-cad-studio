@@ -157,8 +157,8 @@ TOOL_SPECS: dict[str, dict] = {
         "example": "easycad sim wheel_rate.py",
     },
     "dmu": {
-        "summary": "执行工业级 DMU 核验（雅可比 DOF/死点诊断、零漏报扫掠与二分撞停、纯 B-Rep 自动配副、DFA 拆装通道、Exudyn 动力学载荷），结果同步写入工作台 DMU 面板。",
-        "usage": "easycad dmu (--diagnose | --verify [--joint N] [--min-gap MM] [--max-step S] [--coupled i,j [--grid 9]] [--find-stop] [--envelope] | --infer | --disassembly [--part KEY] | --dynamics --joint N [--rpm 60] [--torque 500] [--gravity 0,0,-9806.65])",
+        "summary": "执行工业级 DMU 数字样机分析：支持一键核验 (--diagnose/--verify/--infer [--probe]/--disassembly/--dynamics) 与算例级全生命周期管理 (mechanism/study/sensor/rule/run/compare/envelope/report/tool-access)，结果同步写入 DMU 工作区。",
+        "usage": "easycad dmu (--diagnose | --verify [...] | --infer [--probe] | mechanism | study (list|show|create|update) [...] | sensor add [...] | rule add [...] | run --study ID [--precision fast|standard|exact] [--mode hard_stop|full_path|extrema_search] | compare --base RUN_A --target RUN_B | envelope --run ID --parts a,b [--level L3] [--offset 15] [--mount-keepout] | report --run ID | tool-access --part KEY --origin x,y,z --axis dx,dy,dz)",
         "args": {
             "--diagnose": "秒级运行解析雅可比 SVD 自由度、过约束、闭链残差与死点诊断",
             "--verify": "执行 Coal 凹网格粗筛 + Lipschitz 自适应防漏检扫掠与二分精确撞停",
@@ -169,13 +169,21 @@ TOOL_SPECS: dict[str, dict] = {
             "--grid": "可选；组合工况每个运动副的采样数（3~41，默认 9）",
             "--find-stop": "开启二分法精确物理撞停搜索",
             "--envelope": "生成运动件全行程扫掠参考包络网格",
-            "--infer": "基于纯 B-Rep 几何接触图推断外部 STEP 的候选配合关系",
+            "--infer": "基于纯 B-Rep 几何接触图推断外部 STEP 的候选配合关系（加 --probe 追加正反向运动链微动核验）",
+            "--probe": "配合 --infer 使用：对候选运动副做正反双向运动链微动与限位边界验证（绝不因单向碰撞误判固定）",
             "--disassembly": "执行 DFA 无碰撞拆装抽离通道核验",
-            "--part": "可选；仅核验指定零件的拆装通道",
+            "--part": "可选；仅核验指定零件的拆装通道或工具可达性目标件",
             "--dynamics": "运行 Exudyn 多体动力学计算驱动扭矩与轴承支反力",
             "--rpm": "可选；稳态转速 (RPM)",
             "--torque": "可选；外加负载扭矩 (N·mm)",
             "--gravity": "可选；重力加速度向量 mm/s²，默认 0,0,-9806.65",
+            "study": "算例管理：study list | study show --study ID | study create [--name N] [--file study.json] | study update --study ID --file patch.json",
+            "sensor": "动态测量传感器：sensor add --study ID --kind KIND --name NAME [--part-a A] [--part-b B] [--expr EXPR]",
+            "rule": "工程规则库：rule add --study ID --kind KIND --name NAME [--code CLR-01] [--part-a A --part-b B] [--min 5.0] [--max 35.0]",
+            "run": "执行不可变算例记录：run --study ID [--precision fast|standard|exact] [--mode hard_stop|full_path|extrema_search] [--incremental]",
+            "compare": "跨版本/跨算例复验对比（含锁定硬点与行程防作弊审计）：compare --base RUN_1 --target RUN_2",
+            "envelope": "三级安全运动包络（L3 导出标准 STEP 并可挂载为设计禁入区）：envelope --run RUN_ID --parts a,b [--level L1|L2|L3] [--offset 15] [--mount-keepout]",
+            "tool-access": "扳手扇区/套筒操作空间可达性核查：tool-access --part KEY --origin x,y,z --axis dx,dy,dz [--tool wrench_sector|socket]",
         },
         "units": "角度 deg，位移/间隙 mm，体积 mm³，力 N，力矩 N·mm，功率 W",
         "output": "diagnosis / sweeps / inferred / disassembly / dynamics 结构化真值证据",
@@ -386,6 +394,9 @@ def parse_args(argv):
             "--find-stop",
             "--envelope",
             "--infer",
+            "--probe",
+            "--incremental",
+            "--mount-keepout",
             "--disassembly",
             "--dynamics",
         ):
@@ -2036,6 +2047,7 @@ class ToolSession:
         diagnose: bool = False,
         verify: bool = False,
         infer: bool = False,
+        probe: bool = False,
         disassembly: bool = False,
         dynamics: bool = False,
         joint: int | None = None,
@@ -2068,7 +2080,12 @@ class ToolSession:
         out = Path(self._scratch.name) / f"dmu-{uuid4().hex[:10]}"
 
         if infer:
-            res = SandboxRunner().run("", out, self.stop, inspection=(files, {"targets": [], "dmu": {"mode": "infer"}}))
+            res = SandboxRunner().run(
+                "",
+                out,
+                self.stop,
+                inspection=(files, {"targets": [], "dmu": {"mode": "infer", "probe": bool(probe), "parts_meta": report.get("parts") or []}}),
+            )
             return {"revision": ident, "inferred": res}
 
         grav_vec = (0.0, 0.0, -9806.65)
@@ -2153,6 +2170,305 @@ class ToolSession:
                 }
             )
         return {"revision": ident, **res}
+
+    def dmu_workspace_cmd(self, targets: list[str], params: dict) -> dict:
+        """Full AI tool bridge for DMU Workspace: mechanism, study, sensor, rule, run, compare, envelope, report & tool-access."""
+        import shutil as _shutil
+
+        from studio.dmu.compare import compare_runs
+        from studio.dmu.engine import reevaluate_run_rules_and_sensors
+        from studio.dmu.frames import reconstruct_full_poses_from_cache
+        from studio.dmu.models import DmuRule, DmuSensor, DmuStudy
+        from studio.dmu.recognition import build_mechanism_graph
+        from studio.dmu.studies import (
+            build_default_study,
+            evaluate_run_validity,
+            list_runs,
+            list_studies,
+            load_run_record,
+            load_study,
+            run_folder,
+            save_run_record,
+            save_study,
+            summarize_run,
+            update_study,
+        )
+
+        sub = str(targets[0]).strip().lower()
+        act = str(targets[1]).strip().lower() if len(targets) > 1 else "list"
+        project_id = str(self.context.get("project_id") or "cli_default")
+        ident, report = self._active_revision(auto_build=True)
+
+        if sub == "mechanism":
+            return {"revision": ident, "project_id": project_id, "mechanism": build_mechanism_graph(report)}
+
+        if sub == "study":
+            if act == "list":
+                studies = list_studies(self.root, project_id, auto_create_report=report, locked=self.context.get("locked") or [])
+                runs = list_runs(self.root, project_id, current_version=ident, current_report=report)
+                return {
+                    "revision": ident,
+                    "studies": [s.model_dump(mode="json") for s in studies],
+                    "runs": [summarize_run(r) for r in runs],
+                }
+            if act == "show":
+                sid = str(params.get("study") or (targets[2] if len(targets) > 2 else "")).strip()
+                st = load_study(self.root, project_id, sid)
+                if st is None:
+                    raise ValueError(f"找不到算例: {sid}")
+                runs = list_runs(self.root, project_id, study_id=sid, current_version=ident, current_report=report)
+                return {"revision": ident, "study": st.model_dump(mode="json"), "runs": [summarize_run(r) for r in runs]}
+            if act == "create":
+                st = build_default_study(project_id, report, locked=self.context.get("locked") or [])
+                if params.get("name"):
+                    st.name = str(params["name"])[:120]
+                if params.get("precision") in ("fast", "standard", "exact"):
+                    st.precision = params["precision"]
+                if params.get("mode") in ("hard_stop", "full_path", "extrema_search"):
+                    st.analysis_mode = params["mode"]
+                if params.get("file"):
+                    fpath = (self.work / str(params["file"])).resolve()
+                    if not fpath.is_relative_to(self.work.resolve()) or not fpath.is_file():
+                        raise ValueError(f"找不到算例 JSON 文件: {params['file']}")
+                    custom = json.loads(fpath.read_text(encoding="utf-8"))
+                    st = DmuStudy.model_validate({**st.model_dump(mode="json"), **custom, "id": st.id, "project_id": project_id})
+                save_study(self.root, st)
+                return {"revision": ident, "study": st.model_dump(mode="json")}
+            if act == "update":
+                sid = str(params.get("study") or "").strip()
+                if not sid:
+                    raise ValueError("study update 需要 --study ID")
+                patch: dict = {}
+                if params.get("file"):
+                    fpath = (self.work / str(params["file"])).resolve()
+                    if not fpath.is_relative_to(self.work.resolve()) or not fpath.is_file():
+                        raise ValueError(f"找不到更新 JSON 文件: {params['file']}")
+                    patch.update(json.loads(fpath.read_text(encoding="utf-8")))
+                for k_flag, k_field in (("name", "name"), ("precision", "precision"), ("mode", "analysis_mode")):
+                    if k_flag in params:
+                        patch[k_field] = params[k_flag]
+                updated = update_study(self.root, project_id, sid, patch)
+                return {"revision": ident, "study": updated.model_dump(mode="json")}
+            raise ValueError(f"未知 study 操作: {act}")
+
+        if sub == "sensor":
+            sid = str(params.get("study") or "").strip()
+            st = load_study(self.root, project_id, sid)
+            if st is None:
+                raise ValueError(f"找不到算例: {sid}")
+            if act == "list":
+                return {"study_id": sid, "sensors": [s.model_dump(mode="json") for s in st.sensors]}
+            new_s = DmuSensor(
+                id=str(params.get("id") or f"sens_{uuid4().hex[:6]}"),
+                name=str(params.get("name") or params.get("kind") or "测量传感器"),
+                kind=str(params.get("kind") or "point_distance"),  # type: ignore[arg-type]
+                part_a=params.get("part-a"),
+                part_b=params.get("part-b"),
+                expression=params.get("expr"),
+                unit=str(params.get("unit") or ("deg" if "angle" in str(params.get("kind")) or "rotation" in str(params.get("kind")) else "mm")),
+            )
+            sensors_list = [s.model_dump(mode="json") for s in st.sensors if s.id != new_s.id] + [new_s.model_dump(mode="json")]
+            updated = update_study(self.root, project_id, sid, {"sensors": sensors_list})
+            return {"study_id": sid, "sensor": new_s.model_dump(mode="json"), "study_revision": updated.study_revision}
+
+        if sub == "rule":
+            sid = str(params.get("study") or "").strip()
+            st = load_study(self.root, project_id, sid)
+            if st is None:
+                raise ValueError(f"找不到算例: {sid}")
+            if act == "list":
+                return {"study_id": sid, "rules": [r.model_dump(mode="json") for r in st.rules]}
+            new_r = DmuRule(
+                id=str(params.get("id") or f"rule_{uuid4().hex[:6]}"),
+                code=str(params.get("code") or f"R-{len(st.rules) + 1:03d}"),
+                name=str(params.get("name") or "工程规则"),
+                kind=str(params.get("kind") or "min_clearance"),  # type: ignore[arg-type]
+                scope=str(params.get("scope") or ("pair" if params.get("part-a") and params.get("part-b") else "global")),  # type: ignore[arg-type]
+                part_a=params.get("part-a"),
+                part_b=params.get("part-b"),
+                sensor_id=params.get("sensor"),
+                min_val=float(params["min"]) if "min" in params else None,
+                max_val=float(params["max"]) if "max" in params else None,
+                unit=str(params.get("unit") or "mm"),
+            )
+            rules_list = [r.model_dump(mode="json") for r in st.rules if r.id != new_r.id] + [new_r.model_dump(mode="json")]
+            updated = update_study(self.root, project_id, sid, {"rules": rules_list})
+            return {"study_id": sid, "rule": new_r.model_dump(mode="json"), "rule_revision": updated.rule_revision}
+
+        if sub == "run":
+            studies = list_studies(self.root, project_id, auto_create_report=report, locked=self.context.get("locked") or [])
+            sid = str(params.get("study") or (studies[0].id if studies else "")).strip()
+            st = load_study(self.root, project_id, sid)
+            if st is None:
+                raise ValueError("找不到待执行的算例")
+            if params.get("precision") in ("fast", "standard", "exact") or params.get("mode") in ("hard_stop", "full_path", "extrema_search"):
+                patch_r = {}
+                if params.get("precision"):
+                    patch_r["precision"] = params["precision"]
+                if params.get("mode"):
+                    patch_r["analysis_mode"] = params["mode"]
+                st = update_study(self.root, project_id, sid, patch_r)
+
+            existing_runs = list_runs(self.root, project_id)
+            seq_num = len(existing_runs) + 1
+            run_id = f"run_{seq_num:03d}_{uuid4().hex[:6]}"
+            seq_label = f"Run_{seq_num:03d}"
+            target_dir = run_folder(self.root, project_id, run_id)
+
+            if params.get("incremental", True):
+                prev_for_study = [r for r in existing_runs if r.get("study_id") == st.id]
+                if prev_for_study:
+                    v_st, _ = evaluate_run_validity(prev_for_study[0], st, ident, report)
+                    if v_st == "partially_stale":
+                        prev_dir = run_folder(self.root, project_id, str(prev_for_study[0]["id"]))
+                        if prev_dir.is_dir():
+                            inc_doc = reevaluate_run_rules_and_sensors(
+                                new_run_id=run_id,
+                                seq_label=seq_label,
+                                source_run_doc=prev_for_study[0],
+                                source_run_dir=prev_dir,
+                                new_run_dir=target_dir,
+                                study=st,
+                                version_id=ident,
+                                report=report,
+                                project_name=str(self.context.get("name") or "EasyCAD 工程"),
+                            )
+                            save_run_record(self.root, project_id, inc_doc)
+                            return {"revision": ident, "run": inc_doc}
+
+            parts = [p for p in report.get("parts") or [] if p.get("role", "solid") in ("solid", "flexible")]
+            geo = _geometry_dir(self.root, ident)
+            files = {p["key"]: geo / f"p-{p['key']}.brep" for p in parts}
+            base_report = self._load_report(self.base_revision) if self.base_revision else None
+            out = Path(self._scratch.name) / f"studyrun-{uuid4().hex[:8]}"
+            dmu_spec = {
+                "mode": "study_run",
+                "run_id": run_id,
+                "seq_label": seq_label,
+                "project_id": project_id,
+                "project_name": str(self.context.get("name") or "EasyCAD 工程"),
+                "version_id": ident,
+                "report": report,
+                "study": st.model_dump(mode="json"),
+                "baseline_report": base_report,
+                "locked_fingerprints": self.context.get("locked_fingerprints") or {},
+                "flexible_parts": self.context.get("flexible_parts") or [],
+                "exempt_overlaps": self.context.get("exempt_overlaps") or [],
+            }
+            run_doc = SandboxRunner().run("", out, self.stop, inspection=(files, {"targets": [], "dmu": dmu_spec}))
+            target_dir.mkdir(parents=True, exist_ok=True)
+            geo_out = out / "geometry"
+            if geo_out.is_dir():
+                for child in geo_out.iterdir():
+                    if child.is_file() and child.name not in ("report.json", "state.json"):
+                        _shutil.copy2(child, target_dir / child.name)
+            save_run_record(self.root, project_id, run_doc)
+            self.progress(
+                thinking_entry={
+                    "id": self._next_step_id("think-study"),
+                    "title": f"执行 DMU 算例 ({seq_label})",
+                    "text": f"{st.name} · 工程判定: {run_doc.get('engineering_status')} · 问题 {len(run_doc.get('issues') or [])} 项",
+                    "active": False,
+                    "group_key": "dmu",
+                }
+            )
+            return {"revision": ident, "run": run_doc}
+
+        if sub == "compare":
+            base_id = str(params.get("base") or "").strip()
+            target_id = str(params.get("target") or "").strip()
+            b_doc = load_run_record(self.root, project_id, base_id)
+            t_doc = load_run_record(self.root, project_id, target_id)
+            if b_doc is None or t_doc is None:
+                raise ValueError("compare 需要有效的 --base RUN_A 与 --target RUN_B")
+            b_ver = (b_doc.get("snapshot") or {}).get("model_version_id")
+            t_ver = (t_doc.get("snapshot") or {}).get("model_version_id")
+            b_rep = self._load_report(b_ver) if b_ver else None
+            t_rep = self._load_report(t_ver) if t_ver else None
+            return {"comparison": compare_runs(b_doc, t_doc, base_report=b_rep, target_report=t_rep)}
+
+        if sub == "envelope":
+            run_id = str(params.get("run") or "").strip()
+            run_doc = load_run_record(self.root, project_id, run_id)
+            if run_doc is None:
+                raise ValueError(f"找不到计算记录: {run_id}")
+            raw_parts_arg = str(params.get("parts") or "").strip()
+            src_parts = [k.strip() for k in raw_parts_arg.split(",") if k.strip()]
+            if not src_parts:
+                raise ValueError("envelope 需要 --parts k1,k2")
+            rdir = run_folder(self.root, project_id, run_id)
+            cases = run_doc.get("cases") or []
+            cid = str(params.get("case") or (cases[0]["case_id"] if cases else ""))
+            posed_frames = reconstruct_full_poses_from_cache(rdir, cid)
+            serial_frames = [
+                {"header": hdr, "poses": {k: [float(x) for x in mat.reshape(-1)] for k, mat in poses.items()}}
+                for hdr, poses in posed_frames
+            ]
+            parts = [p for p in report.get("parts") or [] if p.get("role", "solid") in ("solid", "flexible")]
+            geo = _geometry_dir(self.root, ident)
+            files = {p["key"]: geo / f"p-{p['key']}.brep" for p in parts}
+            out = Path(self._scratch.name) / f"env-{uuid4().hex[:8]}"
+            snap = run_doc.get("snapshot") or {}
+            dmu_spec = {
+                "mode": "envelope_gen",
+                "run_id": run_id,
+                "study_id": run_doc.get("study_id") or "",
+                "case_id": cid,
+                "level": str(params.get("level") or "L3").upper(),
+                "source_parts": src_parts,
+                "posed_frames": serial_frames,
+                "safety_margin_mm": float(params.get("offset", 0.0)),
+                "precision": snap.get("precision") or "standard",
+                "source_version_id": ident,
+                "source_geometry_hash": snap.get("geometry_hash") or "",
+                "parts_meta": report.get("parts") or [],
+            }
+            res = SandboxRunner().run("", out, self.stop, inspection=(files, {"targets": [], "dmu": dmu_spec}))
+            geo_out = out / "geometry"
+            if geo_out.is_dir():
+                for child in geo_out.iterdir():
+                    if child.is_file() and child.name not in ("report.json", "state.json"):
+                        _shutil.copy2(child, rdir / child.name)
+                        if child.suffix == ".step":
+                            _shutil.copy2(child, self.work / child.name)
+            env_doc = {**res["envelope"], "neighbor_clearances": res.get("neighbor_clearances") or []}
+            run_doc.setdefault("envelopes", []).append(env_doc)
+            save_run_record(self.root, project_id, run_doc)
+            return {"revision": ident, "envelope": env_doc}
+
+        if sub == "report":
+            run_id = str(params.get("run") or "").strip()
+            run_doc = load_run_record(self.root, project_id, run_id)
+            if run_doc is None:
+                raise ValueError(f"找不到计算记录: {run_id}")
+            rdir = run_folder(self.root, project_id, run_id)
+            for fname in (run_doc.get("report_files") or {}).values():
+                if (rdir / fname).is_file():
+                    _shutil.copy2(rdir / fname, self.work / fname)
+            return {"run_id": run_id, "report_files": run_doc.get("report_files"), "counts": run_doc.get("counts")}
+
+        if sub == "tool-access":
+            t_part = str(params.get("part") or "").strip()
+            orig_toks = [float(x) for x in str(params.get("origin") or "0,0,0").split(",")]
+            ax_toks = [float(x) for x in str(params.get("axis") or "0,0,1").split(",")]
+            parts = [p for p in report.get("parts") or [] if p.get("role", "solid") in ("solid", "flexible")]
+            geo = _geometry_dir(self.root, ident)
+            files = {p["key"]: geo / f"p-{p['key']}.brep" for p in parts}
+            out = Path(self._scratch.name) / f"tool-{uuid4().hex[:8]}"
+            dmu_spec = {
+                "mode": "tool_access",
+                "target_part": t_part,
+                "origin": orig_toks,
+                "axis": ax_toks,
+                "tool_kind": str(params.get("tool") or "wrench_sector"),
+                "head_radius_mm": float(params.get("radius", 14.0)),
+                "tool_length_mm": float(params.get("length", 95.0)),
+                "sweep_deg": float(params.get("sweep-deg", 60.0)),
+            }
+            res = SandboxRunner().run("", out, self.stop, inspection=(files, {"targets": [], "dmu": dmu_spec}))
+            return {"revision": ident, "tool_access": res}
+
+        raise ValueError(f"未知 dmu 子命令: {sub}")
 
     def sim(self, *, script: str) -> dict:
         import shutil
@@ -2320,12 +2636,26 @@ class ToolSession:
         if cmd == "bom":
             return {"ok": True, **self.bom()}
         if cmd == "dmu":
+            targets = params.get("targets") or []
+            if targets and str(targets[0]).strip().lower() in (
+                "mechanism",
+                "study",
+                "sensor",
+                "rule",
+                "run",
+                "compare",
+                "envelope",
+                "report",
+                "tool-access",
+            ):
+                return {"ok": True, **self.dmu_workspace_cmd(targets, params)}
             return {
                 "ok": True,
                 **self.dmu(
                     diagnose=bool(params.get("diagnose", False)),
                     verify=bool(params.get("verify", False)),
                     infer=bool(params.get("infer", False)),
+                    probe=bool(params.get("probe", False)),
                     disassembly=bool(params.get("disassembly", False)),
                     dynamics=bool(params.get("dynamics", False)),
                     joint=int(params["joint"]) if "joint" in params else None,
