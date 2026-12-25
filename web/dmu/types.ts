@@ -469,8 +469,18 @@ export interface DmuRunDetail extends DmuRunSummary {
   } | null
   dynamics?: Array<{
     joint: number
+    kind?: string
+    label?: string
+    unit?: string
+    peak_torque_nm?: number
     peak_torque_nmm?: number
+    peak_torque_at?: number
+    peak_force_n?: number
+    peak_force_at?: number
+    peak_bearing_force_n?: number
+    peak_bearing_at?: number
     peak_reaction_force_n?: number
+    peak_power_w?: number
     confidence_level?: string
     error?: string
   }>

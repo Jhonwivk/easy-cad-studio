@@ -550,3 +550,51 @@ def test_compare_runs_audits_case_range_shrink_and_reports_use_part_labels() -> 
     assert "主转动副=-69.32°" in html_doc
     assert "part1" not in html_doc
     assert "part8" not in html_doc
+
+
+def test_default_study_disambiguates_duplicate_joint_labels_and_coal_static_clash() -> None:
+    """Duplicate recognized joint labels get unique J-prefixed case names, and coal_metas accelerates static clash."""
+    from build123d import Box, Location
+
+    from studio.checks.swept_dmu import build_coal_bvhs
+    from studio.dmu.engine import compute_static_clash_matrix
+    from studio.dmu.studies import build_default_study
+
+    report = {
+        "parts": [
+            {"key": "base", "label": "机架"},
+            {"key": "arm1", "label": "工位1曲柄"},
+            {"key": "arm2", "label": "工位2曲柄"},
+        ],
+        "assembly": {
+            "grounded": ["base"],
+            "joints": [
+                {"a": "base", "b": "arm1", "kind": "revolute", "label": "转动副 (同轴+端面)", "limits": [-90, 90]},
+                {"a": "base", "b": "arm2", "kind": "revolute", "label": "转动副 (同轴+端面)", "limits": [-90, 90]},
+            ],
+        },
+    }
+    st = build_default_study("proj_dup", report)
+    case_names = [c.name for c in st.cases if c.kind == "single_sweep"]
+    assert len(case_names) == 2
+    assert case_names[0] != case_names[1]
+    assert "J0·转动副" in case_names[0]
+    assert "J1·转动副" in case_names[1]
+
+    # Verify coal_metas broadphase static clash catches real overlap, touch, and clear pairs accurately
+    shapes = {
+        "a": Box(20, 20, 20),
+        "b": Box(20, 20, 20).moved(Location((15, 0, 0))),  # 5mm overlap
+        "c": Box(20, 20, 20).moved(Location((35, 0, 0))),  # touching b at X=25
+        "d": Box(20, 20, 20).moved(Location((120, 0, 0))),  # clear
+    }
+    cm = build_coal_bvhs({k: v.wrapped for k, v in shapes.items()})
+    sc = compute_static_clash_matrix(
+        shapes,
+        {"parts": [{"key": k, "label": k} for k in shapes]},
+        st,
+        coal_metas=cm,
+    )
+    assert any({c["a"], c["b"]} == {"a", "b"} for c in sc["hard_clashes"])
+    assert any({t["a"], t["b"]} == {"b", "c"} for t in sc["touches"])
+    assert not any("d" in (c["a"], c["b"]) for c in sc["hard_clashes"] + sc["touches"])

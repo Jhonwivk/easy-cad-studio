@@ -379,6 +379,7 @@ def run_swept_dmu(
     *,
     limits_override: tuple[float, float] | None = None,
     min_gap_mm: float = 0.0,
+    min_step: float | None = None,
     max_step: float | None = None,
     find_stop: bool = True,
     envelope: bool = False,
@@ -526,7 +527,7 @@ def run_swept_dmu(
     eps_safe = 0.02  # mm Lipschitz safety floor
     exact_dist_threshold = MESH_SAFETY_MARGIN + max(0.35, min_gap_mm)
     span = max(1e-6, hi - lo)
-    dq_min = 0.25 if unit == "deg" else 0.05
+    dq_min = float(min_step) if (min_step is not None and float(min_step) > 0) else (0.25 if unit == "deg" else 0.05)
     if max_step is not None and float(max_step) > 0:
         dq_max = max(dq_min, float(max_step))
     else:

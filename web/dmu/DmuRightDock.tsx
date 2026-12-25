@@ -703,7 +703,19 @@ export function DmuRightDock({
                 <div className="dmu-grid-2">
                   <label className="dmu-field">
                     <span>测量类型</span>
-                    <select value={senKind} onChange={(e) => setSenKind(e.target.value as SensorKind)}>
+                    <select
+                      value={senKind}
+                      onChange={(e) => {
+                        const nextKind = e.target.value as SensorKind
+                        setSenKind(nextKind)
+                        const defaultNames = new Set(['最小动态间隙', ...Object.values(SENSOR_KIND_LABELS)])
+                        if (inspectorTarget.kind === 'sensor' && inspectorTarget.id === '__new__' && defaultNames.has(senName)) {
+                          setSenName(SENSOR_KIND_LABELS[nextKind] || senName)
+                        }
+                        if (nextKind === 'axis_angle' || nextKind === 'relative_rotation') setSenUnit('deg')
+                        else if (nextKind !== 'expression') setSenUnit('mm')
+                      }}
+                    >
                       {Object.entries(SENSOR_KIND_LABELS).map(([k, lbl]) => (
                         <option key={k} value={k}>
                           {lbl}
@@ -1190,7 +1202,8 @@ export function DmuRightDock({
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                           <strong>
-                            [{iss.rule_code}] {iss.parts.map(partLabel).join(' ↔ ')}
+                            [{iss.rule_code || (iss.kind === 'unsolved_case' ? 'KIN-UNSOLVED' : 'DMU')}]{' '}
+                            {iss.parts.length ? iss.parts.map(partLabel).join(' ↔ ') : '运动学未闭合姿态'}
                           </strong>
                         </div>
                         <small>{formatPartText(iss.summary)}</small>
@@ -1283,6 +1296,34 @@ export function DmuRightDock({
                           : `锁死零件：${runDetail.disassembly.trapped_parts.map(partLabel).join('、')}`}
                       </span>
                     </div>
+                  </div>
+                )}
+
+                {/* L1 Quasi-Static Dynamics summary */}
+                {!!runDetail.dynamics?.length && (
+                  <div className="dmu-sec" data-dmu-dynamics-section="">
+                    <div className="dmu-sec-head">
+                      <span>L1 准静态载荷估算 ({runDetail.dynamics.length})</span>
+                    </div>
+                    {runDetail.dynamics.map((dyn, idx) => (
+                      <div key={`${dyn.joint}-${idx}`} className={'dmu-event-item ' + (dyn.error ? 'warning' : 'info')}>
+                        <strong>
+                          J{dyn.joint} · {dyn.label ? dyn.label.replace(/\s*[（(].*$/, '') : '驱动副'}
+                        </strong>
+                        {dyn.error ? (
+                          <small>未收敛：{dyn.error}</small>
+                        ) : (
+                          <small>
+                            {dyn.kind === 'slider'
+                              ? `峰值推力 ${Math.abs(dyn.peak_force_n ?? 0).toFixed(2)} N @ ${dyn.peak_force_at ?? 0} mm`
+                              : `峰值力矩 ${Math.abs(dyn.peak_torque_nm ?? (dyn.peak_torque_nmm ?? 0) * 1e-3).toFixed(3)} N·m @ ${dyn.peak_torque_at ?? 0}°`}
+                            {dyn.peak_bearing_force_n != null || dyn.peak_reaction_force_n != null
+                              ? ` · 支反力 ${(dyn.peak_bearing_force_n ?? dyn.peak_reaction_force_n ?? 0).toFixed(2)} N`
+                              : ''}
+                          </small>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 )}
 

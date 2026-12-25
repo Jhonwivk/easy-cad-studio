@@ -253,6 +253,27 @@ def build_default_study(project_id: str, report: dict | None, *, locked: list[st
     if not drv_indices and joints:
         drv_indices = [i for i, j in enumerate(joints) if j.get("kind") in ("revolute", "slider")]
 
+    part_labels = {
+        str(p["key"]): str(p.get("label") or p["key"])
+        for p in ((report or {}).get("parts") or [])
+        if isinstance(p, dict) and p.get("key")
+    }
+    grounded_set = set(assembly.get("grounded") or [])
+    raw_labels = [str(joints[idx].get("label") or f"运动副 #{idx}") for idx in drv_indices[:6]]
+    dup_labels = {lbl for lbl in raw_labels if raw_labels.count(lbl) > 1}
+
+    def _display_joint_label(idx: int) -> str:
+        j = joints[idx]
+        lbl = str(j.get("label") or f"运动副 #{idx}")
+        if lbl not in dup_labels:
+            return lbl
+        base = lbl.split("(")[0].split("（")[0].strip() or lbl
+        mover = j.get("b") if j.get("b") not in grounded_set else j.get("a")
+        m_lbl = part_labels.get(str(mover or ""), "")
+        if m_lbl and len(m_lbl) <= 18:
+            return f"J{idx}·{base}({m_lbl})"
+        return f"J{idx}·{base}"
+
     drivers: list[DmuDriverSpec] = []
     cases: list[DmuLoadCase] = []
     for idx in drv_indices[:6]:
@@ -260,12 +281,12 @@ def build_default_study(project_id: str, report: dict | None, *, locked: list[st
         unit = "deg" if j.get("kind") == "revolute" else "mm"
         lim = j.get("limits") or ((-90.0, 90.0) if unit == "deg" else (-25.0, 25.0))
         lo, hi = float(lim[0]), float(lim[1])
-        lbl = str(j.get("label") or f"运动副 #{idx}")
+        lbl = _display_joint_label(idx)
         drivers.append(DmuDriverSpec(joint=idx, label=lbl, range=(lo, hi), law="linear", steps=37))
         cases.append(
             DmuLoadCase(
                 id=f"case_j{idx}",
-                name=f"{lbl} 全行程扫掠 ({lo:g}~{hi:g}{ '°' if unit == 'deg' else 'mm' })",
+                name=f"{lbl} 全行程扫掠 ({lo:g}~{hi:g}{'°' if unit == 'deg' else 'mm'})",
                 kind="single_sweep",
                 drivers=[idx],
                 ranges={str(idx): (lo, hi)},
@@ -280,7 +301,7 @@ def build_default_study(project_id: str, report: dict | None, *, locked: list[st
         cases.append(
             DmuLoadCase(
                 id=f"case_grid_{d0}_{d1}",
-                name=f"组合工况：{j0.get('label') or f'#{d0}'} × {j1.get('label') or f'#{d1}'}",
+                name=f"组合工况：{_display_joint_label(d0)} × {_display_joint_label(d1)}",
                 kind="multi_grid",
                 drivers=[d0, d1],
                 ranges={str(d0): (float(l0[0]), float(l0[1])), str(d1): (float(l1[0]), float(l1[1]))},

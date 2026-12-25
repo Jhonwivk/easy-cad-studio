@@ -271,6 +271,7 @@ main.dmu-mode.dmu-deck-collapsed .selectionBar {
   background: var(--base);
   user-select: none;
   flex-shrink: 0;
+  display: block;
 }
 .dmu-schematic-legend {
   display: flex;

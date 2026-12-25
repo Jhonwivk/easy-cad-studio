@@ -64,11 +64,18 @@ export function formatDriverPose(
   if (!entries.length) return '零位'
   return entries
     .map(([k, v], idx) => {
-      const lbl = labels?.[idx] || `J${k}`
+      const rawLbl = labels?.[idx] || `J${k}`
+      const lbl = rawLbl.length > 12 ? rawLbl.replace(/\s*[（(].*$/, '').trim() || rawLbl : rawLbl
       const u = units?.[idx] === 'mm' ? ' mm' : '°'
       return `${lbl}=${Number(v).toFixed(2)}${u}`
     })
     .join(' · ')
+}
+
+export function pickDefaultCaseId(cases?: DmuCaseResult[] | null): string {
+  if (!cases?.length) return ''
+  const firstSolved = cases.find((c) => (c.solved_count ?? 0) > 0)
+  return (firstSolved || cases[0]).case_id || ''
 }
 
 export function classifyClearanceLevel(
@@ -206,14 +213,17 @@ export function useDmuWorkspace({
         if (nextRunId && res.latest_run && res.latest_run.id === nextRunId) {
           setRunDetail(res.latest_run)
           setActiveCaseId((prev) => {
-            if (prev && res.latest_run?.cases?.some((c) => c.case_id === prev)) return prev
-            return res.latest_run?.cases?.[0]?.case_id || ''
+            const matched = res.latest_run?.cases?.find((c) => c.case_id === prev)
+            if (matched && ((matched.solved_count ?? 0) > 0 || !res.latest_run?.cases?.some((c) => (c.solved_count ?? 0) > 0))) {
+              return prev
+            }
+            return pickDefaultCaseId(res.latest_run?.cases)
           })
         } else if (nextRunId) {
           const dqs = new URLSearchParams({ project, run_id: nextRunId, ...(version ? { version } : {}) })
           const det = await json<{ ok: boolean; run: DmuRunDetail }>(`/api/dmu/runs/detail?${dqs.toString()}`)
           setRunDetail(det.run)
-          setActiveCaseId(det.run.cases?.[0]?.case_id || '')
+          setActiveCaseId(pickDefaultCaseId(det.run.cases))
         } else {
           setRunDetail(null)
           setActiveCaseId('')
@@ -323,7 +333,7 @@ export function useDmuWorkspace({
         const qs = new URLSearchParams({ project, run_id: runId, ...(version ? { version } : {}) })
         const res = await json<{ ok: boolean; run: DmuRunDetail }>(`/api/dmu/runs/detail?${qs.toString()}`)
         setRunDetail(res.run)
-        const nextCid = res.run.cases?.[0]?.case_id || ''
+        const nextCid = pickDefaultCaseId(res.run.cases)
         setActiveCaseId(nextCid)
         setActiveFrameIndex(0)
         setSelectedIssue(null)
@@ -466,7 +476,7 @@ export function useDmuWorkspace({
         } else {
           setRunDetail(run)
           setSelectedRunId(run.id)
-          setActiveCaseId(run.cases?.[0]?.case_id || '')
+          setActiveCaseId(pickDefaultCaseId(run.cases))
           setActiveFrameIndex(0)
           setRightTab('results')
           fetchedChunksRef.current.clear()

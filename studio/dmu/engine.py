@@ -54,6 +54,7 @@ def compute_static_clash_matrix(
     flexible_parts: list[str] | None = None,
     exempt_overlaps: list[dict[str, Any]] | None = None,
     mesh_out_dir: Path | None = None,
+    coal_metas: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Classify all static part pairs into 4 engineering classes: hard_clash, expected_press_fit, touch, tight_clearance."""
     keys = sorted(shapes.keys())
@@ -73,6 +74,8 @@ def compute_static_clash_matrix(
             allow_map[tuple(sorted((str(ex["a"]), str(ex["b"]))))] = str(ex.get("reason") or ex.get("kind") or "工程师确认豁免")
 
     clash_meta = {k: _prepare_clash_meta(shapes[k]) for k in keys}
+    raw_shapes = {k: (shapes[k].wrapped if hasattr(shapes[k], "wrapped") else shapes[k]) for k in keys}
+    eye4 = np.eye(4, dtype=np.float64)
     hard_clashes: list[dict[str, Any]] = []
     press_fits: list[dict[str, Any]] = []
     touches: list[dict[str, Any]] = []
@@ -99,7 +102,21 @@ def compute_static_clash_matrix(
             if (dx * dx + dy * dy + dz * dz) ** 0.5 > req_gap + 0.05:
                 continue
 
-        need_dist = req_gap > 0.0 or not ba.IsOut(bb)
+        # Fast Coal BVH triangle-mesh broadphase (eliminates O(N^2) OCCT BRepExtrema hangs on 200+ part assemblies)
+        cd: float | None = None
+        if coal_metas is not None and a in coal_metas and b in coal_metas:
+            cd = float(coal_pair_distance(coal_metas[a], eye4, coal_metas[b], eye4))
+            if cd > max(MESH_SAFETY_MARGIN, req_gap + MESH_SAFETY_MARGIN):
+                continue
+            if req_gap <= 0.0:
+                vol_exact, _ = _exact_boolean_overlap(raw_shapes[a], raw_shapes[b])
+                if vol_exact <= VOLUME_EPS:
+                    if cd <= 0.05:
+                        touches.append({"a": a, "b": b, "category": "touch", "distance_mm": round(max(0.0, cd), 6)})
+                        matrix_cells.append({"a": a, "b": b, "kind": "touch", "value": 0.0, "unit": "mm"})
+                    continue
+
+        need_dist = req_gap > 0.0
         pair_res = inspect_pair(
             shapes,
             a,
@@ -204,18 +221,24 @@ def _run_single_sweep_case(
         if drv_spec and drv_spec.range:
             lim_override = (float(drv_spec.range[0]), float(drv_spec.range[1]))
 
-    # Map precision tier -> maximum allowed step size
+    # Map precision tier -> (min_step, max_step) so `fast` preview stays fast even on tight-tolerance running fits,
+    # `standard` balances adaptive refinement, and `exact` keeps full zero-FN Lipschitz resolution.
     span = abs((lim_override[1] - lim_override[0]) if lim_override else 180.0)
     if study.precision == "fast":
         max_step = max(1.0, span / 18.0)
+        min_step: float | None = max_step
     elif study.precision == "exact":
         max_step = 1.0 if unit == "deg" else 0.4
+        min_step = None
     else:
         max_step = min(6.0 if unit == "deg" else 2.0, max(0.5, span / 36.0))
+        min_step = max(0.5 if unit == "deg" else 0.1, min(1.5 if unit == "deg" else 0.3, span / 120.0))
 
     drv_spec = next((d for d in study.drivers if d.joint == drv_idx), None)
     if drv_spec and drv_spec.max_step:
         max_step = min(max_step, float(drv_spec.max_step))
+        if min_step is not None:
+            min_step = min(min_step, max_step)
 
     sw = run_swept_dmu(
         shapes,
@@ -223,6 +246,7 @@ def _run_single_sweep_case(
         drv_idx,
         limits_override=lim_override,
         min_gap_mm=max_pair_rule_gap,
+        min_step=min_step,
         max_step=max_step,
         find_stop=True,
         envelope=False,
@@ -871,6 +895,7 @@ def execute_study_run(
             flexible_parts=flexible_parts,
             exempt_overlaps=exempt_overlaps,
             mesh_out_dir=run_dir,
+            coal_metas=coal_metas,
         )
         if study.include_static_clash
         else None
@@ -1124,7 +1149,7 @@ def reevaluate_run_rules_and_sensors(
             )
 
     static_clash = (
-        compute_static_clash_matrix(shapes, report, study, mesh_out_dir=new_run_dir)
+        compute_static_clash_matrix(shapes, report, study, mesh_out_dir=new_run_dir, coal_metas=coal_metas)
         if (shapes and study.include_static_clash)
         else source_run_doc.get("static_clash")
     )

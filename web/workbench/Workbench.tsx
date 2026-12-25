@@ -1572,6 +1572,7 @@ export function Workbench() {
         {/* Floating Resizable Left Dock (Design Tree OR DMU 4-Tab Dock) */}
         {tree && workspaceMode === 'dmu' && (
           <DmuLeftDock
+            project={state?.active || ''}
             dmu={dmuWs}
             leftW={leftW}
             setLeftW={setLeftW}

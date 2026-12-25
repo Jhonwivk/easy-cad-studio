@@ -271,6 +271,17 @@ test('useDmuWorkspace pure helpers format poses, classify clearances, and build 
     '../shared/types': { json: async () => ({}) },
   })
   assert.equal(mod.formatDriverPose({ '0': 27.5 }, ['主摆臂'], ['deg']), '主摆臂=27.50°')
+  assert.equal(
+    mod.formatDriverPose({ '43': -90 }, ['转动副 (同轴端面配合，待确认是否锁死)'], ['deg']),
+    '转动副=-90.00°',
+  )
+  assert.equal(
+    mod.pickDefaultCaseId([
+      { case_id: 'c_fail', solved_count: 0, samples_count: 0 },
+      { case_id: 'c_ok', solved_count: 19, samples_count: 19 },
+    ]),
+    'c_ok',
+  )
   assert.equal(mod.classifyClearanceLevel(false, false, 5), 'unsolved')
   assert.equal(mod.classifyClearanceLevel(true, true, 0), 'clash')
   assert.equal(mod.classifyClearanceLevel(true, false, 1.2), 'warn')
@@ -355,10 +366,30 @@ test('DmuLeftDock renders mechanism, 2D SVG schematic, and study analysis tabs c
   assert.match(schemHtml, /摆臂/)
 
   const analysisHtml = renderToStaticMarkup(
-    React.createElement(DmuLeftDock, { ...baseProps, dmu: makeFixtureDmuControl({ leftTab: 'analysis' }) }),
+    React.createElement(DmuLeftDock, {
+      ...baseProps,
+      project: 'p1',
+      dmu: makeFixtureDmuControl({
+        leftTab: 'analysis',
+        runDetail: {
+          ...makeFixtureDmuControl().runDetail,
+          envelopes: [
+            {
+              id: 'env_l3_1',
+              level: 'L3',
+              source_parts: ['arm'],
+              safety_margin_mm: 2,
+              step_file: 'env_l3_1.step',
+              mesh_file: 'env_l3_1.json',
+            },
+          ],
+        },
+      }),
+    }),
   )
   assert.match(analysisHtml, /CLR-001/)
   assert.match(analysisHtml, /计算历史 \(2\)/)
+  assert.match(analysisHtml, /env_l3_1\.step/)
 })
 
 test('DmuRightDock renders telemetry, issues, guardrail alert, and persistent AI context bar', async () => {
@@ -370,7 +401,35 @@ test('DmuRightDock renders telemetry, issues, guardrail alert, and persistent AI
   const html = renderToStaticMarkup(
     React.createElement(DmuRightDock, {
       project: 'p1',
-      dmu: makeFixtureDmuControl({ rightTab: 'results' }),
+      dmu: makeFixtureDmuControl({
+        rightTab: 'results',
+        runDetail: {
+          ...makeFixtureDmuControl().runDetail,
+          issues: [
+            ...makeFixtureDmuControl().runDetail.issues,
+            {
+              id: 'iss_unsolved',
+              kind: 'unsolved_case',
+              severity: 'warning',
+              rule_code: '',
+              parts: [],
+              summary: '工况存在未闭合姿态',
+              at_pose: {},
+            },
+          ],
+          dynamics: [
+            {
+              joint: 43,
+              kind: 'revolute',
+              label: '转动副 (同轴端面)',
+              peak_torque_nm: 0.238,
+              peak_torque_at: -45,
+              peak_bearing_force_n: 5.56,
+              confidence_level: 'quasi_static_L1',
+            },
+          ],
+        },
+      }),
       parts: [
         { key: 'base', label: '底座', color: '#888', box: [0, 0, 0, 10, 10, 10], role: 'solid' },
         { key: 'arm', label: '摆臂', color: '#888', box: [0, 0, 0, 10, 10, 10], role: 'solid' },
@@ -388,6 +447,10 @@ test('DmuRightDock renders telemetry, issues, guardrail alert, and persistent AI
   )
   assert.match(html, /data-dmu-results-tab=""/)
   assert.match(html, /交给 AI 修复/)
+  assert.match(html, /KIN-UNSOLVED/)
+  assert.match(html, /data-dmu-dynamics-section=""/)
+  assert.match(html, /0\.238 N·m/)
+  assert.match(html, /5\.56 N/)
   assert.match(html, /data-dmu-guardrail-alert=""/)
   assert.match(html, /驱动副 #0 行程范围被缩小/)
   assert.match(html, /data-dmu-ai-context=""/)

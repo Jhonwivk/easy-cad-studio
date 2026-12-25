@@ -6,6 +6,7 @@ import {
   Box,
   Boxes,
   ChevronsLeft,
+  Download,
   Eye,
   EyeOff,
   GitBranch,
@@ -42,6 +43,7 @@ const JOINT_KIND_LABELS: Record<string, string> = {
 }
 
 export function DmuLeftDock({
+  project = '',
   dmu,
   leftW,
   setLeftW,
@@ -62,6 +64,7 @@ export function DmuLeftDock({
   onAiInferRelations,
   onUpdateJointKind,
 }: {
+  project?: string
   dmu: DmuWorkspaceControl
   leftW: number
   setLeftW: (next: number) => void
@@ -156,19 +159,27 @@ export function DmuLeftDock({
       layers.set(d, list)
     }
     const sortedDepths = Array.from(layers.keys()).sort((a, b) => a - b)
-    const maxCols = Math.max(1, ...sortedDepths.map((d) => layers.get(d)!.length))
-    const pillW = maxCols >= 3 ? 88 : maxCols === 2 ? 104 : 136
-    const W = Math.max(236, maxCols * (pillW + 14) + 16)
-    const rowStep = sortedDepths.length <= 2 ? 116 : sortedDepths.length <= 4 ? 76 : 60
-    const padY = sortedDepths.length <= 2 ? 90 : 30
-    const H = Math.max(296, (Math.max(1, sortedDepths.length) - 1) * rowStep + padY * 2)
-
-    sortedDepths.forEach((d, layerIdx) => {
+    // Wrap wide parallel layers (>2 nodes) into clean 2-column visual rows so SVG stays 1:1 legible inside the dock
+    const MAX_PER_ROW = 2
+    const visualRows: Array<typeof groups> = []
+    for (const d of sortedDepths) {
       const row = layers.get(d)!
+      for (let i = 0; i < row.length; i += MAX_PER_ROW) {
+        visualRows.push(row.slice(i, i + MAX_PER_ROW))
+      }
+    }
+    const maxCols = Math.max(1, ...visualRows.map((r) => r.length))
+    const pillW = maxCols >= 2 ? 104 : 142
+    const W = 236
+    const rowStep = visualRows.length <= 2 ? 116 : visualRows.length <= 4 ? 74 : 56
+    const padY = visualRows.length <= 2 ? 90 : 28
+    const H = Math.max(296, (Math.max(1, visualRows.length) - 1) * rowStep + padY * 2)
+
+    visualRows.forEach((row, rowIdx) => {
       const y =
-        sortedDepths.length === 1
+        visualRows.length === 1
           ? H / 2
-          : H - padY - (layerIdx / Math.max(1, sortedDepths.length - 1)) * (H - padY * 2)
+          : H - padY - (rowIdx / Math.max(1, visualRows.length - 1)) * (H - padY * 2)
       row.forEach((g, colIdx) => {
         const x = ((colIdx + 0.5) / row.length) * W
         coords.set(g.id, { x, y })
@@ -703,7 +714,7 @@ export function DmuLeftDock({
                         <button
                           type="button"
                           className="dmu-row-main"
-                          style={{ textAlign: 'left' }}
+                          style={{ textAlign: 'left', justifyContent: 'flex-start' }}
                           onClick={() => openInspector({ kind: 'sensor', id: s.id })}
                         >
                           {s.name}
@@ -769,6 +780,10 @@ export function DmuLeftDock({
                   </div>
                   {(runDetail?.envelopes || []).map((env) => {
                     const shown = visibleEnvelopeIds.includes(env.id)
+                    const stepHref =
+                      project && runDetail?.id && env.step_file
+                        ? `/api/dmu/runs/artifact/${encodeURIComponent(project)}/${encodeURIComponent(runDetail.id)}/${encodeURIComponent(env.step_file)}`
+                        : null
                     return (
                       <div key={env.id} className="dmu-row">
                         <button
@@ -782,6 +797,18 @@ export function DmuLeftDock({
                           {env.level} · {env.source_parts.map(partLabel).join('+')}
                         </span>
                         <span className="dmu-row-sub">+{env.safety_margin_mm}mm</span>
+                        {stepHref && (
+                          <a
+                            href={stepHref}
+                            download={env.step_file || 'envelope.step'}
+                            title="导出 L3 运动包络 STEP 实体"
+                            className="dmu-btn outlined"
+                            style={{ height: 20, padding: '0 5px', fontSize: 10, textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+                          >
+                            <Download style={{ width: 10, height: 10 }} />
+                            STEP
+                          </a>
+                        )}
                       </div>
                     )
                   })}
