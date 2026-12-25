@@ -268,12 +268,15 @@ header.topbar {
 .brand-trigger {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 6px;
   height: 28px;
   padding: 0 7px 0 5px;
   border-radius: var(--r-md);
-  min-width: 0;
-  max-width: 280px;
+  min-width: 96px;
+  max-width: 240px;
+  overflow: hidden;
+  flex: 0 1 auto;
 }
 .brand-name {
   font-size: 12px;

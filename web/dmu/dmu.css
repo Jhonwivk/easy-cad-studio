@@ -8,6 +8,30 @@ main.dmu-mode .assistant-dock {
   top: 102px;
 }
 
+main.dmu-mode .view-cube {
+  bottom: 266px;
+}
+
+main.dmu-mode.dmu-deck-collapsed .view-cube {
+  bottom: 80px;
+}
+
+main.dmu-mode .canvas .axis {
+  bottom: 264px;
+}
+
+main.dmu-mode.dmu-deck-collapsed .canvas .axis {
+  bottom: 78px;
+}
+
+main.dmu-mode .selectionBar {
+  bottom: 266px;
+}
+
+main.dmu-mode.dmu-deck-collapsed .selectionBar {
+  bottom: 80px;
+}
+
 /* Top Professional DMU Command Bar (Ribbon) */
 .dmu-cmdbar {
   position: absolute;
@@ -49,7 +73,7 @@ main.dmu-mode .assistant-dock {
   color: var(--ink);
   font-size: 11.5px;
   font-weight: 500;
-  max-width: 196px;
+  max-width: 152px;
 }
 .dmu-btn {
   height: 26px;
@@ -266,16 +290,23 @@ main.dmu-mode .assistant-dock {
   flex-direction: column;
   gap: 3px;
   font-size: 11.5px;
+  min-width: 0;
 }
 .dmu-field > span {
   color: var(--muted);
   font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .dmu-field input[type='text'],
 .dmu-field input[type='number'],
 .dmu-field select,
 .dmu-field textarea {
   height: 27px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 0 7px;
   border-radius: var(--r-sm);
   border: 1px solid var(--rule-strong);

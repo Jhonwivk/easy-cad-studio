@@ -21,7 +21,7 @@
 }
 
 /* Responsive adaptations while preserving full-bleed 3D stage */
-@media (max-width: 1320px) {
+@media (max-width: 1520px) {
   header.topbar .tool span,
   header.topbar .styles button span,
   header.topbar .cmd-trigger span {

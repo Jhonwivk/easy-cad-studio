@@ -322,7 +322,7 @@ test('DmuLeftDock renders mechanism, 2D SVG schematic, and study analysis tabs c
     leftW: 260,
     setLeftW: () => {},
     resetLeftW: () => {},
-    partLabel: (k) => k,
+    partLabel: (k) => (k === 'base' ? '底座' : k === 'arm' ? '摆臂' : k),
     assemblyTreeNode: React.createElement('div', null, 'tree'),
     hiddenCount: 0,
     priorActive: false,
@@ -401,7 +401,7 @@ test('DmuBottomDeck renders timeline, XY chart, 2D heatmap grid, and cases matri
   const chartHtml = renderToStaticMarkup(
     React.createElement(DmuBottomDeck, {
       dmu: makeFixtureDmuControl({ bottomTab: 'charts' }),
-      partLabel: (k) => k,
+      partLabel: (k) => (k === 'base' ? '底座' : k === 'arm' ? '摆臂' : k),
     }),
   )
   assert.match(chartHtml, /dmu-chart-svg/)
@@ -417,7 +417,7 @@ test('DmuBottomDeck renders timeline, XY chart, 2D heatmap grid, and cases matri
           driver_labels: ['轮跳', '转向'],
         },
       }),
-      partLabel: (k) => k,
+      partLabel: (k) => (k === 'base' ? '底座' : k === 'arm' ? '摆臂' : k),
     }),
   )
   assert.match(hmHtml, /data-dmu-heatmap-panel=""/)
@@ -427,7 +427,7 @@ test('DmuBottomDeck renders timeline, XY chart, 2D heatmap grid, and cases matri
   const casesHtml = renderToStaticMarkup(
     React.createElement(DmuBottomDeck, {
       dmu: makeFixtureDmuControl({ bottomTab: 'cases' }),
-      partLabel: (k) => k,
+      partLabel: (k) => (k === 'base' ? '底座' : k === 'arm' ? '摆臂' : k),
     }),
   )
   assert.match(casesHtml, /data-dmu-cases-table=""/)

@@ -416,6 +416,18 @@ def list_studies(
         default_st = build_default_study(project_id, auto_create_report, locked=locked)
         save_study(root, default_st)
         items.append(default_st)
+    elif items and auto_create_report is not None:
+        asm_joints = ((auto_create_report.get("assembly") or {}).get("joints") or [])
+        has_movable = any(j.get("kind") in ("revolute", "slider") for j in asm_joints)
+        if has_movable and any(not st.drivers and not st.cases for st in items):
+            template = build_default_study(project_id, auto_create_report, locked=locked)
+            if template.drivers or template.cases:
+                for st in items:
+                    if not st.drivers and not st.cases:
+                        st.drivers = template.drivers
+                        st.cases = template.cases
+                        st.study_revision += 1
+                        save_study(root, st)
     items.sort(key=lambda s: s.created_at)
     return items
 

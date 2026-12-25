@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   Square,
   Wrench,
+  X,
 } from 'lucide-react'
 import {
   ENGINEERING_LABELS,
@@ -20,7 +21,7 @@ import {
   type AnalysisMode,
   type PrecisionTier,
 } from './types'
-import { formatDriverPose, type DmuWorkspaceControl } from './useDmuWorkspace'
+import type { DmuWorkspaceControl } from './useDmuWorkspace'
 
 export function DmuCommandBar({
   project,
@@ -39,10 +40,8 @@ export function DmuCommandBar({
     selectedRunId,
     runDetail,
     mechanism,
-    activeCase,
     activeFrameIndex,
     frameCount,
-    currentFrame,
     executing,
     loading,
   } = dmu
@@ -266,11 +265,17 @@ export function DmuCommandBar({
         <Activity style={{ width: 12, height: 12, color: 'var(--accent)' }} />
         <span>
           DOF {mechanism?.diagnosis?.dof ?? '—'}
-          {frameCount > 0 &&
-            ` · F${activeFrameIndex + 1}/${frameCount} · ${formatDriverPose(currentFrame?.drivers, activeCase?.driver_labels, activeCase?.units)}`}
+          {frameCount > 0 && ` · F${activeFrameIndex + 1}/${frameCount}`}
         </span>
-        <button type="button" className="dmu-btn outlined" onClick={onExitDmu}>
-          返回设计
+        <button
+          type="button"
+          className="dmu-btn outlined"
+          title="退出 DMU 返回设计模式"
+          aria-label="返回设计"
+          style={{ padding: '0 6px' }}
+          onClick={onExitDmu}
+        >
+          <X style={{ width: 12, height: 12 }} />
         </button>
       </div>
     </section>

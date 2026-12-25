@@ -142,6 +142,11 @@ export function useDmuWorkspace({
   onError: (msg: string) => void
   onNotice: (msg: string) => void
 }) {
+  const onErrorRef = useRef(onError)
+  const onNoticeRef = useRef(onNotice)
+  onErrorRef.current = onError
+  onNoticeRef.current = onNotice
+
   const [loading, setLoading] = useState(false)
   const [executing, setExecuting] = useState(false)
   const [mechanism, setMechanism] = useState<MechanismGraphData | null>(null)
@@ -213,12 +218,12 @@ export function useDmuWorkspace({
           setActiveCaseId('')
         }
       } catch (e) {
-        onError((e as Error).message || '加载 DMU 工作区失败')
+        onErrorRef.current((e as Error).message || '加载 DMU 工作区失败')
       } finally {
         setLoading(false)
       }
     },
-    [project, version, onError],
+    [project, version],
   )
 
   useEffect(() => {
@@ -312,10 +317,10 @@ export function useDmuWorkspace({
         setActiveFrameIndex(0)
         setSelectedIssue(null)
       } catch (e) {
-        onError((e as Error).message || '读取计算记录失败')
+        onErrorRef.current((e as Error).message || '读取计算记录失败')
       }
     },
-    [project, version, onError],
+    [project, version],
   )
 
   const selectCase = useCallback((caseId: string, frameIndex = 0) => {
@@ -345,14 +350,14 @@ export function useDmuWorkspace({
         setSelectedStudyId(res.study.id)
         setInspectorTarget({ kind: 'study' })
         setRightTab('properties')
-        onNotice(`已新建算例「${res.study.name}」`)
+        onNoticeRef.current(`已新建算例「${res.study.name}」`)
         return res.study
       } catch (e) {
-        onError((e as Error).message || '新建算例失败')
+        onErrorRef.current((e as Error).message || '新建算例失败')
         return null
       }
     },
-    [project, version, onError, onNotice],
+    [project, version],
   )
 
   const updateStudy = useCallback(
@@ -368,11 +373,11 @@ export function useDmuWorkspace({
         void refresh(selectedRunId || undefined)
         return res.study
       } catch (e) {
-        onError((e as Error).message || '更新算例配置失败')
+        onErrorRef.current((e as Error).message || '更新算例配置失败')
         return null
       }
     },
-    [project, refresh, selectedRunId, onError],
+    [project, refresh, selectedRunId],
   )
 
   const duplicateStudy = useCallback(
@@ -386,14 +391,14 @@ export function useDmuWorkspace({
         })
         setStudies((prev) => [res.study, ...prev])
         setSelectedStudyId(res.study.id)
-        onNotice(`已复制算例「${res.study.name}」`)
+        onNoticeRef.current(`已复制算例「${res.study.name}」`)
         return res.study
       } catch (e) {
-        onError((e as Error).message || '复制算例失败')
+        onErrorRef.current((e as Error).message || '复制算例失败')
         return null
       }
     },
-    [project, onError, onNotice],
+    [project],
   )
 
   const deleteStudy = useCallback(
@@ -410,14 +415,14 @@ export function useDmuWorkspace({
           if (selectedStudyId === studyId) setSelectedStudyId(next[0]?.id || '')
           return next
         })
-        onNotice('已删除算例')
+        onNoticeRef.current('已删除算例')
         return true
       } catch (e) {
-        onError((e as Error).message || '删除算例失败')
+        onErrorRef.current((e as Error).message || '删除算例失败')
         return false
       }
     },
-    [project, selectedStudyId, onError, onNotice],
+    [project, selectedStudyId],
   )
 
   const executeStudy = useCallback(
@@ -438,7 +443,7 @@ export function useDmuWorkspace({
         })
         const run = res.run
         if (run.execution_status === 'cancelled') {
-          onNotice(`算例 ${run.seq_label} 已中止`)
+          onNoticeRef.current(`算例 ${run.seq_label} 已中止`)
         } else {
           setRunDetail(run)
           setSelectedRunId(run.id)
@@ -450,7 +455,7 @@ export function useDmuWorkspace({
           if (run.envelopes?.length) {
             setVisibleEnvelopeIds(run.envelopes.map((e) => e.id))
           }
-          onNotice(
+          onNoticeRef.current(
             run.reused_frames_from
               ? `${run.seq_label} 秒级重评完成（复用缓存帧）`
               : `${run.seq_label} 计算完成 · ${run.engineering_status === 'pass' ? '工程通过' : run.engineering_status === 'warning' ? '存在预警' : '检出问题'}`,
@@ -459,13 +464,13 @@ export function useDmuWorkspace({
         await refresh(run.id)
         return run
       } catch (e) {
-        onError((e as Error).message || '执行 DMU 算例失败')
+        onErrorRef.current((e as Error).message || '执行 DMU 算例失败')
         return null
       } finally {
         setExecuting(false)
       }
     },
-    [project, version, selectedStudy?.id, executing, refresh, onError, onNotice],
+    [project, version, selectedStudy?.id, executing, refresh],
   )
 
   const cancelExecution = useCallback(async () => {
@@ -476,11 +481,11 @@ export function useDmuWorkspace({
         headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
         body: JSON.stringify({ project, version }),
       })
-      onNotice('正在中止 DMU 算例计算…')
+      onNoticeRef.current('正在中止 DMU 算例计算…')
     } catch (e) {
-      onError((e as Error).message || '中止计算失败')
+      onErrorRef.current((e as Error).message || '中止计算失败')
     }
-  }, [project, version, onError, onNotice])
+  }, [project, version])
 
   const compareRunsAction = useCallback(
     async (baseRunId: string, targetRunId: string) => {
@@ -496,13 +501,13 @@ export function useDmuWorkspace({
         setRightTab('results')
         return res.comparison
       } catch (e) {
-        onError((e as Error).message || '跨 Run 对比失败')
+        onErrorRef.current((e as Error).message || '跨 Run 对比失败')
         return null
       } finally {
         setComparing(false)
       }
     },
-    [project, onError],
+    [project],
   )
 
   const generateEnvelope = useCallback(
@@ -531,16 +536,16 @@ export function useDmuWorkspace({
         )
         setVisibleEnvelopeIds((prev) => (prev.includes(res.envelope.id) ? prev : [...prev, res.envelope.id]))
         await refresh(runDetail.id)
-        onNotice(`已生成 ${res.envelope.level} 运动包络体${opts.mount_keepout ? '并挂载为防撞禁区' : ''}`)
+        onNoticeRef.current(`已生成 ${res.envelope.level} 运动包络体${opts.mount_keepout ? '并挂载为防撞禁区' : ''}`)
         return res.envelope
       } catch (e) {
-        onError((e as Error).message || '生成运动包络失败')
+        onErrorRef.current((e as Error).message || '生成运动包络失败')
         return null
       } finally {
         setGeneratingEnvelope(false)
       }
     },
-    [project, version, runDetail?.id, activeCase?.case_id, refresh, onError, onNotice],
+    [project, version, runDetail?.id, activeCase?.case_id, refresh],
   )
 
   const checkToolAccess = useCallback(
@@ -566,16 +571,16 @@ export function useDmuWorkspace({
           },
         )
         setToolAccessResult(res.result)
-        onNotice(res.result.accessible ? '工具空间可达（无障碍）' : `工具旋转受阻（${res.result.blockers.length} 件阻挡）`)
+        onNoticeRef.current(res.result.accessible ? '工具空间可达（无障碍）' : `工具旋转受阻（${res.result.blockers.length} 件阻挡）`)
         return res.result
       } catch (e) {
-        onError((e as Error).message || '工具空间可达性检查失败')
+        onErrorRef.current((e as Error).message || '工具空间可达性检查失败')
         return null
       } finally {
         setCheckingTool(false)
       }
     },
-    [project, version, onError, onNotice],
+    [project, version],
   )
 
   const toggleEnvelopeVisibility = useCallback((envId: string) => {

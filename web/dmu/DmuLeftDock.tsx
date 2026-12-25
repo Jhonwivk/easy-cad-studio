@@ -118,6 +118,8 @@ export function DmuLeftDock({
     groups.forEach((g, idx) => {
       if (groups.length === 1) {
         coords.set(g.id, { x: cx, y: cy })
+      } else if (groups.length === 2) {
+        coords.set(g.id, { x: cx, y: g.grounded ? 206 : 90 })
       } else if (g.grounded && idx === 0) {
         coords.set(g.id, { x: cx, y: H - 40 })
       } else {
@@ -425,8 +427,9 @@ export function DmuLeftDock({
                 viewBox={`0 0 ${schematicLayout.W} ${schematicLayout.H}`}
                 aria-label="机构运动拓扑简图"
               >
-                {/* Joint edges */}
+                {/* Joint edges (inter-group kinematic edges only; intra-group rigid members are already merged in nodes) */}
                 {(mechanism?.joints || []).map((j) => {
+                  if (j.group_a === j.group_b) return null
                   const p1 = schematicLayout.coords.get(j.group_a)
                   const p2 = schematicLayout.coords.get(j.group_b)
                   if (!p1 || !p2) return null
@@ -470,6 +473,8 @@ export function DmuLeftDock({
                 {(mechanism?.groups || []).map((g) => {
                   const pt = schematicLayout.coords.get(g.id)
                   if (!pt) return null
+                  const shortName = partLabel(g.representative_part || g.leader)
+                  const titleText = `${shortName.slice(0, 6)} (${g.member_count}件)`
                   return (
                     <g
                       key={g.id}
@@ -477,11 +482,11 @@ export function DmuLeftDock({
                       onClick={() => onFocusParts(g.members)}
                     >
                       <rect
-                        x={pt.x - 36}
-                        y={pt.y - 13}
-                        width={72}
-                        height={26}
-                        rx={g.grounded ? 3 : 13}
+                        x={pt.x - 56}
+                        y={pt.y - 14}
+                        width={112}
+                        height={28}
+                        rx={g.grounded ? 4 : 14}
                         fill={g.grounded ? 'rgba(16,185,129,0.16)' : 'rgba(59,130,246,0.16)'}
                         stroke={g.grounded ? '#10b981' : '#3b82f6'}
                         strokeWidth={1.5}
@@ -490,11 +495,11 @@ export function DmuLeftDock({
                         x={pt.x}
                         y={pt.y + 3.5}
                         textAnchor="middle"
-                        fontSize="9.5"
+                        fontSize="10"
                         fill="var(--ink, #eef1f6)"
                         fontWeight="600"
                       >
-                        {g.label.slice(0, 7)}
+                        {titleText}
                       </text>
                     </g>
                   )

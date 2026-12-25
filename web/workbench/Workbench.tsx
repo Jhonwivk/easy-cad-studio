@@ -1246,6 +1246,7 @@ export function Workbench() {
         className={
           theme +
           (workspaceMode === 'dmu' ? ' dmu-mode' : '') +
+          (workspaceMode === 'dmu' && dmuWs.bottomCollapsed ? ' dmu-deck-collapsed' : '') +
           (measuring ? ' measuring' : panel ? ' designing' : '')
         }
         onPointerDown={(e) => {

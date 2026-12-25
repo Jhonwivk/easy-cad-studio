@@ -235,6 +235,12 @@ export function DmuRightDock({
     }
   }, [inspectorTarget, selectedStudy?.id])
 
+  const formatPartText = (raw: string) =>
+    raw.replace(/\b([A-Za-z][A-Za-z0-9_-]{1,40})\b/g, (tok) => {
+      const matched = parts.find((p) => p.key === tok)
+      return matched ? matched.label : tok
+    })
+
   const parseVec3 = (raw: string, fallback: Point): Point => {
     const nums = raw.split(',').map((s) => Number(s.trim()))
     if (nums.length === 3 && nums.every((n) => Number.isFinite(n))) {
@@ -511,7 +517,23 @@ export function DmuRightDock({
                             ...others,
                             { joint: joint.index, label: joint.label, range: [lo, hi], steps: st },
                           ]
-                          void dmu.updateStudy(selectedStudy.id, { drivers: nextDrivers })
+                          const hasCase = selectedStudy.cases.some((c) => c.drivers.includes(joint.index))
+                          const nextCases = hasCase
+                            ? selectedStudy.cases
+                            : [
+                                ...selectedStudy.cases,
+                                {
+                                  id: `case_j${joint.index}`,
+                                  name: `${joint.label || `运动副 #${joint.index}`} 全行程扫掠 (${lo}~${hi}${joint.kind === 'revolute' ? '°' : 'mm'})`,
+                                  kind: 'single_sweep' as const,
+                                  drivers: [joint.index],
+                                  ranges: { [String(joint.index)]: [lo, hi] as [number, number] },
+                                  grid_steps: 7,
+                                  adaptive_refine: true,
+                                  enabled: true,
+                                },
+                              ]
+                          void dmu.updateStudy(selectedStudy.id, { drivers: nextDrivers, cases: nextCases })
                         }}
                       >
                         更新驱动行程
@@ -1120,7 +1142,7 @@ export function DmuRightDock({
                             [{iss.rule_code}] {iss.parts.map(partLabel).join(' ↔ ')}
                           </strong>
                         </div>
-                        <small>{iss.summary}</small>
+                        <small>{formatPartText(iss.summary)}</small>
                         <div style={{ display: 'flex', gap: 5, marginTop: 4 }}>
                           <button
                             type="button"
@@ -1165,7 +1187,7 @@ export function DmuRightDock({
                         <strong>
                           {ev.title} · F{ev.frame_index + 1}
                         </strong>
-                        <small>{ev.detail}</small>
+                        <small>{formatPartText(ev.detail)}</small>
                       </button>
                     ))}
                   </div>

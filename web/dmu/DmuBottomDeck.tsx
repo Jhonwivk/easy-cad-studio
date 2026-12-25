@@ -341,6 +341,7 @@ export function DmuBottomDeck({
           <select
             className="dmu-select"
             aria-label="切换工况"
+            style={{ maxWidth: 142 }}
             value={activeCase?.case_id || ''}
             onChange={(e) => selectCase(e.target.value, 0)}
           >
@@ -414,7 +415,18 @@ export function DmuBottomDeck({
         </div>
 
         {/* Live telemetry readout */}
-        <span className="dmu-row-sub" style={{ marginLeft: 'auto' }} data-dmu-frame-readout="">
+        <span
+          className="dmu-row-sub"
+          style={{
+            marginLeft: 'auto',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+            minWidth: 0,
+            flexShrink: 1,
+          }}
+          data-dmu-frame-readout=""
+        >
           {frameCount > 0 ? (
             <>
               F {activeFrameIndex + 1}/{frameCount} ·{' '}
@@ -429,7 +441,7 @@ export function DmuBottomDeck({
                 : ''}
             </>
           ) : (
-            '尚未运行算例（点击上方「运行算例」生成全行程计量帧）'
+            '待运行算例'
           )}
         </span>
       </div>

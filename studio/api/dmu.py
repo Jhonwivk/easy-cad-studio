@@ -332,6 +332,19 @@ def dmu_update_joint(req: DmuUpdateJointRequest):
             if prev_kind in ("revolute", "slider") and item.get("limits") is not None:
                 item["saved_limits"] = {**(item.get("saved_limits") or {}), prev_kind: list(item["limits"])}
             item["kind"] = req.kind
+            if prev_kind != req.kind:
+                kind_cn = {
+                    "rigid": "固定副",
+                    "revolute": "转动副",
+                    "slider": "移动副",
+                    "cylindrical": "圆柱副",
+                    "ball": "球面副",
+                    "planar": "平面副",
+                }
+                old_lbl = str(item.get("label") or "")
+                auto_prefixes = ("固定连接", "固定副", "转动副", "移动副", "圆柱副", "球面副", "平面副")
+                if not old_lbl or old_lbl.startswith(auto_prefixes):
+                    item["label"] = kind_cn.get(req.kind, req.kind)
             saved = (item.get("saved_limits") or {}).get(req.kind)
             if req.kind == "rigid":
                 item.pop("limits", None)
