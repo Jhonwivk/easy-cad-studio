@@ -277,21 +277,74 @@ export function DmuBottomDeck({
     }
   }, [activeSensor, spectrum, activeFrameIndex])
 
-  // Build 2D parameter grid for heatmap tab
+  // Build 2D parameter grid for heatmap tab (supports both canonical backend `heatmap.cells` and legacy `grid_cells`)
   const heatmapGrid = useMemo(() => {
-    const cells = activeCase?.grid_cells || []
-    if (!cells.length) return null
-    const dKeys = activeCase?.drivers.map(String) || []
+    const hm = activeCase?.heatmap
+    const hmCells = hm?.cells || []
+    const legacyCells = activeCase?.grid_cells || []
+    const dKeys = (hm?.drivers || activeCase?.drivers || []).map(String)
     if (dKeys.length < 2) return null
-    const rowVals = Array.from(new Set(cells.map((c) => c.drivers[dKeys[0]]))).sort((a, b) => a - b)
-    const colVals = Array.from(new Set(cells.map((c) => c.drivers[dKeys[1]]))).sort((a, b) => a - b)
-    const byCoord = new Map<string, (typeof cells)[number]>()
-    for (const c of cells) {
-      byCoord.set(`${c.drivers[dKeys[0]]}|${c.drivers[dKeys[1]]}`, c)
+
+    type UnifiedCell = {
+      frame_index: number
+      v0: number
+      v1: number
+      solved: boolean
+      has_collision: boolean
+      min_distance_mm?: number | null
+      min_pair?: [string, string] | null
+      overlap_mm3: number
     }
+
+    const normalized: UnifiedCell[] = []
+    if (hmCells.length > 0) {
+      for (const c of hmCells) {
+        if (!Array.isArray(c.values) || c.values.length < 2) continue
+        normalized.push({
+          frame_index: c.frame_index,
+          v0: Number(c.values[0]),
+          v1: Number(c.values[1]),
+          solved: c.solved,
+          has_collision: c.has_collision,
+          min_distance_mm: c.min_distance_mm,
+          min_pair: c.min_pair,
+          overlap_mm3: c.overlap_mm3,
+        })
+      }
+    } else if (legacyCells.length > 0) {
+      for (const c of legacyCells) {
+        normalized.push({
+          frame_index: c.frame_index,
+          v0: Number(c.drivers[dKeys[0]]),
+          v1: Number(c.drivers[dKeys[1]]),
+          solved: c.solved,
+          has_collision: c.has_collision,
+          min_distance_mm: c.min_distance_mm,
+          min_pair: c.min_pair,
+          overlap_mm3: c.overlap_mm3,
+        })
+      }
+    }
+    if (!normalized.length) return null
+
+    const rowVals = Array.from(new Set(normalized.map((c) => c.v0))).sort((a, b) => a - b)
+    const colVals = Array.from(new Set(normalized.map((c) => c.v1))).sort((a, b) => a - b)
+    const byCoord = new Map<string, UnifiedCell>()
+    for (const c of normalized) {
+      byCoord.set(`${c.v0}|${c.v1}`, c)
+    }
+    const rawL0 = hm?.labels?.[0] || activeCase?.driver_labels?.[0] || `J${dKeys[0]}`
+    const rawL1 = hm?.labels?.[1] || activeCase?.driver_labels?.[1] || `J${dKeys[1]}`
+    const baseL0 = rawL0.replace(/\s*[（(].*$/, '').trim() || rawL0
+    const baseL1 = rawL1.replace(/\s*[（(].*$/, '').trim() || rawL1
+    const sameLabel = baseL0 === baseL1
+    const u0 = (hm?.units?.[0] || activeCase?.units?.[0]) === 'mm' ? 'mm' : '°'
+    const u1 = (hm?.units?.[1] || activeCase?.units?.[1]) === 'mm' ? 'mm' : '°'
     return {
-      rowLabel: activeCase?.driver_labels?.[0] || `J${dKeys[0]}`,
-      colLabel: activeCase?.driver_labels?.[1] || `J${dKeys[1]}`,
+      rowLabel: sameLabel ? `J${dKeys[0]} · ${baseL0.slice(0, 10)}` : baseL0.slice(0, 12),
+      colLabel: sameLabel ? `J${dKeys[1]} · ${baseL1.slice(0, 10)}` : baseL1.slice(0, 12),
+      u0,
+      u1,
       rowVals,
       colVals,
       byCoord,
@@ -414,37 +467,43 @@ export function DmuBottomDeck({
           </select>
         </div>
 
-        {/* Live telemetry readout */}
+        {/* Compact frame counter on header */}
         <span
           className="dmu-row-sub"
-          style={{
-            marginLeft: 'auto',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap',
-            minWidth: 0,
-            flexShrink: 1,
-          }}
-          data-dmu-frame-readout=""
+          style={{ marginLeft: 'auto', flexShrink: 0 }}
+          data-dmu-frame-counter=""
         >
-          {frameCount > 0 ? (
-            <>
-              F {activeFrameIndex + 1}/{frameCount} ·{' '}
-              {formatDriverPose(currentFrame?.drivers, activeCase?.driver_labels, activeCase?.units)}
-              {currentFrame?.has_collision
-                ? ` · 干涉 ${currentFrame.overlap_mm3.toFixed(2)} mm³`
-                : currentFrame?.min_distance_mm != null
-                  ? ` · d_min=${currentFrame.min_distance_mm.toFixed(2)} mm`
-                  : ''}
-              {currentFrame?.min_pair
-                ? ` (${partLabel(currentFrame.min_pair[0])}↔${partLabel(currentFrame.min_pair[1])})`
-                : ''}
-            </>
-          ) : (
-            '待运行算例'
-          )}
+          {frameCount > 0 ? `F ${activeFrameIndex + 1}/${frameCount}` : '待运行算例'}
         </span>
       </div>
+
+      {/* Dedicated full-width live telemetry bar so current pose & clearance never truncate */}
+      {!bottomCollapsed && frameCount > 0 && (
+        <div className="dmu-telemetry-bar" data-dmu-frame-readout="">
+          <span className="dmu-telemetry-pose">
+            {formatDriverPose(currentFrame?.drivers, activeCase?.driver_labels, activeCase?.units)}
+          </span>
+          <span
+            className={
+              'dmu-telemetry-metric' +
+              (currentFrame?.has_collision ? ' clash' : currentFrame?.min_distance_mm != null && currentFrame.min_distance_mm < 1.0 ? ' warn' : ' safe')
+            }
+          >
+            {currentFrame?.has_collision
+              ? `干涉 ${currentFrame.overlap_mm3.toFixed(2)} mm³`
+              : currentFrame?.min_distance_mm != null
+                ? `d_min = ${currentFrame.min_distance_mm.toFixed(2)} mm`
+                : currentFrame?.solved === false
+                  ? '不可达姿态'
+                  : '安全'}
+          </span>
+          {currentFrame?.min_pair && (
+            <span className="dmu-telemetry-pair">
+              {partLabel(currentFrame.min_pair[0])} ↔ {partLabel(currentFrame.min_pair[1])}
+            </span>
+          )}
+        </div>
+      )}
 
       {!bottomCollapsed && (
         <div className="dmu-bottom-body">
@@ -545,15 +604,15 @@ export function DmuBottomDeck({
           {bottomTab === 'heatmap' && (
             <div className="dmu-heatmap-wrap" data-dmu-heatmap-panel="">
               {heatmapGrid ? (
-                <table className="dmu-table">
+                <table className="dmu-table" data-dmu-heatmap-grid="">
                   <thead>
                     <tr>
                       <th>
-                        {heatmapGrid.rowLabel} \ {heatmapGrid.colLabel}
+                        {heatmapGrid.rowLabel} ({heatmapGrid.u0}) \ {heatmapGrid.colLabel} ({heatmapGrid.u1})
                       </th>
                       {heatmapGrid.colVals.map((cv) => (
                         <th key={cv} style={{ textAlign: 'center' }}>
-                          {cv.toFixed(1)}
+                          {cv.toFixed(1)}{heatmapGrid.u1}
                         </th>
                       ))}
                     </tr>
@@ -561,16 +620,30 @@ export function DmuBottomDeck({
                   <tbody>
                     {heatmapGrid.rowVals.map((rv) => (
                       <tr key={rv}>
-                        <th style={{ position: 'static' }}>{rv.toFixed(1)}</th>
+                        <th style={{ position: 'static' }}>{rv.toFixed(1)}{heatmapGrid.u0}</th>
                         {heatmapGrid.colVals.map((cv) => {
                           const cell = heatmapGrid.byCoord.get(`${rv}|${cv}`)
                           if (!cell) return <td key={cv} className="dmu-hm-cell unsolved">—</td>
                           const lvl = classifyClearanceLevel(cell.solved, cell.has_collision, cell.min_distance_mm)
                           const isAct = cell.frame_index === activeFrameIndex
+                          const pairStr = cell.min_pair
+                            ? ` · ${partLabel(cell.min_pair[0])} ↔ ${partLabel(cell.min_pair[1])}`
+                            : ''
+                          const cellTitle = `${heatmapGrid.rowLabel}=${rv.toFixed(1)}${heatmapGrid.u0}, ${heatmapGrid.colLabel}=${cv.toFixed(1)}${heatmapGrid.u1} · ${
+                            !cell.solved
+                              ? '不可达'
+                              : cell.has_collision
+                                ? `干涉 ${cell.overlap_mm3.toFixed(2)} mm³`
+                                : cell.min_distance_mm != null
+                                  ? `d_min=${cell.min_distance_mm.toFixed(2)} mm`
+                                  : '安全'
+                          }${pairStr}`
                           return (
                             <td
                               key={cv}
                               className={`dmu-hm-cell ${lvl}${isAct ? ' active' : ''}`}
+                              data-heatmap-frame={cell.frame_index}
+                              title={cellTitle}
                               onClick={() => {
                                 setPlaying(false)
                                 seekFrame(cell.frame_index)

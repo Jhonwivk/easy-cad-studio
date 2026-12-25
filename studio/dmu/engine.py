@@ -1064,7 +1064,22 @@ def execute_study_run(
             "rules_passed": sum(1 for v in rule_verdicts if v.get("status") in ("pass", "exempt")),
         },
     }
-    report_files = export_all_report_artifacts(run_doc, run_dir, project_name=project_name)
+    part_labels = {
+        str(p["key"]): str(p.get("label") or p["key"])
+        for p in parts_meta
+        if isinstance(p, dict) and p.get("key")
+    }
+    joint_labels = {
+        str(idx): (str(j.get("label") or f"J{idx}"), "deg" if j.get("kind") == "revolute" else "mm")
+        for idx, j in enumerate(assembly.get("joints") or [])
+    }
+    report_files = export_all_report_artifacts(
+        run_doc,
+        run_dir,
+        project_name=project_name,
+        part_labels=part_labels,
+        joint_labels=joint_labels,
+    )
     run_doc["report_files"] = report_files
     return run_doc
 
@@ -1153,7 +1168,22 @@ def reevaluate_run_rules_and_sensors(
             "rules_passed": sum(1 for v in rule_verdicts if v.get("status") in ("pass", "exempt")),
         },
     }
-    new_doc["report_files"] = export_all_report_artifacts(new_doc, new_run_dir, project_name=project_name)
+    part_labels = {
+        str(p["key"]): str(p.get("label") or p["key"])
+        for p in parts_meta
+        if isinstance(p, dict) and p.get("key")
+    }
+    joint_labels = {
+        str(idx): (str(j.get("label") or f"J{idx}"), "deg" if j.get("kind") == "revolute" else "mm")
+        for idx, j in enumerate(((report.get("assembly") or {}).get("joints") or []))
+    }
+    new_doc["report_files"] = export_all_report_artifacts(
+        new_doc,
+        new_run_dir,
+        project_name=project_name,
+        part_labels=part_labels,
+        joint_labels=joint_labels,
+    )
     return new_doc
 
 

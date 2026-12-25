@@ -275,6 +275,25 @@ export interface DmuGridCell {
   overlap_mm3: number
 }
 
+export interface DmuHeatmapCell {
+  frame_index: number
+  values: number[]
+  solved: boolean
+  min_distance_mm?: number | null
+  min_pair?: [string, string] | null
+  has_collision: boolean
+  overlap_mm3: number
+}
+
+export interface DmuHeatmapPayload {
+  drivers: number[]
+  labels?: string[]
+  units?: string[]
+  axes?: number[][]
+  total_cells?: number
+  cells: DmuHeatmapCell[]
+}
+
 export interface DmuCaseResult {
   case_id: string
   name: string
@@ -298,6 +317,7 @@ export interface DmuCaseResult {
   events: DmuEventRecord[]
   spectrum?: DmuSpectrumFrame[]
   grid_cells?: DmuGridCell[]
+  heatmap?: DmuHeatmapPayload | null
   frame_cache?: {
     case_id: string
     frame_count: number

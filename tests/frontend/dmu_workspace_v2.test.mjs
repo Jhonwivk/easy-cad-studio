@@ -432,4 +432,40 @@ test('DmuBottomDeck renders timeline, XY chart, 2D heatmap grid, and cases matri
   )
   assert.match(casesHtml, /data-dmu-cases-table=""/)
   assert.match(casesHtml, /单轴轮跳/)
+
+  // Verify canonical backend `heatmap.cells` shape renders 2D parameter grid & disambiguates identical joint labels
+  const backendHmHtml = renderToStaticMarkup(
+    React.createElement(DmuBottomDeck, {
+      dmu: makeFixtureDmuControl({
+        bottomTab: 'heatmap',
+        activeCase: {
+          ...makeFixtureDmuControl().activeCase,
+          kind: 'multi_grid',
+          drivers: [9, 12],
+          driver_labels: ['转动副 (同轴+端面)', '转动副 (同轴+端面)'],
+          units: ['deg', 'deg'],
+          grid_cells: undefined,
+          heatmap: {
+            drivers: [9, 12],
+            labels: ['转动副 (同轴+端面)', '转动副 (同轴+端面)'],
+            units: ['deg', 'deg'],
+            cells: [
+              { frame_index: 0, values: [-45, -45], solved: true, has_collision: false, min_distance_mm: 7.9, overlap_mm3: 0 },
+              { frame_index: 1, values: [-45, 45], solved: true, has_collision: true, min_distance_mm: 0, overlap_mm3: 12.5 },
+              { frame_index: 2, values: [45, -45], solved: false, has_collision: false, min_distance_mm: null, overlap_mm3: 0 },
+              { frame_index: 3, values: [45, 45], solved: true, has_collision: false, min_distance_mm: 4.2, overlap_mm3: 0 },
+            ],
+          },
+        },
+      }),
+      partLabel: (k) => k,
+    }),
+  )
+  assert.match(backendHmHtml, /data-dmu-heatmap-grid=""/)
+  assert.match(backendHmHtml, /J9 · 转动副/)
+  assert.match(backendHmHtml, /J12 · 转动副/)
+  assert.match(backendHmHtml, /data-heatmap-frame="1"/)
+  assert.match(backendHmHtml, /dmu-hm-cell clash/)
+  assert.match(backendHmHtml, /dmu-hm-cell unsolved/)
+  assert.match(backendHmHtml, /data-dmu-frame-readout=""/)
 })

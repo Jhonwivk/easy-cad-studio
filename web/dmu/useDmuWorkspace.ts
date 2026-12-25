@@ -161,6 +161,7 @@ export function useDmuWorkspace({
   const [activeFrameIndex, setActiveFrameIndex] = useState(0)
   const [framesByCase, setFramesByCase] = useState<Record<string, Record<number, DmuSpectrumFrame>>>({})
   const fetchedChunksRef = useRef<Set<string>>(new Set())
+  const pendingStudySaveRef = useRef<Promise<unknown>>(Promise.resolve())
 
   const [playing, setPlaying] = useState(false)
   const [playSpeed, setPlaySpeed] = useState<number>(1)
@@ -225,6 +226,16 @@ export function useDmuWorkspace({
     },
     [project, version],
   )
+
+  useEffect(() => {
+    setInspectorTarget({ kind: 'study' })
+    setSelectedIssue(null)
+    setComparison(null)
+    setToolAccessResult(null)
+    setVisibleEnvelopeIds([])
+    setVisibleTrajectoryIds([])
+    setVisibleDfa(false)
+  }, [project])
 
   useEffect(() => {
     if (!enabled || !project) return
@@ -363,15 +374,21 @@ export function useDmuWorkspace({
   const updateStudy = useCallback(
     async (studyId: string, patch: Record<string, unknown>) => {
       if (!project || !studyId) return null
-      try {
-        const res = await json<{ ok: boolean; study: DmuStudy }>('/api/dmu/studies/update', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
-          body: JSON.stringify({ project, study_id: studyId, patch }),
+      const task = pendingStudySaveRef.current
+        .catch(() => null)
+        .then(async () => {
+          const res = await json<{ ok: boolean; study: DmuStudy }>('/api/dmu/studies/update', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },
+            body: JSON.stringify({ project, study_id: studyId, patch }),
+          })
+          setStudies((prev) => prev.map((s) => (s.id === studyId ? res.study : s)))
+          void refresh(selectedRunId || undefined)
+          return res.study
         })
-        setStudies((prev) => prev.map((s) => (s.id === studyId ? res.study : s)))
-        void refresh(selectedRunId || undefined)
-        return res.study
+      pendingStudySaveRef.current = task
+      try {
+        return await task
       } catch (e) {
         onErrorRef.current((e as Error).message || '更新算例配置失败')
         return null
@@ -431,6 +448,8 @@ export function useDmuWorkspace({
       setExecuting(true)
       setPlaying(false)
       try {
+        // Ensure any in-flight precision/mode/driver/case update finishes before execution reads the study
+        await pendingStudySaveRef.current.catch(() => null)
         const res = await json<{ ok: boolean; run: DmuRunDetail }>('/api/dmu/runs/execute', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-EasyCAD': '1' },

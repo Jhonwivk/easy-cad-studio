@@ -468,3 +468,85 @@ def test_unsolved_pose_never_passes_l3_brep_safety_envelope_and_tool_access(tmp_
     )
     assert tool_res["accessible"] is False
     assert any(b["part"] == "boss" for b in tool_res["blockers"])
+
+
+def test_compare_runs_audits_case_range_shrink_and_reports_use_part_labels() -> None:
+    """Anti-cheating guardrail catches per-case range shrinking & HTML report maps raw part keys to labels."""
+    from studio.dmu.compare import compare_runs
+    from studio.dmu.reports import render_html_report
+
+    base_run = {
+        "id": "run_001",
+        "seq_label": "Run_001",
+        "engineering_status": "fail",
+        "snapshot": {
+            "study_snapshot": {
+                "design_locks": {"lock_driver_limits": True, "lock_rules": True},
+                "drivers": [{"joint": 2, "range": [-90.0, 90.0]}],
+                "cases": [{"id": "case_j2", "name": "转动副扫掠", "enabled": True, "ranges": {"2": [-90.0, 90.0]}}],
+                "rules": [],
+            }
+        },
+        "issues": [{"kind": "dynamic_clash", "parts": ["part1", "part8"], "rule_code": "CLASH-001", "case_id": "case_j2"}],
+        "rule_verdicts": [],
+        "sensors_by_case": {},
+    }
+    cheated_case_run = {
+        "id": "run_002",
+        "seq_label": "Run_002",
+        "engineering_status": "pass",
+        "snapshot": {
+            "study_snapshot": {
+                "design_locks": {"lock_driver_limits": True, "lock_rules": True},
+                "drivers": [{"joint": 2, "range": [-90.0, 90.0]}],
+                "cases": [{"id": "case_j2", "name": "转动副扫掠", "enabled": True, "ranges": {"2": [-10.0, 10.0]}}],
+                "rules": [],
+            }
+        },
+        "issues": [],
+        "rule_verdicts": [],
+        "sensors_by_case": {},
+    }
+    cmp_res = compare_runs(base_run, cheated_case_run)
+    assert cmp_res["guardrail_clean"] is False
+    assert cmp_res["verdict"] == "guardrail_violated"
+    assert any(v["kind"] == "case_range_shrunk" for v in cmp_res["guardrail_violations"])
+
+    html_doc = render_html_report(
+        {
+            "id": "run_001",
+            "seq_label": "Run_001",
+            "study_name": "测试算例",
+            "execution_status": "completed",
+            "validity_status": "valid",
+            "engineering_status": "fail",
+            "counts": {"cases": 1, "solved_frames": 10, "unsolved_frames": 0},
+            "cases": [
+                {
+                    "case_id": "case_j2",
+                    "name": "转动副扫掠",
+                    "events": [
+                        {
+                            "case_id": "case_j2",
+                            "kind": "peak_overlap",
+                            "parts": ["part1", "part8"],
+                            "driver_values": {"2": -69.32277},
+                            "detail": "part1 ↔ part8 干涉",
+                        }
+                    ],
+                }
+            ],
+            "rule_verdicts": [
+                {"code": "CLASH-001", "name": "零干涉", "scope": "global", "status": "fail", "detail": "part1 与 part8 干涉"}
+            ],
+            "sensors_by_case": {},
+        },
+        project_name="摇臂夹具",
+        part_labels={"part1": "底板", "part8": "后端操作手柄"},
+        joint_labels={"2": ("主转动副", "deg")},
+    )
+    assert "底板" in html_doc
+    assert "后端操作手柄" in html_doc
+    assert "主转动副=-69.32°" in html_doc
+    assert "part1" not in html_doc
+    assert "part8" not in html_doc

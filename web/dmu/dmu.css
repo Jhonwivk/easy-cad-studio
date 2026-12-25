@@ -42,8 +42,8 @@ main.dmu-mode.dmu-deck-collapsed .selectionBar {
   z-index: 18;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 0 9px;
+  gap: 5px;
+  padding: 0 7px;
   border-radius: var(--r-lg);
   overflow-x: auto;
   scrollbar-width: none;
@@ -54,36 +54,36 @@ main.dmu-mode.dmu-deck-collapsed .selectionBar {
 .dmu-cmd-group {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3.5px;
   flex-shrink: 0;
 }
 .dmu-cmd-tag {
   font-size: 10.5px;
   font-weight: 600;
   color: var(--subtle);
-  padding: 0 3px;
+  padding: 0 2px;
   user-select: none;
 }
 .dmu-select {
   height: 26px;
-  padding: 0 7px;
+  padding: 0 6px;
   border-radius: var(--r-sm);
   border: 1px solid var(--rule-strong);
   background: var(--base);
   color: var(--ink);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
-  max-width: 152px;
+  max-width: 126px;
 }
 .dmu-btn {
   height: 26px;
-  padding: 0 8px;
+  padding: 0 6.5px;
   border-radius: var(--r-sm);
   border: 1px solid transparent;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--ink);
-  gap: 5px;
+  gap: 4px;
   white-space: nowrap;
 }
 .dmu-btn.outlined {
@@ -260,16 +260,17 @@ main.dmu-mode.dmu-deck-collapsed .selectionBar {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  height: 100%;
   min-height: 280px;
 }
 .dmu-schematic-svg {
   width: 100%;
-  height: 310px;
+  height: auto;
+  min-height: 296px;
   border-radius: var(--r-md);
   border: 1px solid var(--rule);
   background: var(--base);
   user-select: none;
+  flex-shrink: 0;
 }
 .dmu-schematic-legend {
   display: flex;
@@ -479,10 +480,52 @@ main.dmu-mode.dmu-deck-collapsed .selectionBar {
   border-bottom: 1px solid var(--rule);
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   flex-shrink: 0;
   overflow-x: auto;
   scrollbar-width: none;
+}
+.dmu-telemetry-bar {
+  height: 22px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--slot);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.dmu-telemetry-pose {
+  color: var(--ink);
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.dmu-telemetry-metric {
+  font-weight: 650;
+  flex-shrink: 0;
+}
+.dmu-telemetry-metric.safe {
+  color: var(--emerald);
+}
+.dmu-telemetry-metric.warn {
+  color: var(--amber);
+}
+.dmu-telemetry-metric.clash {
+  color: var(--danger);
+}
+.dmu-telemetry-pair {
+  color: var(--muted);
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 .dmu-bottom-body {
   flex: 1;

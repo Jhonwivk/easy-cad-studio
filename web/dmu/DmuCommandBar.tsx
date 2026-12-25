@@ -98,22 +98,23 @@ export function DmuCommandBar({
       {/* Precision & Analysis Mode */}
       {selectedStudy && (
         <div className="dmu-cmd-group">
-          <span className="dmu-cmd-tag">精度</span>
           <select
             className="dmu-select"
             aria-label="仿真精度档位"
+            style={{ maxWidth: 106 }}
             value={selectedStudy.precision}
             onChange={(e) =>
               void dmu.updateStudy(selectedStudy.id, { precision: e.target.value as PrecisionTier })
             }
           >
             <option value="fast">快速 (Fast)</option>
-            <option value="standard">标准 (Standard)</option>
-            <option value="exact">精确防漏 (Exact)</option>
+            <option value="standard">标准 (Std)</option>
+            <option value="exact">精确 (Exact)</option>
           </select>
           <select
             className="dmu-select"
             aria-label="分析模式"
+            style={{ maxWidth: 82 }}
             value={selectedStudy.analysis_mode}
             onChange={(e) =>
               void dmu.updateStudy(selectedStudy.id, { analysis_mode: e.target.value as AnalysisMode })
@@ -208,7 +209,7 @@ export function DmuCommandBar({
           }}
         >
           <Wrench style={{ width: 12, height: 12 }} />
-          工具可达
+          可达
         </button>
         <button
           type="button"

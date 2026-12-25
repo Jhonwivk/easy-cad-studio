@@ -109,28 +109,72 @@ export function DmuLeftDock({
 
   const schematicLayout = useMemo(() => {
     const groups = mechanism?.groups || []
-    const W = 236
-    const H = 296
-    const cx = W / 2
-    const cy = H / 2
-    const r = Math.min(82, Math.max(46, groups.length * 14))
+    const interEdges = (mechanism?.joints || []).filter((j) => j.group_a && j.group_b && j.group_a !== j.group_b)
     const coords = new Map<string, { x: number; y: number }>()
-    groups.forEach((g, idx) => {
-      if (groups.length === 1) {
-        coords.set(g.id, { x: cx, y: cy })
-      } else if (groups.length === 2) {
-        coords.set(g.id, { x: cx, y: g.grounded ? 206 : 90 })
-      } else if (g.grounded && idx === 0) {
-        coords.set(g.id, { x: cx, y: H - 40 })
-      } else {
-        const angle = -Math.PI / 2 + (idx / Math.max(1, groups.length)) * Math.PI * 2
-        coords.set(g.id, {
-          x: cx + Math.cos(angle) * r,
-          y: cy + Math.sin(angle) * (r * 0.85),
-        })
+    if (!groups.length) return { W: 236, H: 296, pillW: 112, coords }
+
+    // BFS topological layers rooted at grounded cluster(s)
+    const adj = new Map<string, Set<string>>()
+    for (const g of groups) adj.set(g.id, new Set())
+    for (const e of interEdges) {
+      adj.get(e.group_a)?.add(e.group_b)
+      adj.get(e.group_b)?.add(e.group_a)
+    }
+
+    const depth = new Map<string, number>()
+    const queue: string[] = []
+    const roots = groups.filter((g) => g.grounded)
+    const seedRoots = roots.length ? roots : [groups[0]]
+    for (const r of seedRoots) {
+      depth.set(r.id, 0)
+      queue.push(r.id)
+    }
+    while (queue.length) {
+      const cur = queue.shift()!
+      const d = depth.get(cur) || 0
+      for (const nxt of adj.get(cur) || []) {
+        if (!depth.has(nxt)) {
+          depth.set(nxt, d + 1)
+          queue.push(nxt)
+        }
       }
+    }
+    let maxD = 0
+    for (const d of depth.values()) maxD = Math.max(maxD, d)
+    for (const g of groups) {
+      if (!depth.has(g.id)) {
+        maxD += 1
+        depth.set(g.id, maxD)
+      }
+    }
+
+    const layers = new Map<number, typeof groups>()
+    for (const g of groups) {
+      const d = depth.get(g.id) || 0
+      const list = layers.get(d) || []
+      list.push(g)
+      layers.set(d, list)
+    }
+    const sortedDepths = Array.from(layers.keys()).sort((a, b) => a - b)
+    const maxCols = Math.max(1, ...sortedDepths.map((d) => layers.get(d)!.length))
+    const pillW = maxCols >= 3 ? 88 : maxCols === 2 ? 104 : 136
+    const W = Math.max(236, maxCols * (pillW + 14) + 16)
+    const rowStep = sortedDepths.length <= 2 ? 116 : sortedDepths.length <= 4 ? 76 : 60
+    const padY = sortedDepths.length <= 2 ? 90 : 30
+    const H = Math.max(296, (Math.max(1, sortedDepths.length) - 1) * rowStep + padY * 2)
+
+    sortedDepths.forEach((d, layerIdx) => {
+      const row = layers.get(d)!
+      const y =
+        sortedDepths.length === 1
+          ? H / 2
+          : H - padY - (layerIdx / Math.max(1, sortedDepths.length - 1)) * (H - padY * 2)
+      row.forEach((g, colIdx) => {
+        const x = ((colIdx + 0.5) / row.length) * W
+        coords.set(g.id, { x, y })
+      })
     })
-    return { W, H, coords }
+    return { W, H, pillW, coords }
   }, [mechanism])
 
   const openInspector = (target: typeof inspectorTarget) => {
@@ -377,13 +421,30 @@ export function DmuLeftDock({
               ))}
             </div>
 
-            {/* Joints list */}
-            <div className="dmu-sec">
-              <div className="dmu-sec-head">
-                <span>运动副 ({mechanism?.joints?.length || 0})</span>
-              </div>
-              {(mechanism?.joints || []).map(renderJointRow)}
-            </div>
+            {/* Joints list: movable joints surfaced first for multi-DOF readability */}
+            {(() => {
+              const allJoints = mechanism?.joints || []
+              const movableJoints = allJoints.filter((j) => j.kind !== 'rigid')
+              const rigidJoints = allJoints.filter((j) => j.kind === 'rigid')
+              return (
+                <>
+                  {movableJoints.length > 0 && (
+                    <div className="dmu-sec">
+                      <div className="dmu-sec-head">
+                        <span>可动运动副 ({movableJoints.length})</span>
+                      </div>
+                      {movableJoints.map(renderJointRow)}
+                    </div>
+                  )}
+                  <div className="dmu-sec">
+                    <div className="dmu-sec-head">
+                      <span>{movableJoints.length > 0 ? `固定连接 (${rigidJoints.length})` : `运动副 (${allJoints.length})`}</span>
+                    </div>
+                    {(movableJoints.length > 0 ? rigidJoints : allJoints).map(renderJointRow)}
+                  </div>
+                </>
+              )
+            })()}
 
             {/* Couplings & Closed Loops */}
             {!!mechanism?.couplings?.length && (
@@ -424,70 +485,106 @@ export function DmuLeftDock({
             <div className="dmu-schematic-wrap">
               <svg
                 className="dmu-schematic-svg"
+                style={{ height: schematicLayout.H, minHeight: schematicLayout.H }}
                 viewBox={`0 0 ${schematicLayout.W} ${schematicLayout.H}`}
                 aria-label="机构运动拓扑简图"
               >
                 {/* Joint edges (inter-group kinematic edges only; intra-group rigid members are already merged in nodes) */}
-                {(mechanism?.joints || []).map((j) => {
-                  if (j.group_a === j.group_b) return null
-                  const p1 = schematicLayout.coords.get(j.group_a)
-                  const p2 = schematicLayout.coords.get(j.group_b)
-                  if (!p1 || !p2) return null
-                  const mx = (p1.x + p2.x) / 2
-                  const my = (p1.y + p2.y) / 2
-                  const color =
-                    j.blocking || j.source_kind === 'pending_confirmation'
-                      ? '#f59e0b'
-                      : j.kind === 'revolute'
-                        ? '#38bdf8'
-                        : j.kind === 'slider'
-                          ? '#a78bfa'
-                          : '#64748b'
-                  return (
-                    <g
-                      key={j.index}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => {
-                        onFocusParts([j.a, j.b])
-                        openInspector({ kind: 'joint', index: j.index })
-                      }}
-                    >
-                      <line
-                        x1={p1.x}
-                        y1={p1.y}
-                        x2={p2.x}
-                        y2={p2.y}
-                        stroke={color}
-                        strokeWidth={j.kind === 'rigid' ? 1.4 : 2.4}
-                        strokeDasharray={j.kind === 'rigid' ? '3,3' : undefined}
-                      />
-                      <circle cx={mx} cy={my} r={7.5} fill="var(--elevated, #181c25)" stroke={color} strokeWidth={1.5} />
-                      <text x={mx} y={my + 3} textAnchor="middle" fontSize="8.5" fill={color} fontWeight="700">
-                        {j.kind === 'revolute' ? 'R' : j.kind === 'slider' ? 'P' : j.kind === 'rigid' ? 'F' : 'J'}
-                      </text>
-                    </g>
-                  )
-                })}
+                {(() => {
+                  const inter = (mechanism?.joints || []).filter((j) => j.group_a !== j.group_b)
+                  const pairCounts = new Map<string, number>()
+                  const pairSeen = new Map<string, number>()
+                  for (const j of inter) {
+                    const k = [j.group_a, j.group_b].sort().join('|')
+                    pairCounts.set(k, (pairCounts.get(k) || 0) + 1)
+                  }
+                  return inter.map((j) => {
+                    const p1 = schematicLayout.coords.get(j.group_a)
+                    const p2 = schematicLayout.coords.get(j.group_b)
+                    if (!p1 || !p2) return null
+                    const pk = [j.group_a, j.group_b].sort().join('|')
+                    const totalSame = pairCounts.get(pk) || 1
+                    const occ = pairSeen.get(pk) || 0
+                    pairSeen.set(pk, occ + 1)
+                    const bend = totalSame > 1 ? (occ - (totalSame - 1) / 2) * 26 : 0
+                    const dx = p2.x - p1.x
+                    const dy = p2.y - p1.y
+                    const dist = Math.max(1, Math.hypot(dx, dy))
+                    const nx = -dy / dist
+                    const ny = dx / dist
+                    const cx = (p1.x + p2.x) / 2 + nx * bend
+                    const cy = (p1.y + p2.y) / 2 + ny * bend
+                    const mx = 0.25 * p1.x + 0.5 * cx + 0.25 * p2.x
+                    const my = 0.25 * p1.y + 0.5 * cy + 0.25 * p2.y
+                    const color =
+                      j.blocking || j.source_kind === 'pending_confirmation'
+                        ? '#f59e0b'
+                        : j.kind === 'revolute'
+                          ? '#38bdf8'
+                          : j.kind === 'slider'
+                            ? '#a78bfa'
+                            : '#64748b'
+                    return (
+                      <g
+                        key={j.index}
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => {
+                          onFocusParts([j.a, j.b])
+                          openInspector({ kind: 'joint', index: j.index })
+                        }}
+                      >
+                        <title>{`J${j.index} · ${j.label} (${partLabel(j.a)} ↔ ${partLabel(j.b)})`}</title>
+                        {bend === 0 ? (
+                          <line
+                            x1={p1.x}
+                            y1={p1.y}
+                            x2={p2.x}
+                            y2={p2.y}
+                            stroke={color}
+                            strokeWidth={j.kind === 'rigid' ? 1.4 : 2.4}
+                            strokeDasharray={j.kind === 'rigid' ? '3,3' : undefined}
+                          />
+                        ) : (
+                          <path
+                            d={`M ${p1.x} ${p1.y} Q ${cx} ${cy} ${p2.x} ${p2.y}`}
+                            fill="none"
+                            stroke={color}
+                            strokeWidth={j.kind === 'rigid' ? 1.4 : 2.4}
+                            strokeDasharray={j.kind === 'rigid' ? '3,3' : undefined}
+                          />
+                        )}
+                        <circle cx={mx} cy={my} r={8} fill="var(--elevated, #181c25)" stroke={color} strokeWidth={1.5} />
+                        <text x={mx} y={my + 3} textAnchor="middle" fontSize="8.5" fill={color} fontWeight="700">
+                          {j.kind === 'revolute' ? 'R' : j.kind === 'slider' ? 'P' : j.kind === 'rigid' ? 'F' : 'J'}
+                        </text>
+                      </g>
+                    )
+                  })
+                })()}
 
                 {/* Rigid group nodes */}
                 {(mechanism?.groups || []).map((g) => {
                   const pt = schematicLayout.coords.get(g.id)
                   if (!pt) return null
+                  const pw = schematicLayout.pillW
                   const shortName = partLabel(g.representative_part || g.leader)
-                  const titleText = `${shortName.slice(0, 6)} (${g.member_count}件)`
+                  const maxChars = pw >= 130 ? 11 : pw >= 100 ? 7 : 5
+                  const trimmed = shortName.length > maxChars ? `${shortName.slice(0, maxChars - 1)}…` : shortName
+                  const titleText = `${trimmed} (${g.member_count}件)`
                   return (
                     <g
                       key={g.id}
                       style={{ cursor: 'pointer' }}
                       onClick={() => onFocusParts(g.members)}
                     >
+                      <title>{`${shortName} · 共 ${g.member_count} 件${g.grounded ? '（固定机架）' : ''}`}</title>
                       <rect
-                        x={pt.x - 56}
-                        y={pt.y - 14}
-                        width={112}
-                        height={28}
-                        rx={g.grounded ? 4 : 14}
-                        fill={g.grounded ? 'rgba(16,185,129,0.16)' : 'rgba(59,130,246,0.16)'}
+                        x={pt.x - pw / 2}
+                        y={pt.y - 13}
+                        width={pw}
+                        height={26}
+                        rx={g.grounded ? 4 : 13}
+                        fill={g.grounded ? 'rgba(16,185,129,0.18)' : 'rgba(59,130,246,0.18)'}
                         stroke={g.grounded ? '#10b981' : '#3b82f6'}
                         strokeWidth={1.5}
                       />
@@ -495,7 +592,7 @@ export function DmuLeftDock({
                         x={pt.x}
                         y={pt.y + 3.5}
                         textAnchor="middle"
-                        fontSize="10"
+                        fontSize="9.5"
                         fill="var(--ink, #eef1f6)"
                         fontWeight="600"
                       >
@@ -567,11 +664,14 @@ export function DmuLeftDock({
                         'dmu-row' +
                         (inspectorTarget.kind === 'case' && inspectorTarget.id === c.id ? ' selected' : '')
                       }
+                      style={{ opacity: c.enabled === false ? 0.5 : 1 }}
                       onClick={() => openInspector({ kind: 'case', id: c.id })}
                     >
                       <Activity style={{ width: 12, height: 12 }} />
                       <span className="dmu-row-main">{c.name}</span>
-                      <span className="dmu-row-sub">{c.kind === 'multi_grid' ? '2D' : '1D'}</span>
+                      <span className="dmu-row-sub">
+                        {c.enabled === false ? '停用' : c.kind === 'multi_grid' ? '2D' : '1D'}
+                      </span>
                     </button>
                   ))}
                 </div>

@@ -6,13 +6,49 @@ import csv
 import html
 import io
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 from studio.dmu.sensors import export_sensors_csv
 
+_TOKEN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_-]{1,40})\b")
 
-def export_cases_summary_csv(run_doc: dict[str, Any]) -> str:
+
+def _replace_part_keys(text: str, part_labels: dict[str, str] | None) -> str:
+    if not text or not part_labels:
+        return text
+    return _TOKEN_RE.sub(lambda m: part_labels.get(m.group(1), m.group(1)), text)
+
+
+def _fmt_part_list(parts: list[str] | None, part_labels: dict[str, str] | None) -> str:
+    labels = part_labels or {}
+    return " ↔ ".join(labels.get(str(p), str(p)) for p in (parts or []))
+
+
+def _fmt_pose_dict(
+    pose: dict[str, Any] | None,
+    joint_labels: dict[str, tuple[str, str]] | None = None,
+) -> str:
+    if not pose:
+        return "—"
+    jmap = joint_labels or {}
+    items: list[str] = []
+    for k, v in pose.items():
+        lbl, unit = jmap.get(str(k), (f"J{k}", ""))
+        u_sym = "°" if unit == "deg" else (" mm" if unit == "mm" else "")
+        try:
+            items.append(f"{lbl}={float(v):.2f}{u_sym}")
+        except (TypeError, ValueError):
+            items.append(f"{lbl}={v}")
+    return ", ".join(items)
+
+
+def export_cases_summary_csv(
+    run_doc: dict[str, Any],
+    *,
+    part_labels: dict[str, str] | None = None,
+) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(
@@ -30,8 +66,9 @@ def export_cases_summary_csv(run_doc: dict[str, Any]) -> str:
             "status",
         ]
     )
+    labels = part_labels or {}
     for c in run_doc.get("cases") or []:
-        pair_str = " <-> ".join(c.get("min_clearance_pair") or [])
+        pair_str = " <-> ".join(labels.get(str(p), str(p)) for p in (c.get("min_clearance_pair") or []))
         writer.writerow(
             [
                 c.get("case_id"),
@@ -78,7 +115,13 @@ def _svg_polyline(xs: list[float], ys: list[float], *, color: str = "#38bdf8", t
     )
 
 
-def render_html_report(run_doc: dict[str, Any], *, project_name: str = "EasyCAD 工程") -> str:
+def render_html_report(
+    run_doc: dict[str, Any],
+    *,
+    project_name: str = "EasyCAD 工程",
+    part_labels: dict[str, str] | None = None,
+    joint_labels: dict[str, tuple[str, str]] | None = None,
+) -> str:
     """Render standalone interactive & print-ready (@media print -> PDF) engineering DMU report."""
     esc = html.escape
     snap = run_doc.get("snapshot") or {}
@@ -94,21 +137,21 @@ def render_html_report(run_doc: dict[str, Any], *, project_name: str = "EasyCAD 
 
     rules_rows = "".join(
         f"<tr><td><code>{esc(str(v.get('code') or ''))}</code></td>"
-        f"<td>{esc(str(v.get('name') or ''))}</td>"
+        f"<td>{esc(_replace_part_keys(str(v.get('name') or ''), part_labels))}</td>"
         f"<td>{esc(str(v.get('scope') or ''))}</td>"
         f"<td><code>{v.get('measured') if v.get('measured') is not None else '未核实'}</code> {esc(str(v.get('unit') or ''))}</td>"
         f"<td><code>{v.get('required') if v.get('required') is not None else '—'}</code> {esc(str(v.get('unit') or ''))}</td>"
         f"<td><strong>{esc(str(v.get('status') or '').upper())}</strong></td>"
-        f"<td>{esc(str(v.get('detail') or v.get('exempt_reason') or ''))}</td></tr>"
+        f"<td>{esc(_replace_part_keys(str(v.get('detail') or v.get('exempt_reason') or ''), part_labels))}</td></tr>"
         for v in (run_doc.get("rule_verdicts") or [])
     )
 
     events_rows = "".join(
-        f"<tr><td>{esc(str(ev.get('case_id') or ''))}</td>"
+        f"<tr><td>{esc(str(c.get('name') or ev.get('case_id') or ''))}</td>"
         f"<td>{esc(str(ev.get('kind') or ''))}</td>"
-        f"<td>{esc(' ↔ '.join(ev.get('parts') or []))}</td>"
-        f"<td><code>{esc(json.dumps(ev.get('driver_values') or {}, ensure_ascii=False))}</code></td>"
-        f"<td>{esc(str(ev.get('detail') or ev.get('title') or ''))}</td></tr>"
+        f"<td>{esc(_fmt_part_list(ev.get('parts'), part_labels))}</td>"
+        f"<td><code>{esc(_fmt_pose_dict(ev.get('driver_values'), joint_labels))}</code></td>"
+        f"<td>{esc(_replace_part_keys(str(ev.get('detail') or ev.get('title') or ''), part_labels))}</td></tr>"
         for c in (run_doc.get("cases") or [])
         for ev in (c.get("events") or [])[:40]
     )
@@ -196,7 +239,14 @@ def render_html_report(run_doc: dict[str, Any], *, project_name: str = "EasyCAD 
 </html>"""
 
 
-def export_all_report_artifacts(run_doc: dict[str, Any], out_dir: Path, *, project_name: str = "EasyCAD 工程") -> dict[str, str]:
+def export_all_report_artifacts(
+    run_doc: dict[str, Any],
+    out_dir: Path,
+    *,
+    project_name: str = "EasyCAD 工程",
+    part_labels: dict[str, str] | None = None,
+    joint_labels: dict[str, tuple[str, str]] | None = None,
+) -> dict[str, str]:
     """Write flat `dmu_full_report.json`, `dmu_cases.csv`, `dmu_curves_<case>.csv`, and `dmu_report.html` into `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
     files: dict[str, str] = {}
@@ -206,7 +256,9 @@ def export_all_report_artifacts(run_doc: dict[str, Any], out_dir: Path, *, proje
     files["json"] = json_file
 
     cases_csv = "dmu_cases.csv"
-    (out_dir / cases_csv).write_text(export_cases_summary_csv(run_doc), encoding="utf-8")
+    (out_dir / cases_csv).write_text(
+        export_cases_summary_csv(run_doc, part_labels=part_labels), encoding="utf-8"
+    )
     files["cases_csv"] = cases_csv
 
     sensors_by_case = run_doc.get("sensors_by_case") or {}
@@ -221,6 +273,14 @@ def export_all_report_artifacts(run_doc: dict[str, Any], out_dir: Path, *, proje
         files[f"curves_{cid}_csv"] = csv_name
 
     html_file = "dmu_report.html"
-    (out_dir / html_file).write_text(render_html_report(run_doc, project_name=project_name), encoding="utf-8")
+    (out_dir / html_file).write_text(
+        render_html_report(
+            run_doc,
+            project_name=project_name,
+            part_labels=part_labels,
+            joint_labels=joint_labels,
+        ),
+        encoding="utf-8",
+    )
     files["html"] = html_file
     return files

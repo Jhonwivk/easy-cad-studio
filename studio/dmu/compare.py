@@ -71,6 +71,7 @@ def compare_runs(
     if locks.get("lock_driver_limits", True):
         b_drvs = {int(d["joint"]): d.get("range") for d in (b_study.get("drivers") or []) if "joint" in d}
         t_drvs = {int(d["joint"]): d.get("range") for d in (t_study.get("drivers") or []) if "joint" in d}
+        shrunk_joints: set[int] = set()
         for j_id, b_rng in b_drvs.items():
             if j_id not in t_drvs:
                 guardrail_violations.append(
@@ -80,6 +81,7 @@ def compare_runs(
                 b_span = abs(float(b_rng[1]) - float(b_rng[0]))
                 t_span = abs(float(t_drvs[j_id][1]) - float(t_drvs[j_id][0]))
                 if t_span < b_span - 1e-4:
+                    shrunk_joints.add(j_id)
                     guardrail_violations.append(
                         {
                             "kind": "travel_range_shrunk",
@@ -87,6 +89,42 @@ def compare_runs(
                             "detail": f"驱动副 #{j_id} 行程范围从 {b_rng} 被缩小为 {t_drvs[j_id]}（禁止靠缩减行程掩盖干涉）",
                         }
                     )
+        # Also audit per-case range overrides so shrinking a case's ranges directly cannot bypass the guardrail
+        b_cases = {str(c.get("id")): c for c in (b_study.get("cases") or []) if c.get("enabled", True)}
+        t_cases = {str(c.get("id")): c for c in (t_study.get("cases") or []) if c.get("enabled", True)}
+        for cid, bc in b_cases.items():
+            tc = t_cases.get(cid)
+            if tc is None:
+                guardrail_violations.append(
+                    {
+                        "kind": "case_removed_or_disabled",
+                        "case_id": cid,
+                        "detail": f"复验算例移除了原启用工况「{bc.get('name') or cid}」（禁止靠停用工况掩盖干涉）",
+                    }
+                )
+                continue
+            b_ranges = bc.get("ranges") or {}
+            t_ranges = tc.get("ranges") or {}
+            for j_key, b_rng in b_ranges.items():
+                try:
+                    j_num = int(j_key)
+                except ValueError:
+                    j_num = -1
+                if j_num in shrunk_joints:
+                    continue
+                t_rng = t_ranges.get(j_key) or t_drvs.get(j_num)
+                if b_rng and t_rng:
+                    b_span = abs(float(b_rng[1]) - float(b_rng[0]))
+                    t_span = abs(float(t_rng[1]) - float(t_rng[0]))
+                    if t_span < b_span - 1e-4:
+                        guardrail_violations.append(
+                            {
+                                "kind": "case_range_shrunk",
+                                "case_id": cid,
+                                "joint": j_num,
+                                "detail": f"工况「{bc.get('name') or cid}」驱动 #{j_key} 行程从 {b_rng} 被缩小为 {t_rng}",
+                            }
+                        )
 
     # 4. Audit against loosening engineering rules
     if locks.get("lock_rules", True):

@@ -126,6 +126,7 @@ export function DmuRightDock({
   const [caseKind, setCaseKind] = useState<DmuLoadCase['kind']>('single_sweep')
   const [caseDrivers, setCaseDrivers] = useState<number[]>([])
   const [caseGridSteps, setCaseGridSteps] = useState(7)
+  const [caseEnabled, setCaseEnabled] = useState(true)
 
   // Envelope form
   const [envLevel, setEnvLevel] = useState<'L1' | 'L2' | 'L3'>('L3')
@@ -223,6 +224,7 @@ export function DmuRightDock({
         setCaseKind(movable.length >= 2 ? 'multi_grid' : 'single_sweep')
         setCaseDrivers(movable.slice(0, 2))
         setCaseGridSteps(7)
+        setCaseEnabled(true)
       } else {
         const c = selectedStudy.cases.find((x) => x.id === inspectorTarget.id)
         if (c) {
@@ -230,16 +232,34 @@ export function DmuRightDock({
           setCaseKind(c.kind)
           setCaseDrivers(c.drivers)
           setCaseGridSteps(c.grid_steps || 7)
+          setCaseEnabled(c.enabled !== false)
         }
       }
     }
-  }, [inspectorTarget, selectedStudy?.id])
+  }, [inspectorTarget, selectedStudy?.id, selectedStudy?.study_revision, mechanism])
 
-  const formatPartText = (raw: string) =>
-    raw.replace(/\b([A-Za-z][A-Za-z0-9_-]{1,40})\b/g, (tok) => {
+  const formatPartText = (raw: string) => {
+    let out = raw.replace(/\{([^{}]+)\}/g, (match, inner: string) => {
+      // Prettify Python/JSON driver pose dicts like `{'2': -69.32277}` into `转动副=-69.32°`
+      const pairs = [...inner.matchAll(/['"](\d+)['"]\s*:\s*(-?\d+(?:\.\d+)?)/g)]
+      if (!pairs.length) return match
+      return pairs
+        .map(([, idxStr, numStr]) => {
+          const j = mechanism?.joints?.find((x) => String(x.index) === idxStr)
+          const rawLbl = j?.label ? j.label.replace(/\s*[（(].*$/, '').trim() || j.label : `J${idxStr}`
+          const lbl = rawLbl.slice(0, 12)
+          const unit = j?.kind === 'slider' ? ' mm' : '°'
+          return `${lbl}=${Number(numStr).toFixed(2)}${unit}`
+        })
+        .join(', ')
+    })
+    // Trim excessive 5-6 decimal noise in mm³ / mm readouts
+    out = out.replace(/(\d+\.\d{3,})\s*(mm³|mm3|mm)/g, (_, num: string, u: string) => `${Number(num).toFixed(2)} ${u}`)
+    return out.replace(/\b([A-Za-z][A-Za-z0-9_-]{1,40})\b/g, (tok) => {
       const matched = parts.find((p) => p.key === tok)
       return matched ? matched.label : tok
     })
+  }
 
   const parseVec3 = (raw: string, fallback: Point): Point => {
     const nums = raw.split(',').map((s) => Number(s.trim()))
@@ -517,17 +537,30 @@ export function DmuRightDock({
                             ...others,
                             { joint: joint.index, label: joint.label, range: [lo, hi], steps: st },
                           ]
+                          const jKey = String(joint.index)
+                          const unitSym = joint.kind === 'revolute' ? '°' : 'mm'
                           const hasCase = selectedStudy.cases.some((c) => c.drivers.includes(joint.index))
                           const nextCases = hasCase
-                            ? selectedStudy.cases
+                            ? selectedStudy.cases.map((c) => {
+                                if (!c.drivers.includes(joint.index)) return c
+                                const updatedRanges = {
+                                  ...(c.ranges || {}),
+                                  [jKey]: [lo, hi] as [number, number],
+                                }
+                                const updatedName =
+                                  c.kind === 'single_sweep' && c.drivers.length === 1
+                                    ? `${joint.label || `运动副 #${joint.index}`} 全行程扫掠 (${lo}~${hi}${unitSym})`
+                                    : c.name
+                                return { ...c, name: updatedName, ranges: updatedRanges }
+                              })
                             : [
                                 ...selectedStudy.cases,
                                 {
                                   id: `case_j${joint.index}`,
-                                  name: `${joint.label || `运动副 #${joint.index}`} 全行程扫掠 (${lo}~${hi}${joint.kind === 'revolute' ? '°' : 'mm'})`,
+                                  name: `${joint.label || `运动副 #${joint.index}`} 全行程扫掠 (${lo}~${hi}${unitSym})`,
                                   kind: 'single_sweep' as const,
                                   drivers: [joint.index],
-                                  ranges: { [String(joint.index)]: [lo, hi] as [number, number] },
+                                  ranges: { [jKey]: [lo, hi] as [number, number] },
                                   grid_steps: 7,
                                   adaptive_refine: true,
                                   enabled: true,
@@ -548,6 +581,21 @@ export function DmuRightDock({
               <div className="dmu-form">
                 <div className="dmu-sec-head">
                   <span>{inspectorTarget.id === '__new__' ? '新建运动工况' : '编辑运动工况'}</span>
+                  {inspectorTarget.id && inspectorTarget.id !== '__new__' && selectedStudy.cases.length > 1 && (
+                    <button
+                      type="button"
+                      className="dmu-btn outlined"
+                      title="删除此工况"
+                      style={{ height: 22 }}
+                      onClick={() => {
+                        const next = selectedStudy.cases.filter((c) => c.id !== inspectorTarget.id)
+                        void dmu.updateStudy(selectedStudy.id, { cases: next })
+                        dmu.setInspectorTarget({ kind: 'study' })
+                      }}
+                    >
+                      <Trash2 style={{ width: 11, height: 11 }} />
+                    </button>
+                  )}
                 </div>
                 <label className="dmu-field">
                   <span>工况名称</span>
@@ -573,6 +621,10 @@ export function DmuRightDock({
                     />
                   </label>
                 </div>
+                <label className="dmu-check-row">
+                  <span>启用此工况参与算例计算</span>
+                  <input type="checkbox" checked={caseEnabled} onChange={(e) => setCaseEnabled(e.target.checked)} />
+                </label>
                 <div className="dmu-sec-head">
                   <span>参与驱动副</span>
                 </div>
@@ -601,23 +653,22 @@ export function DmuRightDock({
                   type="button"
                   className="dmu-btn run"
                   onClick={() => {
-                    const cid =
-                      inspectorTarget.id === '__new__'
-                        ? `case_${Date.now().toString(36)}`
-                        : inspectorTarget.id
+                    const isNew = inspectorTarget.id === '__new__'
+                    const cid = isNew ? `case_${Date.now().toString(36)}` : inspectorTarget.id
+                    const existing = selectedStudy.cases.find((c) => c.id === cid)
                     const newCase: DmuLoadCase = {
+                      ...(existing || {}),
                       id: cid,
                       name: caseName.trim() || '新建工况',
                       kind: caseKind,
                       drivers: caseDrivers.length ? caseDrivers : [0],
                       grid_steps: Math.max(2, caseGridSteps),
-                      adaptive_refine: true,
-                      enabled: true,
+                      adaptive_refine: existing?.adaptive_refine ?? true,
+                      enabled: caseEnabled,
                     }
-                    const next = [
-                      ...selectedStudy.cases.filter((c) => c.id !== cid),
-                      newCase,
-                    ]
+                    const next = existing
+                      ? selectedStudy.cases.map((c) => (c.id === cid ? newCase : c))
+                      : [...selectedStudy.cases, newCase]
                     void dmu.updateStudy(selectedStudy.id, { cases: next })
                   }}
                 >
